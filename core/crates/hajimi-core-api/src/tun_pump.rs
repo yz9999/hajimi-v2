@@ -37,11 +37,19 @@ impl TunDownlinkFlowCtrl {
     }
 
     pub fn release(&self, drained: usize) {
-        let prev = self.queued_bytes.fetch_update(
-            AtomicOrdering::AcqRel,
-            AtomicOrdering::Acquire,
-            |cur| Some(cur.saturating_sub(drained)),
-        ).unwrap_or(0);
+        let mut cur = self.queued_bytes.load(AtomicOrdering::Relaxed);
+        let prev = loop {
+            let next = cur.saturating_sub(drained);
+            match self.queued_bytes.compare_exchange_weak(
+                cur,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(old) => break old,
+                Err(actual) => cur = actual,
+            }
+        };
         if prev >= MAX_FLOW_DOWNLINK_INFLIGHT / 2 {
             if let Some(w) = self.writer_waker.lock().take() {
                 w.wake();

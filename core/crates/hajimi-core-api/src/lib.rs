@@ -19,7 +19,7 @@ use crate::ffi::HajimiTelemetrySnapshot;
 use arc_swap::ArcSwap;
 use hajimi_dns::{DnsResolverConfig, DnsResolverEngine, UpstreamDnsSpec};
 use hajimi_protocol::carriers::BoxedByteStream;
-use hajimi_protocol::quic_mux::OutboundNodeSpec;
+use hajimi_protocol::quic_mux::{OutboundNodeSpec, OutboundProtocolKind};
 use hajimi_protocol::ucb1::Ucb1NodeScorer;
 use hajimi_protocol::{InboundRequestContext, InboundServersHandle, OutboundConnector, ProxyTargetAddr};
 use hajimi_routing::process_matcher::resolve_local_socket_owner;
@@ -1750,7 +1750,7 @@ impl RuntimeEngine {
                     "pqc": n.pqc,
                     "tls": n.tls,
                     "skip_cert_verify": n.skip_cert_verify,
-                    "has_reality": n.reality_public_key.is_some(),
+                    "has_reality": n.opt("reality-public-key").is_some() || (n.kind == OutboundProtocolKind::VlessRealityVision && n.opt("public-key").is_some()),
                     "has_host_key": n.extra.get("host-key").map(|s| !s.trim().is_empty()).unwrap_or(false),
                     "quic_version": n.quic_version,
                     "latency_ms": lats.get(&n.name).copied(),

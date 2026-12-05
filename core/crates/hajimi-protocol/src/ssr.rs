@@ -30,8 +30,6 @@ enum AesBlockCipher {
     Aes256(aes::Aes256),
 }
 
-/// Stateful OpenSSL `CRYPTO_cfb128_encrypt`-compatible CFB-128 stream cipher
-/// preserving byte-level feedback offset (`num` in `0..16`) across arbitrary TCP chunks.
 struct AesCfb128 {
     cipher: AesBlockCipher,
     ivec: [u8; 16],
