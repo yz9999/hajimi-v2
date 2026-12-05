@@ -204,6 +204,7 @@ pub fn build_tls_connector(skip_cert_verify: bool, alpn: Vec<Vec<u8>>) -> TlsCon
         return existing.clone();
     }
 
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = if skip_cert_verify {
         rustls::ClientConfig::builder_with_provider(provider)
@@ -262,6 +263,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureSkipVerifier {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 
+    #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms

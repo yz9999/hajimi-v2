@@ -7,8 +7,13 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      only_win_linux:
+        description: "Only build Windows (x64 + arm64) & Linux (x64 + arm64) first"
+        required: false
+        default: false
+        type: boolean
       publish_release:
-        description: "Publish all x64 + arm64 + Universal installers to GitHub Releases"
+        description: "Publish compiled installers to GitHub Releases"
         required: false
         default: true
         type: boolean
@@ -51,28 +56,54 @@ jobs:
             build-essential pkg-config dpkg-dev libx11-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
 
-      - name: Ensure LLVM/Clang in PATH & Fetch Official WHQL ARM64 wintun.dll (Windows ARM64)
-        if: matrix.platform_name == 'windows-arm64'
+      - name: Ensure LLVM/Clang & Official WHQL wintun.dll (Windows ${{ matrix.arch_label }})
+        if: startsWith(matrix.platform_name, 'windows-')
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           if (Test-Path "C:\Program Files\LLVM\bin") {
-            echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
-          $WintunZip = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
-          $WintunDir = "$env:RUNNER_TEMP\wintun-extract"
-          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $WintunZip
-          $ExpectedSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
-          $ActualSha = (Get-FileHash $WintunZip -Algorithm SHA256).Hash.ToLower()
-          if ($ActualSha -ne $ExpectedSha) {
-            throw "wintun-0.14.1.zip SHA256 mismatch: $ActualSha"
+          $WintunDestDir = Join-Path $PWD "daemon\assets\windows"
+          New-Item -ItemType Directory -Force -Path $WintunDestDir | Out-Null
+          $WintunDest = Join-Path $WintunDestDir "wintun.dll"
+          $IsArm64 = "${{ matrix.arch_label }}" -eq "arm64"
+          $WintunArchSubdir = if ($IsArm64) { "arm64" } else { "amd64" }
+          $ExpectedMachine = if ($IsArm64) { 0xAA64 } else { 0x8664 }
+
+          $NeedDownload = $true
+          if (Test-Path $WintunDest) {
+            $ExistingBytes = [System.IO.File]::ReadAllBytes($WintunDest)
+            if ($ExistingBytes.Length -gt 100000) {
+              $PeOff0 = [System.BitConverter]::ToInt32($ExistingBytes, 0x3C)
+              $Mach0 = [System.BitConverter]::ToUInt16($ExistingBytes, $PeOff0 + 4)
+              if ($Mach0 -eq $ExpectedMachine) {
+                $NeedDownload = $false
+                Write-Host ("Using tracked WHQL wintun.dll (PE Machine = 0x{0:X4})" -f $Mach0)
+              }
+            }
           }
-          Expand-Archive -Path $WintunZip -DestinationPath $WintunDir -Force
-          Copy-Item "$WintunDir\wintun\bin\arm64\wintun.dll" "daemon\assets\windows\wintun.dll" -Force
-          $Bytes = [System.IO.File]::ReadAllBytes("daemon\assets\windows\wintun.dll")
+
+          if ($NeedDownload) {
+            $WintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+            $WintunDir = Join-Path $env:RUNNER_TEMP "wintun-extract"
+            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $WintunZip
+            $ExpectedSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+            $ActualSha = (Get-FileHash $WintunZip -Algorithm SHA256).Hash.ToLower()
+            if ($ActualSha -ne $ExpectedSha) {
+              throw "wintun-0.14.1.zip SHA256 mismatch: $ActualSha"
+            }
+            Expand-Archive -Path $WintunZip -DestinationPath $WintunDir -Force
+            Copy-Item (Join-Path $WintunDir "wintun\bin\$WintunArchSubdir\wintun.dll") $WintunDest -Force
+          }
+
+          $Bytes = [System.IO.File]::ReadAllBytes($WintunDest)
           $PeOff = [System.BitConverter]::ToInt32($Bytes, 0x3C)
           $Machine = [System.BitConverter]::ToUInt16($Bytes, $PeOff + 4)
-          Write-Host ("Verified ARM64 wintun.dll PE Machine = 0x{0:X4}" -f $Machine)
-          if ($Machine -ne 0xAA64) { throw "Expected ARM64 PE 0xAA64" }
+          Write-Host ("Verified ${{ matrix.arch_label }} wintun.dll PE Machine = 0x{0:X4}" -f $Machine)
+          if ($Machine -ne $ExpectedMachine) {
+            throw ("Expected PE Machine 0x{0:X4}, got 0x{1:X4}" -f $ExpectedMachine, $Machine)
+          }
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -86,10 +117,19 @@ jobs:
             daemon
             native-gui
 
-      - name: Test & Build Pure-Rust 19-Protocol Core & Daemon (${{ matrix.platform_name }})
+      - name: Test & Build Pure-Rust 19-Protocol Core (${{ matrix.platform_name }})
+        shell: bash
         run: |
-          cd core && cargo test --workspace --release && cargo build --release --workspace
-          cd ../daemon && cargo test --workspace && cargo build --release --workspace
+          set -euo pipefail
+          cargo test --manifest-path core/Cargo.toml --workspace --release
+          cargo build --manifest-path core/Cargo.toml --workspace --release
+
+      - name: Test & Build Privileged Daemon (${{ matrix.platform_name }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path daemon/Cargo.toml --workspace
+          cargo build --manifest-path daemon/Cargo.toml --workspace --release
 
       - name: Build Native GPU Desktop Client (Linux ${{ matrix.arch_label }})
         if: startsWith(matrix.platform_name, 'linux-')
@@ -101,9 +141,12 @@ jobs:
         if: startsWith(matrix.platform_name, 'windows-')
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $env:HAJIMI_WIN_DAEMON_EXE = (Resolve-Path "daemon/target/release/hajimi-daemon.exe").Path
-          cd native-gui
+          Push-Location native-gui
           cargo build --release --features embed-win-bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
 
       - name: Package Linux ${{ matrix.arch_label }} (.deb & Portable .tar.gz)
         if: startsWith(matrix.platform_name, 'linux-')
@@ -152,6 +195,7 @@ jobs:
         if: startsWith(matrix.platform_name, 'windows-')
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $Arch = "${{ matrix.arch_label }}"
           New-Item -ItemType Directory -Force -Path release-bundle, release-installer | Out-Null
           Copy-Item native-gui/target/release/Hajimi-Desktop.exe "release-installer/Hajimi-Desktop-v0.9.4-Windows-$Arch-Standalone.exe"
@@ -176,6 +220,7 @@ jobs:
 
   build-macos-14-plus:
     name: Build macOS 14+ (Intel x64 + Apple Silicon arm64 + Universal)
+    if: github.event.inputs.only_win_linux != 'true'
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -200,22 +245,21 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
           CMAKE_OSX_DEPLOYMENT_TARGET: "14.0"
         run: |
-          cd core
-          cargo test --workspace --release
-          cargo build --release --workspace --target aarch64-apple-darwin
-          cargo build --release --workspace --target x86_64-apple-darwin
+          set -euo pipefail
+          cargo test --manifest-path core/Cargo.toml --workspace --release
+          cargo build --manifest-path core/Cargo.toml --release --workspace --target aarch64-apple-darwin
+          cargo build --manifest-path core/Cargo.toml --release --workspace --target x86_64-apple-darwin
 
-          cd ../daemon
-          cargo test --workspace
-          cargo build --release --workspace --target aarch64-apple-darwin
-          cargo build --release --workspace --target x86_64-apple-darwin
+          cargo test --manifest-path daemon/Cargo.toml --workspace
+          cargo build --manifest-path daemon/Cargo.toml --release --workspace --target aarch64-apple-darwin
+          cargo build --manifest-path daemon/Cargo.toml --release --workspace --target x86_64-apple-darwin
 
-          cd ../native-gui
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+          cargo build --manifest-path native-gui/Cargo.toml --release --target aarch64-apple-darwin
+          cargo build --manifest-path native-gui/Cargo.toml --release --target x86_64-apple-darwin
 
       - name: Package macOS 14+ Universal, arm64 & Intel x64 .dmg Disk Images
         run: |
+          set -euo pipefail
           mkdir -p release-installer
 
           package_dmg() {
@@ -280,10 +324,14 @@ jobs:
   publish-github-release:
     name: Publish Unified 3-OS (x64 + arm64) GitHub Release
     needs: [build-win-linux, build-macos-14-plus]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+    if: >-
+      always() &&
+      needs.build-win-linux.result == 'success' &&
+      (needs.build-macos-14-plus.result == 'success' || needs.build-macos-14-plus.result == 'skipped') &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true')
     runs-on: ubuntu-24.04
     steps:
-      - name: Download All 3-OS x64 + arm64 Compiled Artifacts
+      - name: Download All Compiled Artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist-all

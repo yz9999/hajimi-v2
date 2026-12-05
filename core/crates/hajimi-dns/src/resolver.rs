@@ -309,6 +309,7 @@ impl DnsResolverEngine {
     pub fn new(cfg: DnsResolverConfig) -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -651,6 +652,7 @@ impl DnsResolverEngine {
             } => {
                 let mut roots = rustls::RootCertStore::empty();
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                #[allow(deprecated)]
                 let provider = Arc::new(rustls::crypto::ring::default_provider());
                 let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()

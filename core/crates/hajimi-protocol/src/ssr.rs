@@ -8,7 +8,7 @@
 
 use crate::carriers::BoxedByteStream;
 use crate::connector::ProxyTargetAddr;
-use aes::cipher::{AsyncStreamCipher, KeyIvInit, StreamCipher};
+use aes::cipher::{BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use base64::Engine;
 use chacha20::ChaCha20;
 use hmac::{Hmac, Mac};
@@ -22,12 +22,84 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zeroize::Zeroize;
 
-type Aes128CfbEnc = cfb_mode::Encryptor<aes::Aes128>;
-type Aes128CfbDec = cfb_mode::Decryptor<aes::Aes128>;
-type Aes256CfbEnc = cfb_mode::Encryptor<aes::Aes256>;
-type Aes256CfbDec = cfb_mode::Decryptor<aes::Aes256>;
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
+
+enum AesBlockCipher {
+    Aes128(aes::Aes128),
+    Aes256(aes::Aes256),
+}
+
+/// Stateful OpenSSL `CRYPTO_cfb128_encrypt`-compatible CFB-128 stream cipher
+/// preserving byte-level feedback offset (`num` in `0..16`) across arbitrary TCP chunks.
+struct AesCfb128 {
+    cipher: AesBlockCipher,
+    ivec: [u8; 16],
+    num: usize,
+}
+
+impl AesCfb128 {
+    fn new_128(key: &[u8], iv: &[u8]) -> io::Result<Self> {
+        let c = aes::Aes128::new_from_slice(&key[..16]).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid AES-128-CFB key")
+        })?;
+        let mut ivec = [0u8; 16];
+        ivec.copy_from_slice(&iv[..16]);
+        Ok(Self {
+            cipher: AesBlockCipher::Aes128(c),
+            ivec,
+            num: 0,
+        })
+    }
+
+    fn new_256(key: &[u8], iv: &[u8]) -> io::Result<Self> {
+        let c = aes::Aes256::new_from_slice(&key[..32]).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid AES-256-CFB key")
+        })?;
+        let mut ivec = [0u8; 16];
+        ivec.copy_from_slice(&iv[..16]);
+        Ok(Self {
+            cipher: AesBlockCipher::Aes256(c),
+            ivec,
+            num: 0,
+        })
+    }
+
+    #[inline]
+    fn encrypt_ivec(&mut self) {
+        let mut blk = aes::Block::clone_from_slice(&self.ivec);
+        match &self.cipher {
+            AesBlockCipher::Aes128(c) => c.encrypt_block(&mut blk),
+            AesBlockCipher::Aes256(c) => c.encrypt_block(&mut blk),
+        }
+        self.ivec.copy_from_slice(&blk);
+    }
+
+    fn encrypt_stream(&mut self, data: &mut [u8]) {
+        for b in data.iter_mut() {
+            if self.num == 0 {
+                self.encrypt_ivec();
+            }
+            let c = *b ^ self.ivec[self.num];
+            self.ivec[self.num] = c;
+            *b = c;
+            self.num = (self.num + 1) & 15;
+        }
+    }
+
+    fn decrypt_stream(&mut self, data: &mut [u8]) {
+        for b in data.iter_mut() {
+            if self.num == 0 {
+                self.encrypt_ivec();
+            }
+            let cc = *b;
+            let v = self.ivec[self.num];
+            self.ivec[self.num] = cc;
+            *b = cc ^ v;
+            self.num = (self.num + 1) & 15;
+        }
+    }
+}
 
 pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(key_len + 16);
@@ -45,8 +117,8 @@ pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
 }
 
 enum SsrStreamEncryptor {
-    Aes128Cfb(Aes128CfbEnc),
-    Aes256Cfb(Aes256CfbEnc),
+    Aes128Cfb(AesCfb128),
+    Aes256Cfb(AesCfb128),
     Aes128Ctr(Aes128Ctr),
     Aes256Ctr(Aes256Ctr),
     ChaCha20Ietf(ChaCha20),
@@ -55,8 +127,8 @@ enum SsrStreamEncryptor {
 impl SsrStreamEncryptor {
     fn new(method: &str, key: &[u8], iv: &[u8]) -> io::Result<Self> {
         match method {
-            "aes-128-cfb" => Ok(Self::Aes128Cfb(Aes128CfbEnc::new_from_slices(&key[..16], &iv[..16]).unwrap())),
-            "aes-256-cfb" => Ok(Self::Aes256Cfb(Aes256CfbEnc::new_from_slices(&key[..32], &iv[..16]).unwrap())),
+            "aes-128-cfb" => Ok(Self::Aes128Cfb(AesCfb128::new_128(key, iv)?)),
+            "aes-256-cfb" => Ok(Self::Aes256Cfb(AesCfb128::new_256(key, iv)?)),
             "aes-128-ctr" => Ok(Self::Aes128Ctr(Aes128Ctr::new_from_slices(&key[..16], &iv[..16]).unwrap())),
             "aes-256-ctr" => Ok(Self::Aes256Ctr(Aes256Ctr::new_from_slices(&key[..32], &iv[..16]).unwrap())),
             "chacha20-ietf" => Ok(Self::ChaCha20Ietf(ChaCha20::new_from_slices(&key[..32], &iv[..12]).unwrap())),
@@ -69,16 +141,7 @@ impl SsrStreamEncryptor {
 
     fn apply(&mut self, data: &mut [u8]) {
         match self {
-            Self::Aes128Cfb(c) => {
-                for b in data.iter_mut() {
-                    c.encrypt(std::slice::from_mut(b));
-                }
-            }
-            Self::Aes256Cfb(c) => {
-                for b in data.iter_mut() {
-                    c.encrypt(std::slice::from_mut(b));
-                }
-            }
+            Self::Aes128Cfb(c) | Self::Aes256Cfb(c) => c.encrypt_stream(data),
             Self::Aes128Ctr(c) => c.apply_keystream(data),
             Self::Aes256Ctr(c) => c.apply_keystream(data),
             Self::ChaCha20Ietf(c) => c.apply_keystream(data),
@@ -87,8 +150,8 @@ impl SsrStreamEncryptor {
 }
 
 enum SsrStreamDecryptor {
-    Aes128Cfb(Aes128CfbDec),
-    Aes256Cfb(Aes256CfbDec),
+    Aes128Cfb(AesCfb128),
+    Aes256Cfb(AesCfb128),
     Aes128Ctr(Aes128Ctr),
     Aes256Ctr(Aes256Ctr),
     ChaCha20Ietf(ChaCha20),
@@ -97,8 +160,8 @@ enum SsrStreamDecryptor {
 impl SsrStreamDecryptor {
     fn new(method: &str, key: &[u8], iv: &[u8]) -> io::Result<Self> {
         match method {
-            "aes-128-cfb" => Ok(Self::Aes128Cfb(Aes128CfbDec::new_from_slices(&key[..16], &iv[..16]).unwrap())),
-            "aes-256-cfb" => Ok(Self::Aes256Cfb(Aes256CfbDec::new_from_slices(&key[..32], &iv[..16]).unwrap())),
+            "aes-128-cfb" => Ok(Self::Aes128Cfb(AesCfb128::new_128(key, iv)?)),
+            "aes-256-cfb" => Ok(Self::Aes256Cfb(AesCfb128::new_256(key, iv)?)),
             "aes-128-ctr" => Ok(Self::Aes128Ctr(Aes128Ctr::new_from_slices(&key[..16], &iv[..16]).unwrap())),
             "aes-256-ctr" => Ok(Self::Aes256Ctr(Aes256Ctr::new_from_slices(&key[..32], &iv[..16]).unwrap())),
             "chacha20-ietf" => Ok(Self::ChaCha20Ietf(ChaCha20::new_from_slices(&key[..32], &iv[..12]).unwrap())),
@@ -111,16 +174,7 @@ impl SsrStreamDecryptor {
 
     fn apply(&mut self, data: &mut [u8]) {
         match self {
-            Self::Aes128Cfb(c) => {
-                for b in data.iter_mut() {
-                    c.decrypt(std::slice::from_mut(b));
-                }
-            }
-            Self::Aes256Cfb(c) => {
-                for b in data.iter_mut() {
-                    c.decrypt(std::slice::from_mut(b));
-                }
-            }
+            Self::Aes128Cfb(c) | Self::Aes256Cfb(c) => c.decrypt_stream(data),
             Self::Aes128Ctr(c) => c.apply_keystream(data),
             Self::Aes256Ctr(c) => c.apply_keystream(data),
             Self::ChaCha20Ietf(c) => c.apply_keystream(data),
@@ -147,7 +201,6 @@ fn build_auth_aes128_preface(
     protocol_name: &str,
     socks_target: &[u8],
 ) -> Vec<u8> {
-    use aes::cipher::{BlockEncrypt, KeyInit};
     let mut hmac_key = Vec::with_capacity(iv.len() + master_key.len());
     hmac_key.extend_from_slice(iv);
     hmac_key.extend_from_slice(master_key);

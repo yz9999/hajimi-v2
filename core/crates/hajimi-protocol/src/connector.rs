@@ -2066,6 +2066,7 @@ pub(crate) async fn open_quic_endpoint_and_conn_ext(
     enable_gecko: bool,
     skip_verify: bool,
 ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_cfg = if skip_verify {
         rustls::ClientConfig::builder_with_provider(provider)
@@ -2166,6 +2167,7 @@ impl rustls::client::danger::ServerCertVerifier for QuicSkipVerifier {
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
+    #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms

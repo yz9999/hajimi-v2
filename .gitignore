@@ -1,12 +1,14 @@
 # Rust & Daemon build artifacts
 **/target/
-Cargo.lock
 
 # Go build artifacts
 dist/
 *.so
 *.dylib
 *.dll
+!daemon/assets/
+!daemon/assets/windows/
+!daemon/assets/windows/wintun.dll
 *.h.bak
 
 # Flutter / Dart build & ephemeral tool directories
