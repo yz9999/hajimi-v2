@@ -105,7 +105,8 @@ pub fn render_sidebar(
                     let active = current_page == target;
                     let (row_rect, resp) =
                         ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0_f32), Sense::click());
-                    if resp.on_hover_text(title).clicked() {
+                    let resp = resp.on_hover_text(title);
+                    if resp.clicked() {
                         action.new_page = Some(target);
                     }
                     let painter = ui.painter();
