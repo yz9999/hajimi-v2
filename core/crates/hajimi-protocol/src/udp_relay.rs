@@ -569,6 +569,64 @@ impl AsyncUdpSession for ShadowsocksUdpSession {
 }
 
 /// Stream-backed `XUDP` Session (`VLESS CMD=0x03 v1.mux.cool:666` / `VMess` Mux).
+
+/// Native VLESS `CMD = 0x02` (`CommandUDP`) session (`[len(2B BE) | payload]`).
+/// Universally supported across Xray-core, Mihomo, and sing-box (including `xtls-rprx-vision`).
+pub struct VlessNativeUdpSession {
+    reader: AsyncMutex<(tokio::io::ReadHalf<BoxedByteStream>, Vec<u8>)>,
+    writer: AsyncMutex<(tokio::io::WriteHalf<BoxedByteStream>, bool)>,
+    bound_target: ProxyTargetAddr,
+}
+
+impl VlessNativeUdpSession {
+    pub fn new(stream: BoxedByteStream, bound_target: ProxyTargetAddr) -> Self {
+        let (rh, wh) = tokio::io::split(stream);
+        Self {
+            reader: AsyncMutex::new((rh, Vec::with_capacity(16384))),
+            writer: AsyncMutex::new((wh, false)),
+            bound_target,
+        }
+    }
+}
+
+impl AsyncUdpSession for VlessNativeUdpSession {
+    fn send_to<'a>(&'a self, payload: &'a [u8], _target: &'a ProxyTargetAddr) -> BoxFuture<'a, io::Result<()>> {
+        Box::pin(async move {
+            if payload.len() > u16::MAX as usize {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "VLESS UDP payload > 65535B"));
+            }
+            let mut frame = Vec::with_capacity(2 + payload.len());
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            frame.extend_from_slice(payload);
+            let mut w = self.writer.lock().await;
+            w.0.write_all(&frame).await?;
+            w.0.flush().await
+        })
+    }
+
+    fn recv_from<'a>(&'a self) -> BoxFuture<'a, io::Result<(Vec<u8>, ProxyTargetAddr)>> {
+        Box::pin(async move {
+            let mut g = self.reader.lock().await;
+            loop {
+                if g.1.len() >= 2 {
+                    let plen = u16::from_be_bytes([g.1[0], g.1[1]]) as usize;
+                    if g.1.len() >= 2 + plen {
+                        let out = g.1[2..2 + plen].to_vec();
+                        g.1.drain(..2 + plen);
+                        return Ok((out, self.bound_target.clone()));
+                    }
+                }
+                let mut tmp = [0u8; 8192];
+                let n = g.0.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "VLESS UDP stream closed"));
+                }
+                g.1.extend_from_slice(&tmp[..n]);
+            }
+        })
+    }
+}
+
 pub struct XudpStreamSession {
     reader: AsyncMutex<( tokio::io::ReadHalf<BoxedByteStream>, Vec<u8> )>,
     writer: AsyncMutex<tokio::io::WriteHalf<BoxedByteStream>>,
@@ -979,8 +1037,14 @@ impl Socks5OutboundUdpSession {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS5 UDP method rejected"));
         }
 
-        // Send UDP ASSOCIATE (0x05, 0x03, 0x00, ATYP=0x01, 0.0.0.0:0)
-        stream.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+        // Send UDP ASSOCIATE matching upstream address family
+        if proxy_ip.is_ipv6() {
+            let mut req = vec![0x05, 0x03, 0x00, 0x04];
+            req.resize(4 + 18, 0);
+            stream.write_all(&req).await?;
+        } else {
+            stream.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+        }
         stream.flush().await?;
 
         let mut rhdr = [0u8; 4];
@@ -1054,19 +1118,122 @@ impl AsyncUdpSession for Socks5OutboundUdpSession {
     }
 }
 
-/// TUIC v5 QUIC `0x05 0x02` `AssocPacket` UDP Session.
+struct TuicFragSlot {
+    created: std::time::Instant,
+    total: u8,
+    addr: ProxyTargetAddr,
+    parts: Vec<Option<Vec<u8>>>,
+}
+
+fn parse_tuic_v5_udp_packet(raw: &[u8]) -> Option<(u16, u16, u8, u8, ProxyTargetAddr, Vec<u8>)> {
+    if raw.len() < 11 || raw[0] != 0x05 || raw[1] != 0x02 {
+        return None;
+    }
+    let assoc_id = u16::from_be_bytes([raw[2], raw[3]]);
+    let pkt_id = u16::from_be_bytes([raw[4], raw[5]]);
+    let frag_total = raw[6];
+    let frag_id = raw[7];
+    if frag_total == 0 || frag_id >= frag_total {
+        return None;
+    }
+    let size = u16::from_be_bytes([raw[8], raw[9]]) as usize;
+    let atyp = raw[10];
+    let (target, hdr_end) = match atyp {
+        0x00 if raw.len() >= 14 => {
+            let dlen = raw[11] as usize;
+            if raw.len() < 14 + dlen + size {
+                return None;
+            }
+            let dom = String::from_utf8_lossy(&raw[12..12 + dlen]).into_owned();
+            let port = u16::from_be_bytes([raw[12 + dlen], raw[13 + dlen]]);
+            (ProxyTargetAddr::Domain(dom, port), 14 + dlen)
+        }
+        0x01 if raw.len() >= 17 + size => {
+            let ip = Ipv4Addr::new(raw[11], raw[12], raw[13], raw[14]);
+            let port = u16::from_be_bytes([raw[15], raw[16]]);
+            (ProxyTargetAddr::Ip(SocketAddr::new(IpAddr::V4(ip), port)), 17)
+        }
+        0x02 if raw.len() >= 29 + size => {
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&raw[11..27]);
+            let port = u16::from_be_bytes([raw[27], raw[28]]);
+            (ProxyTargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(oct)), port)), 29)
+        }
+        0xff if raw.len() >= 11 + size => (ProxyTargetAddr::Domain(String::new(), 0), 11),
+        _ => return None,
+    };
+    Some((
+        assoc_id,
+        pkt_id,
+        frag_total,
+        frag_id,
+        target,
+        raw[hdr_end..hdr_end + size].to_vec(),
+    ))
+}
+
+/// TUIC v5 QUIC `0x05 0x02` `Packet` UDP Session supporting BOTH `udp-relay-mode: native` (QUIC Datagrams
+/// with MTU-aware fragmentation) AND `udp-relay-mode: quic` (QUIC Unidirectional Streams) + `Dissociate (0x05 0x03)`.
 pub struct TuicV5QuicUdpSession {
     conn: quinn::Connection,
     assoc_id: u16,
+    quic_stream_mode: bool,
     pkt_id: AtomicU16,
+    frags: AsyncMutex<std::collections::HashMap<u16, TuicFragSlot>>,
+    uni_rx: AsyncMutex<tokio::sync::mpsc::Receiver<(Vec<u8>, ProxyTargetAddr)>>,
+}
+
+impl Drop for TuicV5QuicUdpSession {
+    fn drop(&mut self) {
+        if self.conn.close_reason().is_none() {
+            let conn = self.conn.clone();
+            let aid = self.assoc_id;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Ok(mut uni) = conn.open_uni().await {
+                        let mut dis = [0x05u8, 0x03, 0, 0];
+                        dis[2..4].copy_from_slice(&aid.to_be_bytes());
+                        let _ = uni.write_all(&dis).await;
+                        let _ = uni.finish();
+                    }
+                });
+            }
+        }
+    }
 }
 
 impl TuicV5QuicUdpSession {
     pub fn new(conn: quinn::Connection) -> Self {
+        Self::new_with_mode(conn, false)
+    }
+
+    pub fn new_with_mode(conn: quinn::Connection, quic_stream_mode: bool) -> Self {
+        let assoc_id = rand::thread_rng().gen::<u16>().max(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        if quic_stream_mode {
+            let c_bg = conn.clone();
+            tokio::spawn(async move {
+                while let Ok(mut uni) = c_bg.accept_uni().await {
+                    let tx_c = tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(raw) = uni.read_to_end(65535 + 64).await {
+                            if let Some((aid, _pid, ft, _fi, tgt, data)) = parse_tuic_v5_udp_packet(&raw) {
+                                if aid == assoc_id && ft == 1 {
+                                    let _ = tx_c.send((data, tgt)).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
         Self {
             conn,
-            assoc_id: rand::thread_rng().gen::<u16>().max(1),
+            assoc_id,
+            quic_stream_mode,
             pkt_id: AtomicU16::new(1),
+            frags: AsyncMutex::new(std::collections::HashMap::new()),
+            uni_rx: AsyncMutex::new(rx),
         }
     }
 }
@@ -1075,76 +1242,113 @@ impl AsyncUdpSession for TuicV5QuicUdpSession {
     fn send_to<'a>(&'a self, payload: &'a [u8], target: &'a ProxyTargetAddr) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let pid = self.pkt_id.fetch_add(1, Ordering::Relaxed);
-            let mut pkt = Vec::with_capacity(32 + payload.len());
-            pkt.extend_from_slice(&[0x05, 0x02]); // TUIC v5 AssocPacket
-            pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
-            pkt.extend_from_slice(&pid.to_be_bytes());
-            pkt.push(1); // frag_total = 1
-            pkt.push(0); // frag_id = 0
-            pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-            match target {
-                ProxyTargetAddr::Domain(d, port) => {
-                    let b = d.as_bytes();
-                    pkt.push(0x00);
-                    pkt.push(b.len().min(255) as u8);
-                    pkt.extend_from_slice(&b[..b.len().min(255)]);
-                    pkt.extend_from_slice(&port.to_be_bytes());
-                }
-                ProxyTargetAddr::Ip(SocketAddr::V4(v4)) => {
-                    pkt.push(0x01);
-                    pkt.extend_from_slice(&v4.ip().octets());
-                    pkt.extend_from_slice(&v4.port().to_be_bytes());
-                }
-                ProxyTargetAddr::Ip(SocketAddr::V6(v6)) => {
-                    pkt.push(0x02);
-                    pkt.extend_from_slice(&v6.ip().octets());
-                    pkt.extend_from_slice(&v6.port().to_be_bytes());
-                }
+            let mut addr_wire = Vec::with_capacity(32);
+            crate::connector::encode_tuic_v5_addr(target, &mut addr_wire);
+
+            if self.quic_stream_mode {
+                let mut pkt = Vec::with_capacity(10 + addr_wire.len() + payload.len());
+                pkt.extend_from_slice(&[0x05, 0x02]);
+                pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
+                pkt.extend_from_slice(&pid.to_be_bytes());
+                pkt.push(1);
+                pkt.push(0);
+                pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                pkt.extend_from_slice(&addr_wire);
+                pkt.extend_from_slice(payload);
+
+                let mut uni = self
+                    .conn
+                    .open_uni()
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC v5 UDP uni stream failed: {e}")))?;
+                uni.write_all(&pkt)
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+                let _ = uni.finish();
+                return Ok(());
             }
-            pkt.extend_from_slice(payload);
-            self.conn
-                .send_datagram(Bytes::from(pkt))
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC v5 UDP datagram failed: {e}")))
+
+            let max_chunk = self
+                .conn
+                .max_datagram_size()
+                .unwrap_or(1200)
+                .saturating_sub(12 + addr_wire.len())
+                .max(512);
+            let slices: Vec<&[u8]> = if payload.is_empty() {
+                vec![&[][..]]
+            } else {
+                payload.chunks(max_chunk).collect()
+            };
+            let frag_total = slices.len().min(64) as u8;
+            for (frag_id, ch) in slices.into_iter().take(frag_total as usize).enumerate() {
+                let addr_part: &[u8] = if frag_id == 0 { &addr_wire } else { &[0xff] };
+                let mut pkt = Vec::with_capacity(10 + addr_part.len() + ch.len());
+                pkt.extend_from_slice(&[0x05, 0x02]);
+                pkt.extend_from_slice(&self.assoc_id.to_be_bytes());
+                pkt.extend_from_slice(&pid.to_be_bytes());
+                pkt.push(frag_total);
+                pkt.push(frag_id as u8);
+                pkt.extend_from_slice(&(ch.len() as u16).to_be_bytes());
+                pkt.extend_from_slice(addr_part);
+                pkt.extend_from_slice(ch);
+                self.conn
+                    .send_datagram(Bytes::from(pkt))
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC v5 UDP datagram failed: {e}")))?;
+            }
+            Ok(())
         })
     }
 
     fn recv_from<'a>(&'a self) -> BoxFuture<'a, io::Result<(Vec<u8>, ProxyTargetAddr)>> {
         Box::pin(async move {
+            if self.quic_stream_mode {
+                let mut rx = self.uni_rx.lock().await;
+                return rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionReset, "TUIC v5 UDP uni stream closed"));
+            }
             loop {
                 let raw = self
                     .conn
                     .read_datagram()
                     .await
                     .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e.to_string()))?;
-                if raw.len() < 11 || raw[0] != 0x05 || raw[1] != 0x02 {
+                let Some((aid, pid, frag_total, frag_id, target, chunk)) = parse_tuic_v5_udp_packet(&raw) else {
+                    continue;
+                };
+                if aid != self.assoc_id {
                     continue;
                 }
-                let size = u16::from_be_bytes([raw[8], raw[9]]) as usize;
-                let atyp = raw[10];
-                let (target, hdr_end) = match atyp {
-                    0x00 if raw.len() >= 14 => {
-                        let dlen = raw[11] as usize;
-                        if raw.len() < 12 + dlen + 2 + size {
-                            continue;
-                        }
-                        let dom = String::from_utf8_lossy(&raw[12..12 + dlen]).into_owned();
-                        let port = u16::from_be_bytes([raw[12 + dlen], raw[12 + dlen + 1]]);
-                        (ProxyTargetAddr::Domain(dom, port), 14 + dlen)
+                if frag_total == 1 {
+                    return Ok((chunk, target));
+                }
+                let mut map = self.frags.lock().await;
+                if map.len() >= 128 {
+                    map.retain(|_, s| s.created.elapsed() < std::time::Duration::from_secs(5));
+                }
+                let slot = map.entry(pid).or_insert_with(|| TuicFragSlot {
+                    created: std::time::Instant::now(),
+                    total: frag_total,
+                    addr: target.clone(),
+                    parts: vec![None; frag_total as usize],
+                });
+                if slot.total != frag_total {
+                    map.remove(&pid);
+                    continue;
+                }
+                if frag_id == 0 {
+                    slot.addr = target;
+                }
+                slot.parts[frag_id as usize] = Some(chunk);
+                if slot.parts.iter().all(|p| p.is_some()) {
+                    let done = map.remove(&pid).unwrap();
+                    let mut full = Vec::new();
+                    for part in done.parts.into_iter().flatten() {
+                        full.extend_from_slice(&part);
                     }
-                    0x01 if raw.len() >= 17 + size => {
-                        let ip = Ipv4Addr::new(raw[11], raw[12], raw[13], raw[14]);
-                        let port = u16::from_be_bytes([raw[15], raw[16]]);
-                        (ProxyTargetAddr::Ip(SocketAddr::new(IpAddr::V4(ip), port)), 17)
-                    }
-                    0x02 if raw.len() >= 29 + size => {
-                        let mut oct = [0u8; 16];
-                        oct.copy_from_slice(&raw[11..27]);
-                        let port = u16::from_be_bytes([raw[27], raw[28]]);
-                        (ProxyTargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(oct)), port)), 29)
-                    }
-                    _ => continue,
-                };
-                return Ok((raw[hdr_end..hdr_end + size].to_vec(), target));
+                    return Ok((full, done.addr));
+                }
             }
         })
     }
@@ -1166,6 +1370,8 @@ impl MasqueH2UdpSession {
         target: &ProxyTargetAddr,
     ) -> io::Result<Self> {
         let (mut client, h2_conn) = h2::client::Builder::new()
+            .initial_window_size(2 * 1024 * 1024)
+            .initial_connection_window_size(16 * 1024 * 1024)
             .enable_push(false)
             .handshake(tls_stream)
             .await
@@ -1175,7 +1381,13 @@ impl MasqueH2UdpSession {
         });
 
         let masque_path = build_masque_udp_path(target);
-        let uri = format!("https://{authority_host}{masque_path}");
+        let clean_host = authority_host.trim().trim_matches(['[', ']']);
+        let auth_fmt = if clean_host.contains(':') {
+            format!("[{clean_host}]")
+        } else {
+            clean_host.to_string()
+        };
+        let uri = format!("https://{auth_fmt}{masque_path}");
         let mut builder = http::Request::builder()
             .method(http::Method::GET)
             .uri(&uri)
@@ -1380,11 +1592,37 @@ impl OutboundConnector {
                 Ok(Arc::new(sess))
             }
             OutboundProtocolKind::VlessRealityVision => {
-                let base = self.dial_stream_carrier(node, server_sa, sni_host).await?;
+                let is_vision = node
+                    .opt("flow")
+                    .map(|f| f.to_ascii_lowercase().starts_with("xtls-rprx-vision"))
+                    .unwrap_or(false);
+                let (base, splice_ctrl) = self
+                    .dial_stream_carrier_ext(node, server_sa, sni_host, is_vision)
+                    .await?;
                 let uuid_str = node.uuid.as_deref().or(node.credential.as_deref()).unwrap_or("");
-                let mux_target = ProxyTargetAddr::Domain("v1.mux.cool".to_string(), 666);
-                let vless_mux = crate::connector::establish_vless_cmd_stream(base, uuid_str, 0x03, false, &mux_target).await?;
-                Ok(Arc::new(XudpStreamSession::new(vless_mux)))
+                if is_vision {
+                    let vless_mux = crate::connector::establish_vless_cmd_stream_with_splice(
+                        base,
+                        uuid_str,
+                        0x03,
+                        true,
+                        splice_ctrl,
+                        initial_target,
+                    )
+                    .await?;
+                    Ok(Arc::new(XudpStreamSession::new(vless_mux)))
+                } else {
+                    let vless_udp = crate::connector::establish_vless_cmd_stream_with_splice(
+                        base,
+                        uuid_str,
+                        0x02,
+                        false,
+                        None,
+                        initial_target,
+                    )
+                    .await?;
+                    Ok(Arc::new(VlessNativeUdpSession::new(vless_udp, initial_target.clone())))
+                }
             }
             OutboundProtocolKind::VmessAead => {
                 let base = self.dial_stream_carrier(node, server_sa, sni_host).await?;
@@ -1448,6 +1686,10 @@ impl OutboundConnector {
             }
             OutboundProtocolKind::TuicV5 => {
                 let alpn_str = node.opt("alpn").unwrap_or("h3");
+                let quic_mode = node
+                    .opt("udp-relay-mode")
+                    .map(|m| m.eq_ignore_ascii_case("quic"))
+                    .unwrap_or(false);
                 let conn = crate::connector::dial_authenticated_tuic_v5_quic(
                     server_sa,
                     sni_host,
@@ -1457,7 +1699,7 @@ impl OutboundConnector {
                     node.skip_cert_verify,
                 )
                 .await?;
-                Ok(Arc::new(TuicV5QuicUdpSession::new(conn)))
+                Ok(Arc::new(TuicV5QuicUdpSession::new_with_mode(conn, quic_mode)))
             }
             OutboundProtocolKind::SnellV5 => {
                 let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
@@ -1557,8 +1799,39 @@ impl OutboundConnector {
                     Ok(Arc::new(TrustTunnelUdp2Session::new(stream)))
                 }
             }
+            OutboundProtocolKind::Sudoku => {
+                let mut sudoku_node = node.clone();
+                sudoku_node.extra.insert("morph".to_string(), "off".to_string());
+                let base = self.dial_stream_carrier(&sudoku_node, server_sa, sni_host).await?;
+                let key = node
+                    .opt("key")
+                    .or(node.credential.as_deref())
+                    .unwrap_or("hajimi-sudoku");
+                let aead = node
+                    .opt("aead-method")
+                    .or(node.cipher.as_deref())
+                    .unwrap_or("chacha20-poly1305");
+                let pad_min: u8 = node.opt("padding-min").and_then(|s| s.parse().ok()).unwrap_or(2);
+                let pad_max: u8 = node.opt("padding-max").and_then(|s| s.parse().ok()).unwrap_or(7);
+                let pure_down = node.flag("enable-pure-downlink", true);
+                let disable_mask = node.flag("disable-http-mask", false) || !node.flag("http-mask", true);
+                let mask_host = node.opt("http-mask-host").unwrap_or(sni_host);
+                let opts = crate::sudoku::SudokuDialOptions {
+                    key,
+                    aead_method: aead,
+                    table_type: node.opt("table-type"),
+                    custom_table: node.opt("custom-table"),
+                    padding_min: pad_min,
+                    padding_max: pad_max,
+                    enable_pure_downlink: pure_down,
+                    disable_http_mask: disable_mask,
+                    mask_host,
+                };
+                let sess = crate::sudoku::establish_sudoku_uot_session(base, &opts).await?;
+                Ok(Arc::new(sess))
+            }
             _ => {
-                // Official sing-box UoT v2 (`sp.v2.udp-over-tcp.arpa:0`) over AnyTLS / Sudoku / SSH / SSR
+                // Official sing-box UoT v2 (`sp.v2.udp-over-tcp.arpa:0`) over AnyTLS / SSH / SSR
                 let uot_target = ProxyTargetAddr::Domain(ANYTLS_UOT_V2_MAGIC_DOMAIN.to_string(), 0);
                 let stream = self.connect_node(node, server_ip, &uot_target).await?;
                 Ok(Arc::new(UotFramedSession::new(stream)))

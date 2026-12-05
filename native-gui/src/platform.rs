@@ -1,5 +1,5 @@
-//! Cross-Platform Native OS Integration (`v0.7.0`):
-//! - Native File Picker Dialogs (`GetOpenFileNameW` on Windows, `osascript` on macOS, `zenity`/`kdialog` on Linux)
+//! Cross-Platform Native OS Integration (`v0.9.4`):
+//! - Native Open/Save File Dialogs (`GetOpenFileNameW` / `GetSaveFileNameW` on Windows, `osascript` on macOS, `zenity`/`kdialog` on Linux)
 //! - System HTTP/HTTPS Proxy Configuration (`HKCU\...\Internet Settings`, `networksetup`, `gsettings`)
 //! - Bundled WHQL `wintun.dll` Offline Extraction & UAC `ShellExecuteW("runas")` One-Click Elevation
 
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::{env, fs};
 
 #[cfg(all(windows, feature = "embed-win-bundle"))]
-const EMBEDDED_DAEMON_EXE: &[u8] = include_bytes!("../../daemon/assets/windows/wintun.dll"); // fallback overridden below if env set
+const EMBEDDED_DAEMON_EXE: &[u8] = include_bytes!("../../daemon/assets/windows/wintun.dll");
 #[cfg(all(windows, feature = "embed-win-bundle"))]
 const ACTUAL_DAEMON_EXE: &[u8] = include_bytes!(env!("HAJIMI_WIN_DAEMON_EXE"));
 
@@ -33,40 +33,40 @@ pub fn app_data_dir() -> PathBuf {
 }
 
 #[cfg(windows)]
-pub fn pick_local_subscription_file() -> Option<PathBuf> {
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
+#[repr(C)]
+struct WinOpenSaveFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: *mut std::ffi::c_void,
+    h_instance: *mut std::ffi::c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *const std::ffi::c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut std::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
 
-    #[repr(C)]
-    struct OpenFileNameW {
-        l_struct_size: u32,
-        hwnd_owner: *mut c_void,
-        h_instance: *mut c_void,
-        lpstr_filter: *const u16,
-        lpstr_custom_filter: *mut u16,
-        n_max_cust_filter: u32,
-        n_filter_index: u32,
-        lpstr_file: *mut u16,
-        n_max_file: u32,
-        lpstr_file_title: *mut u16,
-        n_max_file_title: u32,
-        lpstr_initial_dir: *const u16,
-        lpstr_title: *const u16,
-        flags: u32,
-        n_file_offset: u16,
-        n_file_extension: u16,
-        lpstr_def_ext: *const u16,
-        l_cust_data: isize,
-        lpfn_hook: *const c_void,
-        lp_template_name: *const u16,
-        pv_reserved: *mut c_void,
-        dw_reserved: u32,
-        flags_ex: u32,
-    }
+#[cfg(windows)]
+pub fn pick_local_subscription_file() -> Option<PathBuf> {
+    use std::ptr::{null, null_mut};
 
     #[link(name = "comdlg32")]
     extern "system" {
-        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn GetOpenFileNameW(lpofn: *mut WinOpenSaveFileNameW) -> i32;
     }
 
     let filter_str = "订阅与配置文件 (*.yaml;*.yml;*.conf;*.txt;*.json;*.jsonc)\0*.yaml;*.yml;*.conf;*.txt;*.json;*.jsonc\0所有文件 (*.*)\0*.*\0\0";
@@ -74,8 +74,8 @@ pub fn pick_local_subscription_file() -> Option<PathBuf> {
     let title_w: Vec<u16> = "选择要导入的本地订阅或配置文件\0".encode_utf16().collect();
     let mut file_buf = vec![0u16; 4096];
 
-    let mut ofn = OpenFileNameW {
-        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+    let mut ofn = WinOpenSaveFileNameW {
+        l_struct_size: std::mem::size_of::<WinOpenSaveFileNameW>() as u32,
         hwnd_owner: null_mut(),
         h_instance: null_mut(),
         lpstr_filter: filter_w.as_ptr(),
@@ -110,6 +110,61 @@ pub fn pick_local_subscription_file() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
+    use std::ptr::{null, null_mut};
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(lpofn: *mut WinOpenSaveFileNameW) -> i32;
+    }
+
+    let filter_str = "日志文件 (*.log;*.txt)\0*.log;*.txt\0所有文件 (*.*)\0*.*\0\0";
+    let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
+    let title_w: Vec<u16> = "导出 Hajimi 内核日志\0".encode_utf16().collect();
+    let def_ext_w: Vec<u16> = "log\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 4096];
+    for (idx, ch) in default_filename.encode_utf16().take(4000).enumerate() {
+        file_buf[idx] = ch;
+    }
+
+    let mut ofn = WinOpenSaveFileNameW {
+        l_struct_size: std::mem::size_of::<WinOpenSaveFileNameW>() as u32,
+        hwnd_owner: null_mut(),
+        h_instance: null_mut(),
+        lpstr_filter: filter_w.as_ptr(),
+        lpstr_custom_filter: null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: null(),
+        lpstr_title: title_w.as_ptr(),
+        // OFN_OVERWRITEPROMPT (0x2) | OFN_PATHMUSTEXIST (0x800) | OFN_NOCHANGEDIR (0x8)
+        flags: 0x0000_0002 | 0x0000_0800 | 0x0000_0008,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext_w.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: null(),
+        lp_template_name: null(),
+        pv_reserved: null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok != 0 {
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        if end > 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])));
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "macos")]
 pub fn pick_local_subscription_file() -> Option<PathBuf> {
     let out = std::process::Command::new("osascript")
@@ -117,6 +172,25 @@ pub fn pick_local_subscription_file() -> Option<PathBuf> {
             "-e",
             "POSIX path of (choose file with prompt \"选择本地订阅或配置文件 (.yaml / .conf / .txt / .json)\")",
         ])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
+    let script = format!(
+        "POSIX path of (choose file name with prompt \"导出 Hajimi 内核日志\" default name \"{}\")",
+        default_filename.replace('"', "")
+    );
+    let out = std::process::Command::new("osascript")
+        .args(["-e", &script])
         .output()
         .ok()?;
     if out.status.success() {
@@ -155,6 +229,53 @@ pub fn pick_local_subscription_file() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
+    let z_file = format!("--filename={default_filename}");
+    if let Ok(out) = std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title=导出 Hajimi 内核日志",
+            &z_file,
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        } else if out.status.code() == Some(1) {
+            // User explicitly cancelled zenity dialog
+            return None;
+        }
+    }
+
+    if let Ok(out) = std::process::Command::new("kdialog")
+        .args(["--getsavefilename", default_filename, "*.log *.txt"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        } else if out.status.code() == Some(1) {
+            return None;
+        }
+    }
+
+    // Fallback when neither zenity nor kdialog is installed on Linux
+    let dir = env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .filter(|d| d.exists())
+        .unwrap_or_else(|| app_data_dir().join("logs"));
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join(default_filename))
 }
 
 pub fn extract_bundled_windows_binaries(data_dir: &Path) {

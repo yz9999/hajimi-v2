@@ -1269,7 +1269,7 @@ impl FecDecoder {
 // 4. Multiplexed Client Session (SACK Fast-Retransmit + Adaptive SRTT + Coalesced ACK)
 // ============================================================================
 
-const MAX_UNACKED_SEGS: usize = 512;
+const MAX_UNACKED_SEGS: usize = 2048;
 const MAX_CONNECT_INIT_BYTES: usize = 900;
 
 struct AdaptiveRttEstimator {
@@ -1948,7 +1948,7 @@ impl QVeilClientSession {
                                     }
                                 }
                             }
-                            if st.tx_unacked.len() < MAX_UNACKED_SEGS / 2 {
+                            if st.tx_unacked.len() < (MAX_UNACKED_SEGS * 3) / 4 {
                                 if let Some(w) = st.write_waker.take() {
                                     w.wake();
                                 }
@@ -2239,7 +2239,7 @@ impl AsyncWrite for QVeilTcpStream {
             let avail_segs = if is_tcp_outer {
                 16
             } else {
-                (MAX_UNACKED_SEGS - st.tx_unacked.len()).clamp(1, 32)
+                (MAX_UNACKED_SEGS - st.tx_unacked.len()).clamp(1, 64)
             };
             let take = src.len().min(avail_segs * max_slice);
             written = take;
@@ -2566,6 +2566,8 @@ async fn establish_qveil_udp_session(
     let mut rx_buf = vec![0u8; 4096];
     let mut early_short_pkts: Vec<Vec<u8>> = Vec::new();
     let mut next_retx = Instant::now() + Duration::from_millis(160);
+    let mut retx_attempts = 0u32;
+    let mut active_hs_port = init_port;
     let hs_start = Instant::now();
 
     let (c2s, s2c) = loop {
@@ -2610,11 +2612,22 @@ async fn establish_qveil_udp_session(
             Ok(Err(e)) => return Err(e),
             _ => {
                 if Instant::now() >= next_retx {
+                    retx_attempts += 1;
+                    if let Some(ref pool) = hop_pool {
+                        let cand_port = if retx_attempts % 2 == 1 {
+                            pool.pick_random(active_hs_port)
+                        } else {
+                            init_port
+                        };
+                        if cand_port != active_hs_port && udp.connect(SocketAddr::new(server_ip, cand_port)).await.is_ok() {
+                            active_hs_port = cand_port;
+                        }
+                    }
                     let _ = udp.send(&p0).await;
                     if split_at < ch_bytes.len() {
                         let _ = udp.send(&p1).await;
                     }
-                    next_retx = Instant::now() + Duration::from_millis(200);
+                    next_retx = Instant::now() + Duration::from_millis(180);
                 }
             }
         }
@@ -2627,7 +2640,7 @@ async fn establish_qveil_udp_session(
         let _ = udp.send(&hs_mimic).await;
     }
 
-    let (async_tx, mut async_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (async_tx, mut async_rx) = mpsc::channel::<Vec<u8>>(2048);
     let sess = QVeilClientSession::new(
         c2s,
         s2c,
@@ -2666,7 +2679,7 @@ async fn establish_qveil_udp_session(
     if let Some(pool) = hop_pool {
         let sess_hop = sess.clone();
         tokio::spawn(async move {
-            let mut cur_port = init_port;
+            let mut cur_port = active_hs_port;
             loop {
                 let wait_ms = if hop_interval.1 > hop_interval.0 {
                     rand::thread_rng().gen_range(hop_interval.0..=hop_interval.1)

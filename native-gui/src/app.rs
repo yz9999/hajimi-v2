@@ -1,7 +1,4 @@
 //! Modular Top-Level Desktop Application Orchestrator (`HajimiApp`, `v0.9.4`).
-//! Coordinates `ThemeManager` (53 high-order token themes + L1/L2/L3 layouts), `UiRuntimeCache`,
-//! `⌘K` / `Ctrl+K` Global Command Palette, `⌘R` speedtest, `⌘1..⌘9` page shortcuts,
-//! live Anti-DPI Side-Channel Traffic Morphing, drag-and-drop import, and `<0.2%` idle GPU scheduling.
 
 use crate::components::sidebar::render_sidebar;
 use crate::components::titlebar::render_frameless_titlebar;
@@ -10,10 +7,10 @@ use crate::components::widgets::soft_button;
 use crate::pages::dashboard::{render_dashboard, DashboardEvent, DashboardProps};
 use crate::pages::monitor::{
     render_connections_page, render_diagnostics_page, render_logs_page, render_themes_page,
-    ConnectionsEvent, MonitorState,
+    ConnectionsEvent, LogsEvent, MonitorState,
 };
 use crate::pages::profiles::{render_profiles_page, ProfilesEvent, ProfilesPageState};
-use crate::pages::proxies::{render_proxies_page, ProxiesEvent, ProxiesPageState};
+use crate::pages::proxies::{render_proxies_page, NodeConfigForm, ProxiesEvent, ProxiesPageState};
 use crate::pages::rules_dns::{render_dns_page, render_rules_page, DnsEvent, RulesDnsState, RulesEvent};
 use crate::platform;
 use crate::state::{parse_rules_from_conf, NavPage, RuleViewRow, UiRuntimeCache};
@@ -28,7 +25,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CONF_TEXT: &str = include_str!("../../hajimi.example.conf");
 
@@ -132,19 +129,18 @@ impl HajimiApp {
         let mut tun_enabled = false;
         let mut show_tun_wizard = flags.open_wizard;
         let mut tun_wizard_last_err = None;
-        let mut init_banner =
-            "Hajimi Desktop v0.9.4 已就绪 · 按 ⌘K 唤起指令流 · ⌘R 全节点测速 · ⌘1..9 切换视图".to_string();
+        let mut init_banner: Option<String> = None;
 
         if flags.auto_enable_tun {
             match platform::try_activate_tun(&engine, &data_dir) {
                 Ok(msg) => {
                     tun_enabled = true;
-                    init_banner = msg;
+                    init_banner = Some(msg);
                 }
                 Err(err) => {
                     show_tun_wizard = true;
                     tun_wizard_last_err = Some(err.clone());
-                    init_banner = format!("TUN 启动引导: {err}");
+                    init_banner = Some(format!("TUN 启动引导: {err}"));
                 }
             }
         }
@@ -185,7 +181,7 @@ impl HajimiApp {
             profiles_st,
             rules_dns_st,
             monitor_st,
-            banner_msg: Arc::new(Mutex::new(Some(init_banner))),
+            banner_msg: Arc::new(Mutex::new(init_banner)),
         };
 
         app.sync_dns_from_engine();
@@ -218,12 +214,9 @@ impl HajimiApp {
         self.engine.set_outbound_mode(nm);
         self.cache.refresh_now(&self.engine);
         let msg = match nm {
-            "global" => format!(
-                "已切换至【全局代理】：跳过所有分流/阻断规则，公网流量统一走 [{}]",
-                self.cache.global_outbound
-            ),
-            "direct" => "已切换至【全局直连】：本机流量 100% 经物理网卡直连".to_string(),
-            _ => "已切换至【规则分流】：按顺序前缀树 + Zero-RTT SNI 嗅探智能分流国内直连与海外代理".to_string(),
+            "global" => format!("已切换至全局代理：当前出站 [{}]", self.cache.global_outbound),
+            "direct" => "已切换至全局直连".to_string(),
+            _ => "已切换至规则分流".to_string(),
         };
         self.set_banner(msg);
     }
@@ -232,9 +225,9 @@ impl HajimiApp {
         self.engine.set_traffic_morph_mode(mode);
         self.cache.refresh_now(&self.engine);
         let desc = match mode {
-            TrafficMorphMode::Off => "已切换抗侧信道包长整形为【直通模式】：零分帧开销，适合高速内网与大吞吐下载",
-            TrafficMorphMode::Balanced => "已切换抗侧信道包长整形为【握手重分帧】：首 8 帧随机双峰切分，隐匿 TLS 指纹且无吞吐折损",
-            TrafficMorphMode::Stealth => "已切换抗侧信道包长整形为【全周期隐匿】：全程打散固定 MTU 与 AEAD 包长指纹",
+            TrafficMorphMode::Off => "已切换包长整形为：直通模式",
+            TrafficMorphMode::Balanced => "已切换包长整形为：握手重分帧",
+            TrafficMorphMode::Stealth => "已切换包长整形为：全周期隐匿",
         };
         self.set_banner(desc);
     }
@@ -316,7 +309,6 @@ impl HajimiApp {
         }
     }
 
-    /// Syncs inserted or removed rules back into `profile_editor_text` & `hajimi.conf` when in `.conf` or YAML mode.
     fn persist_rule_insert_to_conf(&mut self, rule_line: &str) {
         let mut txt = self.profiles_st.profile_editor_text.clone();
         if let Some(pos) = txt.find("[Rule]") {
@@ -370,7 +362,7 @@ impl HajimiApp {
                     .map(|f| f.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src_path.display().to_string());
                 self.set_banner(format!(
-                    "已加载 [{fname}] · 识别为 {fmt_label}（共 {p_cnt} 个节点 / {r_cnt} 条分流规则）"
+                    "已加载 [{fname}] · {fmt_label}（{p_cnt} 个节点 / {r_cnt} 条规则）"
                 ));
             }
             Err(e) => self.set_banner(format!("解析本地文件失败: {e}")),
@@ -389,77 +381,95 @@ impl HajimiApp {
             let map = eng.probe_all_nodes_latency().await;
             flag.store(false, Ordering::SeqCst);
             if let Ok(mut b) = banner.lock() {
-                *b = Some(format!(
-                    "全协议并发探测完成：{} 个可达节点已更新真实握手 RTT 与 EWMA 抖动并注入 UCB1 NQI 评分器",
-                    map.len()
-                ));
+                *b = Some(format!("并发测速完成：{} 个可达节点已更新延迟", map.len()));
             }
             ctx_c.request_repaint();
         });
     }
 
-    fn handle_add_custom_node(&mut self) {
-        let st = &self.proxies_st;
-        if st.new_node_server.trim().is_empty() {
-            self.set_banner("请填写节点服务器域名或 IP 地址");
-            return;
-        }
-        let port: u16 = st.new_node_port.trim().parse().unwrap_or(443);
-        let uri_or_line = if st.new_node_proto == "qveil" {
-            let sid = if st.new_node_qveil_sid.trim().len() == 16 {
-                st.new_node_qveil_sid.trim()
-            } else {
-                "0102030405060708"
-            };
-            format!(
-                "qveil://{}@{}:{}?sni={}&sid={}&mode=auto&hop={}#{}",
-                st.new_node_secret.trim(),
-                st.new_node_server.trim(),
-                port,
-                st.new_node_qveil_sni.trim(),
-                sid,
-                st.new_node_qveil_hop.trim(),
-                st.new_node_name.trim()
-            )
-        } else {
-            format!(
-                "[Proxy]\n{} = {}, {}, {}, password={}, uuid={}, network={}\n",
-                st.new_node_name.trim(),
-                st.new_node_proto,
-                st.new_node_server.trim(),
-                port,
-                st.new_node_secret.trim(),
-                st.new_node_secret.trim(),
-                st.new_node_carrier
-            )
-        };
-        if st.new_node_proto == "qveil" {
-            let n = self.engine.import_subscription_content(&uri_or_line);
-            if n > 0 {
-                self.proxies_st.show_add_node = false;
-                self.cache.mark_dirty();
-                self.set_banner(format!("已添加 QVeil 节点 [{}]", self.proxies_st.new_node_name));
-            } else {
-                self.set_banner("QVeil 公钥需为 32 字节 Base64，SID 需为 16 位 Hex");
+    fn handle_open_edit_node(&mut self, node_name: &str) {
+        let prof = self.engine.current_profile_json();
+        if let Some(arr) = prof.get("proxies").and_then(|v| v.as_array()) {
+            if let Some(found) = arr
+                .iter()
+                .find(|item| item.get("name").and_then(|x| x.as_str()) == Some(node_name))
+            {
+                self.proxies_st.form = NodeConfigForm::from_node_json(found);
+                self.proxies_st.modal_err = None;
+                self.proxies_st.show_node_modal = true;
+                return;
             }
-        } else if let Ok(parsed) = hajimi_core::config::HajimiProfile::parse_conf(&uri_or_line) {
-            if parsed.proxies.first().is_some() {
-                let mut merged = self.profiles_st.profile_editor_text.clone();
-                if let Some(pos) = merged.find("[Proxy]") {
-                    let line_only = uri_or_line.trim_start_matches("[Proxy]\n");
-                    merged.insert_str(pos + "[Proxy]".len(), &format!("\n{}", line_only.trim()));
-                    if self.engine.reload(&merged).is_ok() {
-                        self.profiles_st.profile_editor_text = merged.clone();
-                        let _ = fs::write(&self.conf_path, &merged);
-                        self.proxies_st.show_add_node = false;
-                        self.cache.mark_dirty();
-                        self.set_banner(format!("已保存并激活节点 [{}]", self.proxies_st.new_node_name));
-                    }
+        }
+        self.set_banner(format!("未找到节点 [{node_name}] 的配置项"));
+    }
+
+    fn handle_save_node_modal(&mut self, original_name: Option<String>, snippet: &str) {
+        let spec_res: Result<hajimi_core::hajimi_protocol::quic_mux::OutboundNodeSpec, String> =
+            if snippet.trim_start().contains("://") {
+                hajimi_core::config::HajimiProfile::parse_subscription_uris(snippet)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "无法解析节点配置链接，请检查公钥/SID 格式".to_string())
+            } else {
+                hajimi_core::clash_yaml::parse_clash_yaml_profile(snippet)
+                    .map_err(|e| format!("节点参数校验失败: {e}"))
+                    .and_then(|(p, _)| {
+                        p.proxies
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| "未能生成有效节点配置".to_string())
+                    })
+            };
+
+        match spec_res.and_then(|spec| {
+            let saved_name = spec.name.clone();
+            self.engine
+                .upsert_outbound_node(original_name.as_deref(), spec)
+                .map(|()| saved_name)
+        }) {
+            Ok(saved_name) => {
+                self.proxies_st.show_node_modal = false;
+                self.proxies_st.modal_err = None;
+                self.cache.refresh_now(&self.engine);
+                self.set_banner(if original_name.is_some() {
+                    format!("已更新节点配置 [{saved_name}]")
                 } else {
-                    let _ = self.engine.import_any_local_profile(&uri_or_line, false);
-                    self.proxies_st.show_add_node = false;
-                    self.cache.mark_dirty();
-                }
+                    format!("已添加节点 [{saved_name}]")
+                });
+            }
+            Err(err) => {
+                self.proxies_st.modal_err = Some(err);
+            }
+        }
+    }
+
+    fn handle_import_share_links(&mut self, raw: &str) {
+        match self.engine.import_share_links(raw) {
+            Ok(names) => {
+                let cnt = names.len();
+                let preview = names.into_iter().take(3).collect::<Vec<_>>().join("、");
+                self.proxies_st.share_links_input.clear();
+                self.proxies_st.share_modal_err = None;
+                self.proxies_st.show_share_modal = false;
+                self.cache.refresh_now(&self.engine);
+                self.set_banner(format!("成功通过分享链接导入 {cnt} 个节点（{preview}）"));
+            }
+            Err(err) => {
+                self.proxies_st.share_modal_err = Some(err);
+            }
+        }
+    }
+
+    fn handle_export_logs(&mut self, log_text: &str) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let default_name = format!("hajimi-logs-{ts}.log");
+        if let Some(dst) = platform::save_log_file_dialog(&default_name) {
+            match fs::write(&dst, log_text) {
+                Ok(()) => self.set_banner(format!("日志已导出至: {}", dst.display())),
+                Err(e) => self.set_banner(format!("保存日志文件失败: {e}")),
             }
         }
     }
@@ -487,7 +497,7 @@ impl HajimiApp {
         let mut run_probe = false;
         let mut flush_dns = false;
 
-        egui::Window::new("⌘K 全局快捷命令流")
+        egui::Window::new("⌘K 快捷命令")
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
@@ -505,7 +515,7 @@ impl HajimiApp {
                     ui.label(RichText::new("⌘K").size(13.0_f32).monospace().strong().color(p.accent));
                     let edit_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.cmd_palette_query)
-                            .hint_text("搜索节点名、协议 (VLESS/HY2/QVeil)、抗DPI分帧、模式或 53 款主题...")
+                            .hint_text("搜索节点、模式或主题...")
                             .desired_width((ui.available_width() - 68.0_f32).max(200.0_f32)),
                     );
                     if self.cmd_palette_focus_pending {
@@ -527,17 +537,17 @@ impl HajimiApp {
                     .max_height(335.0_f32)
                     .show(ui, |ui| {
                         let quick_cmds: &[(&str, &str, u8)] = &[
-                            ("切换为【智能规则分流】模式", "MODE · RULE", 1),
+                            ("切换为【规则分流】模式", "MODE · RULE", 1),
                             ("切换为【全局代理】模式", "MODE · GLOBAL", 2),
                             ("切换为【全局直连】模式", "MODE · DIRECT", 3),
-                            ("立即执行全节点协议感知并发测速 (⌘R)", "ACTION · PROBE", 4),
-                            ("清空加密 DNS 与 Fake-IP 缓存", "ACTION · DNS", 5),
-                            ("抗侧信道整形：切换为【握手重分帧 Balanced】", "DPI · BALANCED", 9),
-                            ("抗侧信道整形：切换为【全周期隐匿 Stealth】", "DPI · STEALTH", 10),
-                            ("抗侧信道整形：切换为【直通零分帧 Off】", "DPI · OFF", 11),
-                            ("跳转至节点矩阵 (Proxies · ⌘2)", "NAV · PROXIES", 6),
-                            ("跳转至分流规则工作室 (Rules · ⌘4)", "NAV · RULES", 7),
-                            ("跳转至 53 款主题外观工坊 (Themes · ⌘9)", "NAV · THEMES", 8),
+                            ("执行节点并发测速 (⌘R)", "ACTION · PROBE", 4),
+                            ("清空 DNS 缓存", "ACTION · DNS", 5),
+                            ("包长整形：握手重分帧 Balanced", "DPI · BALANCED", 9),
+                            ("包长整形：全周期隐匿 Stealth", "DPI · STEALTH", 10),
+                            ("包长整形：直通模式 Off", "DPI · OFF", 11),
+                            ("跳转至节点矩阵 (⌘2)", "NAV · PROXIES", 6),
+                            ("跳转至分流规则 (⌘4)", "NAV · RULES", 7),
+                            ("跳转至主题外观 (⌘9)", "NAV · THEMES", 8),
                         ];
 
                         for &(title, tag, code) in quick_cmds {
@@ -584,7 +594,6 @@ impl HajimiApp {
                             }
                         }
 
-                        // Matching Outbound Nodes
                         let mut shown_nodes = 0usize;
                         for n in &self.cache.proxies {
                             if !q.is_empty()
@@ -626,7 +635,6 @@ impl HajimiApp {
                             }
                         }
 
-                        // Matching Themes when user types a query
                         if !q.is_empty() {
                             for (idx, t) in self.theme_mgr.themes.iter().enumerate() {
                                 if !t.name.to_ascii_lowercase().contains(&q)
@@ -646,13 +654,6 @@ impl HajimiApp {
                                     format!("应用主题 {} {}", t.code, t.name),
                                     egui::FontId::proportional(12.0_f32),
                                     p.text_primary,
-                                );
-                                ui.painter().text(
-                                    Pos2::new(r_rect.right() - 10.0_f32, r_rect.center().y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    &t.layout_style,
-                                    egui::FontId::monospace(10.0_f32),
-                                    p.indigo,
                                 );
                                 if resp.clicked() {
                                     pick_theme = Some(idx);
@@ -685,13 +686,13 @@ impl HajimiApp {
                 self.engine.set_global_policy(&node);
             }
             self.cache.refresh_now(&self.engine);
-            self.set_banner(format!("⌘K 快捷切换出站节点为 [{node}]"));
+            self.set_banner(format!("已切换出站节点为 [{node}]"));
         }
         if let Some(tidx) = pick_theme {
             self.theme_mgr.select(tidx);
             self.theme_mgr.sync_visuals_if_needed(ctx);
             if let Some(t) = self.theme_mgr.themes.get(tidx) {
-                self.set_banner(format!("⌘K 已应用主题：{} {}", t.code, t.name));
+                self.set_banner(format!("已应用主题：{} {}", t.code, t.name));
             }
         }
         if run_probe {
@@ -699,7 +700,7 @@ impl HajimiApp {
         }
         if flush_dns {
             self.engine.flush_dns();
-            self.set_banner("⌘K 已清空加密 DNS 与 Fake-IP 缓存");
+            self.set_banner("已清空加密 DNS 与 Fake-IP 缓存");
         }
         if close_now {
             self.show_cmd_palette = false;
@@ -709,15 +710,13 @@ impl HajimiApp {
 
 impl eframe::App for HajimiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 1. Apply theme visuals ONLY when active theme actually changed (zero per-frame thrashing!)
         self.theme_mgr.sync_visuals_if_needed(ctx);
 
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
-            ctx.request_repaint_after(Duration::from_millis(4000));
+            ctx.request_repaint_after(Duration::from_millis(5000));
             return;
         }
 
-        // Global Ctrl+K / ⌘K, ⌘R, and ⌘1..9 keyboard shortcuts
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
             self.show_cmd_palette = !self.show_cmd_palette;
             if self.show_cmd_palette {
@@ -761,41 +760,46 @@ impl eframe::App for HajimiApp {
             }
         }
 
-        // 2. Refresh cached runtime state and sample 1Hz traffic history when active
         self.cache.refresh_if_due(&self.engine, self.page);
         let traffic_idle = self.cache.is_traffic_idle();
         let focused = ctx.input(|i| i.focused);
 
         if self.last_wave_tick.elapsed() >= Duration::from_secs(1) {
             let snap = &self.cache.snapshot;
-            if self.down_history.len() >= 60 {
-                self.down_history.pop_front();
+            let wave_already_zero = traffic_idle
+                && self.down_history.iter().all(|&v| v == 0)
+                && self.up_history.iter().all(|&v| v == 0);
+            if !wave_already_zero {
+                if self.down_history.len() >= 60 {
+                    self.down_history.pop_front();
+                }
+                if self.up_history.len() >= 60 {
+                    self.up_history.pop_front();
+                }
+                self.down_history.push_back(snap.downlink_bytes_per_sec);
+                self.up_history.push_back(snap.uplink_bytes_per_sec);
             }
-            if self.up_history.len() >= 60 {
-                self.up_history.pop_front();
-            }
-            self.down_history.push_back(snap.downlink_bytes_per_sec);
-            self.up_history.push_back(snap.uplink_bytes_per_sec);
             self.last_wave_tick = Instant::now();
         }
 
-        // Adaptive idle GPU/CPU repaint scheduling: drops wakeup rate by 75% when idle or unfocused!
+        // Low-power GPU scheduling: up to 5s sleep when unfocused & idle, zero 60FPS runaway loops!
         let repaint_ms = if !focused && traffic_idle {
-            3500
+            5000
+        } else if !focused {
+            2500
         } else if traffic_idle {
             match self.page {
-                NavPage::Dashboard | NavPage::Connections | NavPage::Logs => 1800,
-                _ => 3200,
+                NavPage::Dashboard | NavPage::Connections | NavPage::Logs => 2200,
+                _ => 4000,
             }
         } else {
             match self.page {
                 NavPage::Dashboard | NavPage::Connections | NavPage::Logs => 1000,
-                _ => 2200,
+                _ => 2500,
             }
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
-        // 3. Handle Drag-and-Drop of local subscription / YAML / .conf / QVeil files
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for df in dropped {
             if let Some(path) = df.path {
@@ -820,7 +824,6 @@ impl eframe::App for HajimiApp {
         let (http_port, socks_port) = self.current_ports();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
-        // 4. Frameless Header Bar + Optional L2 Top Capsule Nav
         let tb_out = render_frameless_titlebar(
             ctx,
             &p,
@@ -837,7 +840,7 @@ impl eframe::App for HajimiApp {
         if tb_out.cycle_layout {
             let next_lay = self.theme_mgr.cycle_layout_override();
             p = self.theme_mgr.palette();
-            self.set_banner(format!("已切换界面导航骨架为：{}", next_lay.label()));
+            self.set_banner(format!("已切换导航布局：{}", next_lay.label()));
         }
         if let Some(np) = tb_out.nav_page {
             self.page = np;
@@ -847,7 +850,6 @@ impl eframe::App for HajimiApp {
             self.apply_mode_change(nm);
         }
 
-        // 5. Left Navigation Sidebar (`L1` 234px or `L3` 70px Rail)
         let sb_act = render_sidebar(ctx, &p, self.page, &self.cache, http_port, socks_port);
         if sb_act.toggle_rail {
             let target_lay = if p.nav_layout == NavLayoutMode::CompactRail {
@@ -866,7 +868,6 @@ impl eframe::App for HajimiApp {
             self.apply_mode_change(nm);
         }
 
-        // 6. Subtle Bottom Status Bar
         if let Ok(guard) = self.banner_msg.lock() {
             if let Some(ref msg) = *guard {
                 egui::TopBottomPanel::bottom("hajimi_footer_status")
@@ -889,7 +890,6 @@ impl eframe::App for HajimiApp {
             }
         }
 
-        // 7. Central Page View
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -908,9 +908,6 @@ impl eframe::App for HajimiApp {
                             sys_proxy_enabled: self.sys_proxy_enabled,
                             tun_enabled: self.tun_enabled,
                             autostart_enabled: self.autostart_enabled,
-                            testing_latency: self.testing_latency.load(Ordering::Relaxed),
-                            http_port,
-                            socks_port,
                         },
                     );
                     match ev {
@@ -921,7 +918,7 @@ impl eframe::App for HajimiApp {
                             self.set_banner(if v {
                                 format!("已开启系统代理 (127.0.0.1:{http_port})")
                             } else {
-                                "已关闭系统代理并恢复系统直连".to_string()
+                                "已关闭系统代理".to_string()
                             });
                         }
                         DashboardEvent::ToggleTun(v) => {
@@ -941,17 +938,13 @@ impl eframe::App for HajimiApp {
                             } else {
                                 platform::deactivate_tun(&self.engine);
                                 self.tun_enabled = false;
-                                self.set_banner("已关闭 TUN 虚拟网卡并恢复系统默认路由");
+                                self.set_banner("已关闭 TUN 虚拟网卡");
                             }
                         }
                         DashboardEvent::ToggleAutostart(v) => {
                             self.autostart_enabled = v;
                             platform::set_os_autostart(v);
-                            self.set_banner(if v {
-                                "已启用开机自动启动"
-                            } else {
-                                "已关闭开机自动启动"
-                            });
+                            self.set_banner(if v { "已启用开机自启" } else { "已关闭开机自启" });
                         }
                         DashboardEvent::SetMorphMode(mode) => self.apply_morph_mode(mode),
                         DashboardEvent::OpenTunWizard => self.show_tun_wizard = true,
@@ -959,7 +952,7 @@ impl eframe::App for HajimiApp {
                             self.engine.set_global_policy(&node);
                             let _ = self.engine.kill_all_connections();
                             self.cache.refresh_now(&self.engine);
-                            self.set_banner(format!("全局代理节点已切换为 [{node}]"));
+                            self.set_banner(format!("全局节点已切换为 [{node}]"));
                         }
                         DashboardEvent::SwitchRulePrimaryNode(grp, node) => {
                             self.engine.select_group_policy(&grp, &node);
@@ -967,7 +960,6 @@ impl eframe::App for HajimiApp {
                             self.set_banner(format!("策略组 [{grp}] 已切换为 [{node}]"));
                         }
                         DashboardEvent::Navigate(pg) => self.page = pg,
-                        DashboardEvent::TriggerLatencyProbe => self.spawn_latency_probe(ctx),
                         DashboardEvent::BrowseImportFile => {
                             if let Some(picked) = platform::pick_local_subscription_file() {
                                 self.profiles_st.local_file_path_input = picked.display().to_string();
@@ -978,7 +970,7 @@ impl eframe::App for HajimiApp {
                         }
                         DashboardEvent::FlushDns => {
                             self.engine.flush_dns();
-                            self.set_banner("已清空加密 DNS 与 Fake-IP 映射缓存");
+                            self.set_banner("已刷新 DNS 缓存");
                         }
                         DashboardEvent::KillAllConns => {
                             let n = self.engine.kill_all_connections();
@@ -1009,10 +1001,21 @@ impl eframe::App for HajimiApp {
                             self.set_banner(format!("策略组 [{group}] 已切换至: {member}"));
                         }
                         ProxiesEvent::CopyEndpoint(ep) => {
-                            self.set_banner(format!("已复制节点端点地址至剪贴板: {ep}"));
+                            self.set_banner(format!("已复制端点地址: {ep}"));
                         }
                         ProxiesEvent::TriggerLatencyProbe => self.spawn_latency_probe(ctx),
-                        ProxiesEvent::AddCustomNode => self.handle_add_custom_node(),
+                        ProxiesEvent::OpenEditNodeModal(node) => self.handle_open_edit_node(&node),
+                        ProxiesEvent::SaveNodeModal {
+                            original_name,
+                            snippet,
+                        } => self.handle_save_node_modal(original_name, &snippet),
+                        ProxiesEvent::DeleteNode(node) => {
+                            if self.engine.delete_outbound_node(&node) {
+                                self.cache.refresh_now(&self.engine);
+                                self.set_banner(format!("已删除节点 [{node}]"));
+                            }
+                        }
+                        ProxiesEvent::ImportShareLinks(raw) => self.handle_import_share_links(&raw),
                     }
                 }
                 NavPage::Profiles => {
@@ -1029,7 +1032,7 @@ impl eframe::App for HajimiApp {
                         ProfilesEvent::DeleteSavedProfile(pb) => {
                             let _ = fs::remove_file(&pb);
                             self.refresh_saved_profiles();
-                            self.set_banner("已从本地配置库移除该存档");
+                            self.set_banner("已移除配置存档");
                         }
                         ProfilesEvent::FetchRemoteUrl => {
                             let url = self.profiles_st.sub_url_input.trim().to_string();
@@ -1044,7 +1047,7 @@ impl eframe::App for HajimiApp {
                                                 Ok((pc, rc, fmt)) => format!(
                                                     "在线订阅拉取成功 · {fmt}（{pc} 个节点 / {rc} 条规则）"
                                                 ),
-                                                Err(e) => format!("订阅内容解析失败: {e}"),
+                                                Err(e) => format!("订阅解析失败: {e}"),
                                             };
                                             if let Ok(mut b) = banner.lock() {
                                                 *b = Some(msg);
@@ -1081,11 +1084,9 @@ impl eframe::App for HajimiApp {
                                     self.sync_rules_from_engine();
                                     self.sync_dns_from_engine();
                                     self.cache.mark_dirty();
-                                    self.set_banner(format!(
-                                        "配置已保存并热重载 ({fmt} · {pc} 节点 / {rc} 规则)"
-                                    ));
+                                    self.set_banner(format!("配置已保存并生效 ({fmt} · {pc} 节点 / {rc} 规则)"));
                                 }
-                                Err(e) => self.set_banner(format!("配置语法校验未通过: {e}")),
+                                Err(e) => self.set_banner(format!("配置校验未通过: {e}")),
                             }
                         }
                     }
@@ -1103,9 +1104,7 @@ impl eframe::App for HajimiApp {
                                     Ok(line) => {
                                         self.persist_rule_insert_to_conf(&line);
                                         self.sync_rules_from_engine();
-                                        self.set_banner(format!(
-                                            "分流规则已热编译进内核并落盘保存: {line}"
-                                        ));
+                                        self.set_banner(format!("已添加分流规则: {line}"));
                                     }
                                     Err(e) => self.set_banner(format!("插入规则失败: {e}")),
                                 }
@@ -1114,10 +1113,7 @@ impl eframe::App for HajimiApp {
                         RulesEvent::DeleteRule(idx) => {
                             if self.engine.remove_routing_rule(idx) {
                                 self.sync_rules_from_engine();
-                                self.set_banner(format!(
-                                    "已从内核路由器移除第 #{} 条规则并实时重编译前缀树",
-                                    idx + 1
-                                ));
+                                self.set_banner(format!("已移除第 #{} 条规则", idx + 1));
                             }
                         }
                         RulesEvent::RefreshRuleSets => {
@@ -1127,9 +1123,7 @@ impl eframe::App for HajimiApp {
                             self.engine.spawn_async(async move {
                                 let n = eng.refresh_remote_rulesets_now().await;
                                 if let Ok(mut b) = banner.lock() {
-                                    *b = Some(format!(
-                                        "已完成远程规则集同步（共更新 {n} 个 HTTPS RULE-SET 提供源）"
-                                    ));
+                                    *b = Some(format!("已完成远程规则集同步（共 {n} 个源）"));
                                 }
                                 ctx_c.request_repaint();
                             });
@@ -1150,8 +1144,7 @@ impl eframe::App for HajimiApp {
                                 "cn" => {
                                     self.rules_dns_st.dns_encrypted_text =
                                         "https://dns.alidns.com/dns-query\nhttps://doh.pub/dns-query".to_string();
-                                    self.rules_dns_st.dns_direct_text =
-                                        "223.5.5.5\n119.29.29.29".to_string();
+                                    self.rules_dns_st.dns_direct_text = "223.5.5.5\n119.29.29.29".to_string();
                                 }
                                 _ => {
                                     self.rules_dns_st.dns_encrypted_text =
@@ -1160,13 +1153,11 @@ impl eframe::App for HajimiApp {
                                         "223.5.5.5\n119.29.29.29\n1.1.1.1".to_string();
                                 }
                             }
-                            self.set_banner(
-                                "已载入 DNS 预设方案，点击右上角「保存并应用 DNS 设置」即可生效",
-                            );
+                            self.set_banner("已载入 DNS 预设方案，点击保存即可生效");
                         }
                         DnsEvent::FlushDnsCache => {
                             self.engine.flush_dns();
-                            self.set_banner("已清空加密 DNS 与 Fake-IP 缓存");
+                            self.set_banner("已清空 DNS 缓存");
                         }
                         DnsEvent::ApplyDnsSettings => {
                             let view = DnsSettingsView {
@@ -1188,7 +1179,7 @@ impl eframe::App for HajimiApp {
                                     .collect(),
                             };
                             match self.engine.apply_dns_settings(view) {
-                                Ok(()) => self.set_banner("DNS 解析器设置已热更新生效"),
+                                Ok(()) => self.set_banner("DNS 设置已生效"),
                                 Err(e) => self.set_banner(format!("保存 DNS 设置失败: {e}")),
                             }
                         }
@@ -1225,7 +1216,7 @@ impl eframe::App for HajimiApp {
                         ConnectionsEvent::KillOne(id) => {
                             self.engine.kill_connection(id);
                             self.cache.refresh_now(&self.engine);
-                            self.set_banner(format!("已强制断开连接 #{id}"));
+                            self.set_banner(format!("已断开连接 #{id}"));
                         }
                         ConnectionsEvent::KillAll => {
                             let n = self.engine.kill_all_connections();
@@ -1237,7 +1228,10 @@ impl eframe::App for HajimiApp {
                 }
                 NavPage::Logs => {
                     let raw_cnt = self.engine.recent_logs().len();
-                    render_logs_page(ui, &p, &mut self.cache, &mut self.monitor_st, raw_cnt);
+                    match render_logs_page(ui, &p, &mut self.cache, &mut self.monitor_st, raw_cnt) {
+                        LogsEvent::None => {}
+                        LogsEvent::ExportLogs(content) => self.handle_export_logs(&content),
+                    }
                 }
                 NavPage::Diagnostics => {
                     if render_diagnostics_page(ui, &p, &self.engine, &self.data_dir) {
@@ -1252,7 +1246,6 @@ impl eframe::App for HajimiApp {
                 }
             });
 
-        // 8. Guided TUN Modal & ⌘K Command Palette Modal
         match render_tun_wizard_modal(
             ctx,
             self.show_tun_wizard,
@@ -1276,7 +1269,6 @@ impl eframe::App for HajimiApp {
 
         self.render_command_palette_modal(ctx, &p);
 
-        // 9. Drag-and-Drop Overlay
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let screen = ctx.screen_rect();
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("hajimi_drop_overlay"));
@@ -1290,13 +1282,13 @@ impl eframe::App for HajimiApp {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "松开鼠标即可导入 Clash YAML / Surge .conf / QVeil 订阅配置文件",
+                "松开鼠标导入配置文件",
                 egui::FontId::proportional(19.0_f32),
                 p.accent,
             );
         }
 
-        // 10. Frameless Resize Borders & Crisp 1px Window Frame
+        // Frameless resize grips with `.constrain(false)` to prevent 2-pass Area bounds clamping repaints
         if !is_maximized {
             let sr = ctx.screen_rect();
             let b = 5.0_f32;
@@ -1314,6 +1306,7 @@ impl eframe::App for HajimiApp {
             egui::Area::new(egui::Id::new("hajimi_frameless_resize_grips"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::ZERO)
+                .constrain(false)
                 .interactable(true)
                 .show(ctx, |ui| {
                     ui.set_clip_rect(sr);

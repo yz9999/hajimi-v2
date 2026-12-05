@@ -49,6 +49,7 @@ sha1 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
+curve25519-dalek = { version = "4.1", default-features = false }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 crc32fast = "1.4"
@@ -57,3 +58,9 @@ hex = "0.4"
 rand = "0.8"
 uuid = { version = "1.10", features = ["v4"] }
 libc = "0.2"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 2

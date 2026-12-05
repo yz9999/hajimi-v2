@@ -460,7 +460,7 @@ enum WgPeerCmd {
 struct ManagedWgTcpFlow {
     handle: SocketHandle,
     pending_tx: VecDeque<u8>,
-    rx_to_app: mpsc::Sender<Vec<u8>>,
+    rx_to_app: Option<mpsc::Sender<Vec<u8>>>,
     closing: bool,
 }
 
@@ -585,7 +585,7 @@ async fn get_or_dial_wg_peer(
         let mut next_sid: u64 = 1;
         let mut next_ephemeral: u16 = rand::thread_rng().gen_range(32768..60000);
         let boot = Instant::now();
-        let mut ubuf = [0u8; 4096];
+        let mut ubuf = vec![0u8; 65536];
 
         loop {
             // 1. Trigger soft rekey at 150s so long-lived flows never hit 180s REJECT_AFTER_TIME
@@ -630,15 +630,38 @@ async fn get_or_dial_wg_peer(
                     s.close();
                 }
                 while s.can_recv() {
+                    let Some(ref tx_chan) = flow.rx_to_app else {
+                        let _ = s.recv_slice(&mut scratch);
+                        break;
+                    };
+                    if tx_chan.is_closed() {
+                        s.abort();
+                        dead_streams.push(sid);
+                        break;
+                    }
+                    if tx_chan.capacity() == 0 {
+                        // Backpressure: leave unread bytes in smoltcp's 512 KiB receive window!
+                        break;
+                    }
                     match s.recv_slice(&mut scratch) {
                         Ok(got) if got > 0 => {
-                            if flow.rx_to_app.try_send(scratch[..got].to_vec()).is_err() {
-                                s.abort();
-                                dead_streams.push(sid);
-                                break;
-                            }
+                            let _ = tx_chan.try_send(scratch[..got].to_vec());
                         }
                         _ => break,
+                    }
+                }
+                // Crucial: when remote sends FIN (`CloseWait` / `LastAck` / `Closed`) and all rx bytes are drained,
+                // drop `rx_to_app` immediately so `WgTcpAdapter::poll_read` receives clean EOF (`Ok(0)`)!
+                if !s.can_recv()
+                    && !s.may_recv()
+                    && !matches!(
+                        s.state(),
+                        smoltcp::socket::tcp::State::SynSent | smoltcp::socket::tcp::State::SynReceived
+                    )
+                {
+                    flow.rx_to_app = None;
+                    if flow.pending_tx.is_empty() {
+                        s.close();
                     }
                 }
                 if matches!(
@@ -661,39 +684,59 @@ async fn get_or_dial_wg_peer(
                 }
             }
 
-            let sleep_dur = if tcp_flows.is_empty() && udp_ports.is_empty() && pending_rekey.is_none() {
+            let any_rx_blocked = tcp_flows.values().any(|f| sockets.get::<TcpSocket>(f.handle).can_recv());
+            let sleep_dur = if any_rx_blocked {
+                Duration::from_millis(2)
+            } else if tcp_flows.is_empty() && udp_ports.is_empty() && pending_rekey.is_none() {
                 Duration::from_secs(10)
             } else {
                 iface
                     .poll_delay(now_smol, &sockets)
-                    .map(|d| Duration::from_millis(d.total_millis().clamp(2, 2000)))
+                    .map(|d| Duration::from_millis(d.total_millis().clamp(1, 2000)))
                     .unwrap_or_else(|| Duration::from_millis(250))
             };
+            if sleep_dur.is_zero() && !phy.rx.is_empty() {
+                tokio::task::yield_now().await;
+                continue;
+            }
 
             tokio::select! {
                 recv_res = udp.recv(&mut ubuf) => {
-                    let Ok(rn) = recv_res else { break };
-                    let pkt = &ubuf[..rn];
-                    if pkt.len() >= 92 && pkt[0] == 2 {
-                        if let Some((_, st)) = pending_rekey.take() {
-                            if let Ok(new_sess) = WireGuardSession::complete_handshake(st, pkt) {
-                                prev_wg = Some(std::mem::replace(&mut cur_wg, new_sess));
+                    let Ok(mut rn) = recv_res else { break };
+                    let mut batch_cnt = 0usize;
+                    loop {
+                        let pkt = &ubuf[..rn];
+                        if pkt.len() >= 92 && pkt[0] == 2 {
+                            if let Some((_, st)) = pending_rekey.take() {
+                                if let Ok(new_sess) = WireGuardSession::complete_handshake(st, pkt) {
+                                    prev_wg = Some(std::mem::replace(&mut cur_wg, new_sess));
+                                }
+                            }
+                        } else {
+                            let decap = match cur_wg.decapsulate_l3(pkt) {
+                                Ok(Some(p)) => Some(p),
+                                _ => prev_wg.as_mut().and_then(|old| old.decapsulate_l3(pkt).ok().flatten()),
+                            };
+                            if let Some(l3) = decap {
+                                if let Some((dst_port, remote_sa, payload)) = parse_inbound_l3_udp(&l3) {
+                                    if let Some(tx) = udp_ports.get(&dst_port) {
+                                        let _ = tx.try_send((payload, remote_sa));
+                                    } else {
+                                        phy.rx.push_back(l3);
+                                    }
+                                } else {
+                                    phy.rx.push_back(l3);
+                                }
                             }
                         }
-                        continue;
-                    }
-                    let decap = match cur_wg.decapsulate_l3(pkt) {
-                        Ok(Some(p)) => Some(p),
-                        _ => prev_wg.as_mut().and_then(|old| old.decapsulate_l3(pkt).ok().flatten()),
-                    };
-                    if let Some(l3) = decap {
-                        if let Some((dst_port, remote_sa, payload)) = parse_inbound_l3_udp(&l3) {
-                            if let Some(tx) = udp_ports.get(&dst_port) {
-                                let _ = tx.try_send((payload, remote_sa));
-                                continue;
-                            }
+                        batch_cnt += 1;
+                        if batch_cnt >= 32 {
+                            break;
                         }
-                        phy.rx.push_back(l3);
+                        match udp.try_recv(&mut ubuf) {
+                            Ok(next_n) if next_n > 0 => rn = next_n,
+                            _ => break,
+                        }
                     }
                 }
                 maybe_cmd = cmd_rx.recv() => {
@@ -704,10 +747,11 @@ async fn get_or_dial_wg_peer(
                                 let _ = reply.send(Err(io::Error::new(io::ErrorKind::Other, "WG mux flow limit reached")));
                                 continue;
                             }
-                            let tcp_sock = TcpSocket::new(
-                                TcpSocketBuffer::new(vec![0u8; 131_072]),
-                                TcpSocketBuffer::new(vec![0u8; 131_072]),
+                            let mut tcp_sock = TcpSocket::new(
+                                TcpSocketBuffer::new(vec![0u8; 524_288]),
+                                TcpSocketBuffer::new(vec![0u8; 524_288]),
                             );
+                            tcp_sock.set_nagle_enabled(false);
                             let handle = sockets.add(tcp_sock);
                             next_ephemeral = if next_ephemeral >= 60999 { 32768 } else { next_ephemeral + 1 };
                             let remote_ep = match target_ip {
@@ -734,14 +778,14 @@ async fn get_or_dial_wg_peer(
                             tcp_flows.insert(sid, ManagedWgTcpFlow {
                                 handle,
                                 pending_tx: VecDeque::new(),
-                                rx_to_app: rx_tx,
+                                rx_to_app: Some(rx_tx),
                                 closing: false,
                             });
                             let _ = reply.send(Ok((sid, rx_rx)));
                         }
                         WgPeerCmd::TcpWrite { stream_id, data } => {
                             if let Some(f) = tcp_flows.get_mut(&stream_id) {
-                                if f.pending_tx.len() < 512 * 1024 {
+                                if f.pending_tx.len() < 2 * 1024 * 1024 {
                                     f.pending_tx.extend(data);
                                 }
                             }

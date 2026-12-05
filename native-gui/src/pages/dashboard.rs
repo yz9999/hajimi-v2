@@ -1,16 +1,14 @@
-//! Flagship Liquid-Glass Hero Bento Dashboard (`v0.9.4`).
-//! Features:
-//! - Row 1: Split Hero Command Center (Left: Multi-Halo Status Orb + Direct Outbound Node Selector +
-//!          System Proxy / TUN / Autostart Switches + Anti-DPI Side-Channel Morphing Selector;
-//!          Right: 2x2 Precision Bento with Tabular Monospace Speeds + Radial NQI / Jitter Gauge)
-//! - Row 2: 4x-Subdivided Catmull-Rom Cubic Spline Dual-Series Chart with Interactive Mouse Crosshair Scrubbing
-//! - Row 3: 4 Tactile Quick-Operation Cards
+//! Dashboard View (`v0.9.4`) — Streamlined Header & Single-Mesh GPU-Batched Spline Telemetry.
 
 use crate::components::icons::{draw_hero_status_orb, draw_nqi_arc_gauge};
 use crate::components::widgets::{page_header, pill_switch, primary_button, soft_button, SurfaceCard};
 use crate::state::{fmt_bytes_rate, fmt_total_bytes, NavPage, UiRuntimeCache};
 use crate::theme::Palette;
-use eframe::egui::{self, Align, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{
+    self,
+    epaint::{Mesh, Vertex},
+    Align, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2,
+};
 use hajimi_core::TrafficMorphMode;
 use std::collections::VecDeque;
 
@@ -24,7 +22,6 @@ pub enum DashboardEvent {
     SwitchGlobalNode(String),
     SwitchRulePrimaryNode(String, String),
     Navigate(NavPage),
-    TriggerLatencyProbe,
     BrowseImportFile,
     FlushDns,
     KillAllConns,
@@ -38,9 +35,6 @@ pub struct DashboardProps<'a> {
     pub sys_proxy_enabled: bool,
     pub tun_enabled: bool,
     pub autostart_enabled: bool,
-    pub testing_latency: bool,
-    pub http_port: u16,
-    pub socks_port: u16,
 }
 
 /// Evaluates 1D Catmull-Rom spline at `t in [0, 1]` clamped to non-negative values.
@@ -64,28 +58,13 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_max_width((ui.available_width() - 6.0_f32).max(620.0_f32));
-            page_header(
-                ui,
-                "概览控制台",
-                &format!(
-                    "本地 HTTP 127.0.0.1:{}  ·  SOCKS5+UDP 127.0.0.1:{}  ·  BBR 拥塞控制 + 零拷贝 SNI 嗅探 + 双栈无损 TUN",
-                    props.http_port, props.socks_port
-                ),
-                p,
-                |ui| {
-                    let wiz_lbl = if props.tun_enabled { "TUN 运行中 · 诊断" } else { "TUN 向导" };
-                    if ui.add(soft_button(wiz_lbl, p.accent, p.is_light)).clicked() {
-                        ev = DashboardEvent::OpenTunWizard;
-                    }
-                    let probe_lbl = if props.testing_latency { "正在并发测速..." } else { "一键全协议测速 (⌘R)" };
-                    if ui
-                        .add_enabled(!props.testing_latency, primary_button(probe_lbl, p))
-                        .clicked()
-                    {
-                        ev = DashboardEvent::TriggerLatencyProbe;
-                    }
-                },
-            );
+            // Streamlined header: removed verbose port/BBR/SNI/TUN prompt and duplicate speedtest button
+            page_header(ui, "概览控制台", "", p, |ui| {
+                let wiz_lbl = if props.tun_enabled { "TUN 运行中 · 诊断" } else { "TUN 向导" };
+                if ui.add(soft_button(wiz_lbl, p.accent, p.is_light)).clicked() {
+                    ev = DashboardEvent::OpenTunWizard;
+                }
+            });
 
             if cache.only_demo_nodes {
                 ui.add_space(10.0_f32);
@@ -97,12 +76,12 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("智能防断网保护：当前尚未导入真实节点，开启系统代理会自动走 DIRECT 直连保底。")
+                                RichText::new("尚未导入节点配置，开启系统代理时将自动回退至直连。")
                                     .size(12.2_f32)
                                     .color(p.text_primary),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(primary_button("导入订阅 / 本地配置", p)).clicked() {
+                                if ui.add(primary_button("导入配置", p)).clicked() {
                                     ev = DashboardEvent::Navigate(NavPage::Profiles);
                                 }
                             });
@@ -112,9 +91,6 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
             ui.add_space(12.0_f32);
 
-            // =========================================================================
-            // Row 1: Split Hero Command Center (Left 55% | Right 45% 2x2 Bento)
-            // =========================================================================
             let total_w = (ui.available_width() - 8.0_f32).max(600.0_f32);
             let gap = 12.0_f32;
             let left_w = ((total_w - gap) * 0.55_f32).max(330.0_f32);
@@ -152,25 +128,25 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
                                 let (headline, mode_desc) = match cache.outbound_mode.as_str() {
                                     "global" => (
                                         if active_any { "全局代理接管中" } else { "全局代理已就绪" },
-                                        "跳过分流与阻断规则 · 局域网与代理宿主机直连，公网流量统一走指定节点",
+                                        "局域网直连 · 公网流量走选定节点",
                                     ),
                                     "direct" => (
                                         if active_any { "全局直连透传中" } else { "全局直连模式" },
-                                        "所有连接不经代理解密，100% 经本地物理网卡直连访问",
+                                        "所有流量经本地网卡直接连接",
                                     ),
                                     _ => (
-                                        if active_any { "智能规则分流中" } else { "规则分流已就绪" },
-                                        "零拷贝 TLS/HTTP 嗅探 + 顺序前缀树 · 国内高速直连，海外按策略组选路",
+                                        if active_any { "规则分流运行中" } else { "规则分流已就绪" },
+                                        "国内直连 · 海外流量按策略组分流",
                                     ),
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(headline).size(17.2_f32).strong().color(p.text_primary));
                                     let state_txt = if props.tun_enabled {
-                                        "TUN 双栈已接管"
+                                        "TUN 已开启"
                                     } else if props.sys_proxy_enabled {
                                         "系统代理已开启"
                                     } else {
-                                        "仅监听本地端口"
+                                        "仅本地端口"
                                     };
                                     egui::Frame::none()
                                         .fill(orb_col.gamma_multiply(0.15_f32))
@@ -187,7 +163,6 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
                         ui.add_space(9.0_f32);
 
-                        // Outbound Quick Selector
                         SurfaceCard::compact(p, true).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("主出站:").size(11.8_f32).color(p.text_secondary));
@@ -226,7 +201,7 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
                                         ui.label(RichText::new(&cache.active_node_label).size(12.3_f32).strong().color(p.accent));
                                     }
                                 } else {
-                                    ui.label(RichText::new("DIRECT (物理网卡直连)").size(12.3_f32).strong().color(p.warning));
+                                    ui.label(RichText::new("DIRECT (直连)").size(12.3_f32).strong().color(p.warning));
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -239,7 +214,6 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
                         ui.add_space(8.0_f32);
 
-                        // 3 Master Toggles Row
                         ui.columns(3, |cols| {
                             cols[0].horizontal(|ui| {
                                 let mut v = props.sys_proxy_enabled;
@@ -266,9 +240,8 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
                         ui.add_space(6.0_f32);
 
-                        // Frontier Anti-DPI Side-Channel Morphing Bar
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("抗侧信道包长整形:").size(11.2_f32).color(p.text_muted));
+                            ui.label(RichText::new("包长整形:").size(11.2_f32).color(p.text_muted));
                             for (mode_val, lbl) in [
                                 (TrafficMorphMode::Off, "直通 Off"),
                                 (TrafficMorphMode::Balanced, "握手重分帧"),
@@ -284,12 +257,7 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
                                 .fill(if is_cur { p.indigo } else { p.muted_panel })
                                 .stroke(Stroke::new(1.0_f32, if is_cur { p.indigo } else { p.border }))
                                 .rounding(Rounding::same(5.5_f32));
-                                if ui
-                                    .add(btn)
-                                    .on_hover_text("打破内层 TLS/SSH 包长与外层加密记录 1:1 映射，抵御被动流量侧信道分析")
-                                    .clicked()
-                                    && !is_cur
-                                {
+                                if ui.add(btn).clicked() && !is_cur {
                                     ev = DashboardEvent::SetMorphMode(mode_val);
                                 }
                             }
@@ -299,11 +267,9 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
                 ui.add_space(gap);
 
-                // RIGHT 2x2 BENTO TELEMETRY GRID (With Radial NQI + Jitter Gauge!)
                 ui.allocate_ui_with_layout(Vec2::new(right_w, 232.0_f32), Layout::top_down(Align::Min), |ui| {
                     let snap = &cache.snapshot;
 
-                    // Top Row: Downlink & Uplink
                     ui.columns(2, |cols| {
                         for (col_i, (title, big, sub, val_col)) in [
                             (
@@ -355,7 +321,6 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
                     ui.add_space(10.0_f32);
 
-                    // Bottom Row: Active Sessions & Radial NQI / Jitter Card
                     ui.columns(2, |cols| {
                         SurfaceCard {
                             fill: p.panel,
@@ -434,7 +399,7 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
                                     let rtt_sub = if cache.active_rtt_ms > 0 {
                                         format!("{}ms ±{}ms", cache.active_rtt_ms, cache.active_jitter_ms)
                                     } else {
-                                        "BBR 就绪 · 待测".to_string()
+                                        "待测速".to_string()
                                     };
                                     ui.add(
                                         egui::Label::new(
@@ -464,7 +429,7 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
             ui.add_space(12.0_f32);
 
             // =========================================================================
-            // Row 2: Catmull-Rom Cubic Spline Waveform + Interactive Crosshair Scrubber
+            // Row 2: GPU-Batched Single-Mesh Spline Waveform (replaces 472 convex_polygons!)
             // =========================================================================
             SurfaceCard::panel(p).show(ui, |ui| {
                 let max_bps = props
@@ -478,7 +443,7 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("60 秒平滑样条吞吐遥测 (支持鼠标悬停游标读数)")
+                        RichText::new("实时吞吐趋势")
                             .size(13.6_f32)
                             .strong()
                             .color(p.text_primary),
@@ -494,7 +459,7 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("峰值量程: {}", fmt_bytes_rate(max_bps)))
+                            RichText::new(format!("峰值: {}", fmt_bytes_rate(max_bps)))
                                 .size(11.2_f32)
                                 .monospace()
                                 .color(p.text_secondary),
@@ -537,11 +502,23 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
                 }
 
                 let draw_spline_series = |history: &VecDeque<u64>, col: Color32, alpha: f32| {
-                    let raw: Vec<f32> = history.iter().map(|&v| v as f32).collect();
-                    if raw.len() < 2 {
+                    if history.len() < 2 {
                         return;
                     }
-                    let sub_steps = 4usize;
+                    // Fast idle path: if all 60 samples are zero, draw a single 2-vertex baseline!
+                    if history.iter().all(|&v| v == 0) {
+                        let y = plot_rect.bottom();
+                        painter.line_segment(
+                            [Pos2::new(plot_rect.left(), y), Pos2::new(plot_rect.right(), y)],
+                            Stroke::new(1.6_f32, col.gamma_multiply(0.55_f32)),
+                        );
+                        let last_pt = Pos2::new(plot_rect.right(), y);
+                        painter.circle_filled(last_pt, 2.6_f32, col);
+                        return;
+                    }
+
+                    let raw: Vec<f32> = history.iter().map(|&v| v as f32).collect();
+                    let sub_steps = 3usize;
                     let total_segs = (raw.len() - 1) * sub_steps;
                     let mut pts = Vec::with_capacity(total_segs + 1);
 
@@ -563,30 +540,46 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
                         }
                     }
 
-                    let fill_col = col.gamma_multiply(alpha);
-                    for w in pts.windows(2) {
-                        painter.add(Shape::convex_polygon(
-                            vec![
-                                w[0],
-                                w[1],
-                                Pos2::new(w[1].x, plot_rect.bottom()),
-                                Pos2::new(w[0].x, plot_rect.bottom()),
-                            ],
-                            fill_col,
-                            Stroke::NONE,
-                        ));
+                    // Single indexed GPU triangle strip mesh (zero per-segment feathering triangulation!)
+                    let top_col = col.gamma_multiply(alpha);
+                    let bot_col = col.gamma_multiply(0.02_f32);
+                    let mut mesh = Mesh::default();
+                    mesh.vertices.reserve(pts.len() * 2);
+                    mesh.indices.reserve((pts.len() - 1) * 6);
+                    for (i, &pt) in pts.iter().enumerate() {
+                        let base = (i * 2) as u32;
+                        mesh.vertices.push(Vertex {
+                            pos: pt,
+                            uv: egui::epaint::WHITE_UV,
+                            color: top_col,
+                        });
+                        mesh.vertices.push(Vertex {
+                            pos: Pos2::new(pt.x, plot_rect.bottom()),
+                            uv: egui::epaint::WHITE_UV,
+                            color: bot_col,
+                        });
+                        if i + 1 < pts.len() {
+                            mesh.indices.extend_from_slice(&[
+                                base,
+                                base + 1,
+                                base + 2,
+                                base + 2,
+                                base + 1,
+                                base + 3,
+                            ]);
+                        }
                     }
-                    painter.add(Shape::line(pts.clone(), Stroke::new(2.1_f32, col)));
+                    painter.add(Shape::mesh(mesh));
+                    painter.add(Shape::line(pts.clone(), Stroke::new(2.0_f32, col)));
                     if let Some(&last_pt) = pts.last() {
-                        painter.circle_filled(last_pt, 5.2_f32, col.gamma_multiply(0.24_f32));
-                        painter.circle_filled(last_pt, 2.8_f32, col);
+                        painter.circle_filled(last_pt, 4.8_f32, col.gamma_multiply(0.24_f32));
+                        painter.circle_filled(last_pt, 2.6_f32, col);
                     }
                 };
 
-                draw_spline_series(props.up_history, p.upload, 0.12_f32);
-                draw_spline_series(props.down_history, p.accent, 0.18_f32);
+                draw_spline_series(props.up_history, p.upload, 0.14_f32);
+                draw_spline_series(props.down_history, p.accent, 0.20_f32);
 
-                // Interactive Hover Crosshair & Floating Scrubber Pill
                 if let Some(hover_pos) = chart_resp.hover_pos() {
                     if plot_rect.contains(hover_pos) && props.down_history.len() >= 2 {
                         let n_len = props.down_history.len();
@@ -635,12 +628,9 @@ pub fn render_dashboard(ui: &mut egui::Ui, props: DashboardProps<'_>) -> Dashboa
 
             ui.add_space(12.0_f32);
 
-            // =========================================================================
-            // Row 3: 4 Quick Utility Action Cards
-            // =========================================================================
             ui.columns(4, |cols| {
                 let actions = [
-                    ("导入本地配置", "支持 .yaml / .conf / QVeil", p.accent, 0u8),
+                    ("导入本地配置", "支持 .yaml / .conf / 链接", p.accent, 0u8),
                     ("刷新 DNS 缓存", "清空 Fake-IP 与 DoH 缓存", p.upload, 1u8),
                     ("查看活跃连接", &format!("当前 {} 条并发流", cache.active_conns.len()), p.success, 2u8),
                     ("重置全部连接", "立即切断旧会话重选路", p.warning, 3u8),

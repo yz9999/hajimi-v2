@@ -807,12 +807,35 @@ async fn read_tls_record(io: &mut BoxedByteStream) -> io::Result<([u8; 5], Vec<u
 
 /// Establishes a genuine wire-level XTLS `REALITY` TLS 1.3 connection over `raw_tcp`.
 pub async fn establish_reality_tls13_stream(
+    raw_tcp: BoxedByteStream,
+    sni: &str,
+    reality_pub_b64: &str,
+    short_id_hex: &str,
+    alpn_list: &[&str],
+    enable_pqc: bool,
+) -> io::Result<BoxedByteStream> {
+    establish_reality_tls13_stream_with_splice(
+        raw_tcp,
+        sni,
+        reality_pub_b64,
+        short_id_hex,
+        alpn_list,
+        enable_pqc,
+        None,
+    )
+    .await
+}
+
+/// Establishes a wire-level `REALITY` TLS 1.3 stream with optional `VisionSpliceControl`
+/// so `xtls-rprx-vision` `CommandPaddingDirect (cmd = 2)` transitions cleanly to raw TCP splice.
+pub async fn establish_reality_tls13_stream_with_splice(
     mut raw_tcp: BoxedByteStream,
     sni: &str,
     reality_pub_b64: &str,
     short_id_hex: &str,
     alpn_list: &[&str],
     enable_pqc: bool,
+    vision_splice: Option<std::sync::Arc<crate::vision_reality::VisionSpliceControl>>,
 ) -> io::Result<BoxedByteStream> {
     let server_pub_bytes = decode_base64_url_32(reality_pub_b64)?;
     let server_pub = X25519Public::from(server_pub_bytes);
@@ -1076,6 +1099,7 @@ pub async fn establish_reality_tls13_stream(
         inner: raw_tcp,
         tx_prot: tx_app,
         rx_prot: rx_app,
+        vision_splice,
         rx_wire: Vec::with_capacity(32768),
         rx_plain: Vec::new(),
         rx_pos: 0,
@@ -1089,6 +1113,7 @@ pub struct RealityTls13Stream {
     inner: BoxedByteStream,
     tx_prot: Tls13RecordProtector,
     rx_prot: Tls13RecordProtector,
+    vision_splice: Option<std::sync::Arc<crate::vision_reality::VisionSpliceControl>>,
     rx_wire: Vec<u8>,
     rx_plain: Vec<u8>,
     rx_pos: usize,
@@ -1100,6 +1125,11 @@ pub struct RealityTls13Stream {
 impl RealityTls13Stream {
     fn try_decrypt_records(&mut self) -> io::Result<()> {
         while self.rx_wire.len() >= 5 {
+            if self.vision_splice.is_some() && !self.rx_plain.is_empty() {
+                // Decrypt one outer TLS 1.3 record at a time until Vision decides whether `cmd == 2`
+                // switched subsequent TCP bytes to raw inner TLS 1.3 splice!
+                break;
+            }
             let rtype = self.rx_wire[0];
             let rlen = u16::from_be_bytes([self.rx_wire[3], self.rx_wire[4]]) as usize;
             if rlen > MAX_TLS_PLAINTEXT + 256 {
@@ -1165,6 +1195,20 @@ impl AsyncRead for RealityTls13Stream {
                 }
                 return Poll::Ready(Ok(()));
             }
+            if self
+                .vision_splice
+                .as_ref()
+                .map(|c| c.is_rx_spliced())
+                .unwrap_or(false)
+            {
+                if !self.rx_wire.is_empty() {
+                    let n = self.rx_wire.len().min(buf.remaining());
+                    buf.put_slice(&self.rx_wire[..n]);
+                    self.rx_wire.drain(..n);
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(&mut self.inner).poll_read(cx, buf);
+            }
             if self.eof {
                 return Poll::Ready(Ok(()));
             }
@@ -1205,6 +1249,14 @@ impl AsyncWrite for RealityTls13Stream {
 
         if src.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if self
+            .vision_splice
+            .as_ref()
+            .map(|c| c.is_tx_spliced())
+            .unwrap_or(false)
+        {
+            return Pin::new(&mut self.inner).poll_write(cx, src);
         }
         let n = src.len().min(MAX_TLS_PLAINTEXT);
         let rec = self.tx_prot.protect(23, &src[..n])?;

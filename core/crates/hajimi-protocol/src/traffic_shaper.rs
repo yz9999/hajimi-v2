@@ -23,7 +23,7 @@ pub enum TrafficMorphMode {
     Stealth = 2,
 }
 
-static GLOBAL_MORPH_MODE: AtomicU8 = AtomicU8::new(TrafficMorphMode::Balanced as u8);
+static GLOBAL_MORPH_MODE: AtomicU8 = AtomicU8::new(TrafficMorphMode::Off as u8);
 
 impl TrafficMorphMode {
     pub fn from_u8(v: u8) -> Self {
@@ -91,7 +91,6 @@ pub struct MorphingStream {
 impl MorphingStream {
     #[inline]
     fn next_u32(&mut self) -> u32 {
-        // xorshift64* fast deterministic stream shaper PRNG
         let mut x = self.prng_state;
         x ^= x >> 12;
         x ^= x << 25;
@@ -100,66 +99,53 @@ impl MorphingStream {
         ((x.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 32) as u32
     }
 
-    /// Samples a realistic browser HTTPS record split point (`220..580B` for small/medium records,
-    /// `680..1260B` for larger bursts) to break 1:1 inner TLS ClientHello / SSH length signatures.
-    fn pick_slice_len(&mut self, total_len: usize) -> usize {
-        let budget_active = match self.mode {
-            TrafficMorphMode::Off => false,
-            TrafficMorphMode::Balanced => self.writes_seen < 12,
-            TrafficMorphMode::Stealth => true,
-        };
-        if !budget_active || total_len < 160 {
-            return total_len;
-        }
-        let r = self.next_u32() as usize;
-        let target = if total_len <= 700 {
-            140 + (r % (total_len - 96).max(1))
+    #[inline]
+    fn sample_target_slice(&mut self, remaining: usize) -> usize {
+        let r = self.next_u32();
+        let target = if self.writes_seen < 4 {
+            // Bimodal initial handshake burst: small frame (96..340B) vs medium web header (420..920B)
+            if (r & 1) == 0 {
+                96 + ((r >> 1) as usize % 245)
+            } else {
+                420 + ((r >> 1) as usize % 501)
+            }
         } else if (r & 3) == 0 {
-            260 + (r % 340)
+            280 + ((r >> 2) as usize % 480)
         } else {
-            640 + (r % 620)
+            1180 + ((r >> 2) as usize % 2680)
         };
-        target.clamp(96, total_len)
+        target.min(remaining).max(1)
     }
 
-    fn drain_pending_tail(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn flush_pending_tail(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tail_pos < self.pending_tail.len() {
-            let chunk = &self.pending_tail[self.tail_pos..];
-            match Pin::new(&mut self.inner).poll_write(cx, chunk) {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => {
-                    self.tail_pos += n;
-                    let _ = Pin::new(&mut self.inner).poll_flush(cx);
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending_tail[self.tail_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "morphing stream write zero",
+                    )));
                 }
+                Poll::Ready(Ok(n)) => self.tail_pos += n,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
         }
-        if !self.pending_tail.is_empty() {
-            self.pending_tail.clear();
-            self.tail_pos = 0;
-        }
+        self.pending_tail.clear();
+        self.tail_pos = 0;
         Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncRead for MorphingStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for MorphingStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        src: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.drain_pending_tail(cx) {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+        match self.flush_pending_tail(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
@@ -168,37 +154,60 @@ impl AsyncWrite for MorphingStream {
             return Poll::Ready(Ok(0));
         }
 
-        let first_slice = self.pick_slice_len(src.len());
+        let active = match self.mode {
+            TrafficMorphMode::Off => false,
+            TrafficMorphMode::Balanced => self.writes_seen < 12,
+            TrafficMorphMode::Stealth => true,
+        };
         self.writes_seen = self.writes_seen.saturating_add(1);
 
-        match Pin::new(&mut self.inner).poll_write(cx, &src[..first_slice]) {
-            Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-            Poll::Ready(Ok(n)) => {
-                if n == first_slice && first_slice < src.len() {
-                    // Flush record #1 boundary, then stage or write record #2 so outer TLS/AEAD emits distinct record sizes!
-                    let _ = Pin::new(&mut self.inner).poll_flush(cx);
-                    let rem = &src[first_slice..];
-                    self.pending_tail.extend_from_slice(rem);
-                    self.tail_pos = 0;
-                    let _ = self.drain_pending_tail(cx);
-                    Poll::Ready(Ok(src.len()))
-                } else {
-                    Poll::Ready(Ok(n))
+        if !active || src.len() <= 80 {
+            return Pin::new(&mut self.inner).poll_write(cx, src);
+        }
+
+        let cap = src.len().min(8192);
+        let mut cursor = 0usize;
+        while cursor < cap {
+            let chunk = self.sample_target_slice(cap - cursor);
+            match Pin::new(&mut self.inner).poll_write(cx, &src[cursor..cursor + chunk]) {
+                Poll::Ready(Ok(0)) => {
+                    if cursor > 0 {
+                        return Poll::Ready(Ok(cursor));
+                    }
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Poll::Ready(Ok(w)) => {
+                    cursor += w;
+                    if w < chunk {
+                        break;
+                    }
+                }
+                Poll::Ready(Err(e)) => {
+                    if cursor > 0 {
+                        return Poll::Ready(Ok(cursor));
+                    }
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {
+                    if cursor > 0 {
+                        return Poll::Ready(Ok(cursor));
+                    }
+                    return Poll::Pending;
                 }
             }
-            other => other,
         }
+        Poll::Ready(Ok(cursor))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.drain_pending_tail(cx) {
+        match self.flush_pending_tail(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
             other => other,
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.drain_pending_tail(cx) {
+        match self.flush_pending_tail(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
             other => other,
         }
@@ -211,26 +220,24 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn test_morphing_stream_preserves_exact_bytes_across_modes() {
-        for mode in [TrafficMorphMode::Balanced, TrafficMorphMode::Stealth] {
-            let (c_io, mut s_io) = tokio::io::duplex(16384);
-            let mut morphed = wrap_stream_with_morphing(Box::new(c_io), mode);
-            let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
-            let expected = payload.clone();
+    async fn test_morphing_stream_preserves_exact_byte_integrity() {
+        let (client_raw, mut server_raw) = tokio::io::duplex(65536);
+        let mut morphed = wrap_stream_with_morphing(Box::new(client_raw), TrafficMorphMode::Stealth);
 
-            let reader = tokio::spawn(async move {
-                let mut rx = Vec::new();
-                s_io.read_to_end(&mut rx).await.unwrap();
-                rx
-            });
+        let payload: Vec<u8> = (0..12_345).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let expected = payload.clone();
 
-            morphed.write_all(&payload).await.unwrap();
+        let writer = tokio::spawn(async move {
+            for part in payload.chunks(1900) {
+                morphed.write_all(part).await.unwrap();
+            }
             morphed.flush().await.unwrap();
             morphed.shutdown().await.unwrap();
-            drop(morphed);
+        });
 
-            let got = reader.await.unwrap();
-            assert_eq!(got, expected);
-        }
+        let mut received = Vec::new();
+        server_raw.read_to_end(&mut received).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(received, expected);
     }
 }

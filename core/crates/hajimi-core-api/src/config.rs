@@ -540,6 +540,68 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
         return parse_qveil_share_uri(rest, seq);
     }
 
+    // 0b. Official `sudoku://<base64url-json>` (`SUDOKU-ASCII/sudoku/internal/config/shortlink.go`)
+    if scheme == "sudoku" && !rest.contains('@') {
+        let (b64_part, frag_opt) = match rest.rsplit_once('#') {
+            Some((m, t)) => (m.trim(), Some(percent_decode(t))),
+            None => (rest.trim(), None),
+        };
+        if let Some(json_bytes) = decode_b64_flexible(b64_part) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&json_bytes) {
+                let host = v.get("h")?.as_str()?.trim_matches(['[', ']']).to_string();
+                let port = v.get("p")?.as_u64()? as u16;
+                let key = v.get("k")?.as_str()?.to_string();
+                let name = frag_opt
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| v.get("n").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()))
+                    .unwrap_or_else(|| format!("Sudoku-{seq}"));
+                let mut n = blank_node(name, OutboundProtocolKind::Sudoku, host, port);
+                n.credential = Some(key.clone());
+                n.extra.insert("key".to_string(), key);
+                let aead = v
+                    .get("e")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("chacha20-poly1305");
+                n.cipher = Some(aead.to_string());
+                n.extra.insert("aead-method".to_string(), aead.to_string());
+                if let Some(ascii) = v.get("a").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    let canon = match ascii {
+                        "ascii" => "prefer_ascii",
+                        "entropy" => "prefer_entropy",
+                        other => other,
+                    };
+                    n.extra.insert("table-type".to_string(), canon.to_string());
+                }
+                if let Some(ct) = v.get("t").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                    n.extra.insert("custom-table".to_string(), ct.trim().to_string());
+                } else if let Some(first_ct) = v
+                    .get("ts")
+                    .and_then(|x| x.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    n.extra.insert("custom-table".to_string(), first_ct.trim().to_string());
+                }
+                let packed_down = v.get("x").and_then(|x| x.as_bool()).unwrap_or(false);
+                n.extra.insert("enable-pure-downlink".to_string(), (!packed_down).to_string());
+                let disable_hm = v.get("hd").and_then(|x| x.as_bool()).unwrap_or(false);
+                n.extra.insert("disable-http-mask".to_string(), disable_hm.to_string());
+                n.extra.insert("http-mask".to_string(), (!disable_hm).to_string());
+                if let Some(hm) = v.get("hm").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    n.extra.insert("http-mask-mode".to_string(), hm.to_string());
+                }
+                n.tls = v.get("ht").and_then(|x| x.as_bool()).unwrap_or(false);
+                if let Some(hh) = v.get("hh").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                    n.sni = Some(hh.trim().to_string());
+                    n.extra.insert("http-mask-host".to_string(), hh.trim().to_string());
+                }
+                return Some(n);
+            }
+        }
+    }
+
     // 1. `vmess://<base64-json>` (V2RayN standard share format)
     if scheme == "vmess" && !rest.contains('@') {
         let json_bytes = decode_b64_flexible(rest)?;
@@ -575,6 +637,22 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
                 if let Some(wh) = v.get("host").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     node.extra.insert("ws-host".to_string(), wh.to_string());
                 }
+            } else if net == "grpc" {
+                if let Some(sn) = v
+                    .get("path")
+                    .or_else(|| v.get("serviceName"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let formatted = if sn.contains('/') {
+                        sn.to_string()
+                    } else {
+                        format!("/{sn}/Tun")
+                    };
+                    node.extra.insert("path".to_string(), formatted);
+                }
+            } else if let Some(p) = v.get("path").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                node.extra.insert("path".to_string(), p.to_string());
             }
         }
         return Some(node);
@@ -719,6 +797,7 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
             n.tls = true;
             n.sni = sni;
             n.skip_cert_verify = skip_cert_verify;
+            n.extra = params;
             Some(n)
         }
         "hysteria" | "hy1" => {
@@ -727,16 +806,35 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
             n.tls = true;
             n.sni = sni;
             n.skip_cert_verify = skip_cert_verify;
+            if let Some(up_v) = params.get("upmbps").or_else(|| params.get("up")).cloned() {
+                n.extra.insert("up".to_string(), up_v);
+            }
+            if let Some(down_v) = params.get("downmbps").or_else(|| params.get("down")).cloned() {
+                n.extra.insert("down".to_string(), down_v);
+            }
+            if let Some(alpn_v) = params.get("alpn").cloned() {
+                n.extra.insert("alpn".to_string(), alpn_v);
+            }
             Some(n)
         }
         "tuic" => {
-            let (u, p) = userinfo_raw.split_once(':').unwrap_or((userinfo_raw, ""));
+            let dec_ui = percent_decode(userinfo_raw);
+            let (u, p) = dec_ui.split_once(':').unwrap_or((&dec_ui, ""));
             let mut n = blank_node(tag, OutboundProtocolKind::TuicV5, server.to_string(), port);
             n.uuid = Some(u.to_string());
-            n.credential = Some(percent_decode(p));
+            n.credential = Some(p.to_string());
             n.tls = true;
             n.sni = sni;
             n.skip_cert_verify = skip_cert_verify;
+            if let Some(cc) = params.get("congestion_control").or_else(|| params.get("congestion-controller")).cloned() {
+                n.extra.insert("congestion-controller".to_string(), cc);
+            }
+            if let Some(urm) = params.get("udp_relay_mode").or_else(|| params.get("udp-relay-mode")).cloned() {
+                n.extra.insert("udp-relay-mode".to_string(), urm);
+            }
+            if let Some(alpn_v) = params.get("alpn").cloned() {
+                n.extra.insert("alpn".to_string(), alpn_v);
+            }
             Some(n)
         }
         "anytls" => {
@@ -761,7 +859,7 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
             n.extra.insert("private-key".to_string(), priv_k);
             Some(n)
         }
-        "ss" => {
+        "ss" | "ss2022" => {
             let decoded_ui = decode_b64_flexible(userinfo_raw)
                 .and_then(|b| String::from_utf8(b).ok())
                 .unwrap_or_else(|| percent_decode(userinfo_raw));
@@ -806,11 +904,68 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
             Some(n)
         }
         "ssh" => {
-            let (u, p) = userinfo_raw.split_once(':').unwrap_or((userinfo_raw, ""));
+            let dec_ui = percent_decode(userinfo_raw);
+            let (u, p) = dec_ui.split_once(':').unwrap_or((&dec_ui, ""));
             let mut n = blank_node(tag, OutboundProtocolKind::SshV2, server.to_string(), port);
-            n.username = Some(percent_decode(u));
-            n.credential = Some(percent_decode(p));
+            n.username = Some(u.to_string());
+            n.credential = Some(p.to_string());
             n.extra = params;
+            Some(n)
+        }
+        "mieru" | "mierus" => {
+            let dec_ui = percent_decode(userinfo_raw);
+            let (u, p) = dec_ui.split_once(':').unwrap_or((&dec_ui, ""));
+            let mut n = blank_node(tag, OutboundProtocolKind::Mieru, server.to_string(), port);
+            n.username = Some(u.to_string());
+            n.credential = Some(p.to_string());
+            n.extra = params;
+            Some(n)
+        }
+        "sudoku" => {
+            let key = percent_decode(userinfo_raw);
+            let mut n = blank_node(tag, OutboundProtocolKind::Sudoku, server.to_string(), port);
+            n.credential = Some(key.clone());
+            n.cipher = params
+                .get("aead-method")
+                .or_else(|| params.get("cipher"))
+                .cloned()
+                .or_else(|| Some("chacha20-poly1305".to_string()));
+            n.tls = params.get("tls").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+            n.sni = sni;
+            n.extra = params;
+            n.extra.insert("key".to_string(), key);
+            Some(n)
+        }
+        "trusttunnel" | "masque" => {
+            let dec_ui = percent_decode(userinfo_raw);
+            let (u, p) = dec_ui.split_once(':').unwrap_or((&dec_ui, ""));
+            let mut n = blank_node(tag, OutboundProtocolKind::TrustTunnelMasque, server.to_string(), port);
+            if !u.is_empty() {
+                n.username = Some(u.to_string());
+                n.credential = Some(p.to_string());
+            }
+            n.tls = true;
+            n.sni = sni;
+            n.skip_cert_verify = skip_cert_verify;
+            n.extra = params;
+            Some(n)
+        }
+        "vmess" => {
+            let mut n = blank_node(tag, OutboundProtocolKind::VmessAead, server.to_string(), port);
+            let uid = percent_decode(userinfo_raw);
+            n.uuid = Some(uid.clone());
+            n.credential = Some(uid);
+            n.cipher = params.get("encryption").or_else(|| params.get("cipher")).cloned();
+            n.tls = params.get("security").map(|s| s == "tls").unwrap_or(false);
+            n.sni = sni;
+            n.skip_cert_verify = skip_cert_verify;
+            n.ws_path = ws_path;
+            if let Some(net) = params.get("type").cloned() {
+                n.extra.insert("network".to_string(), net);
+            }
+            if let Some(p) = params.get("path").or_else(|| params.get("servicename")).cloned() {
+                n.extra.insert("path".to_string(), p);
+            }
             Some(n)
         }
         _ => None,

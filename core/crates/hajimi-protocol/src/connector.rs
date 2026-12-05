@@ -212,7 +212,6 @@ impl OutboundConnector {
                 establish_trojan_stream(base, node.credential.as_deref().unwrap_or(""), target).await
             }
             OutboundProtocolKind::VlessRealityVision => {
-                let base = self.dial_stream_carrier(node, server_sa, sni_host).await?;
                 let uuid_str = node
                     .uuid
                     .as_deref()
@@ -222,7 +221,10 @@ impl OutboundConnector {
                     .opt("flow")
                     .map(|f| f.to_ascii_lowercase().starts_with("xtls-rprx-vision"))
                     .unwrap_or(false);
-                establish_vless_stream(base, uuid_str, is_vision, target).await
+                let (base, splice_ctrl) = self
+                    .dial_stream_carrier_ext(node, server_sa, sni_host, is_vision)
+                    .await?;
+                establish_vless_cmd_stream_with_splice(base, uuid_str, 0x01, is_vision, splice_ctrl, target).await
             }
             OutboundProtocolKind::VmessAead => {
                 let base = self.dial_stream_carrier(node, server_sa, sni_host).await?;
@@ -317,27 +319,16 @@ impl OutboundConnector {
             }
             OutboundProtocolKind::TrustTunnelMasque => {
                 let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
-                let tls = build_tls_connector(node.skip_cert_verify, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+                let tls = build_tls_connector(node.skip_cert_verify, vec![b"h2".to_vec()]);
                 let sni = parse_tls_server_name(sni_host)?;
                 let tls_s = tls.connect(sni, tcp).await?;
-                let alpn = tls_s.get_ref().1.alpn_protocol().map(|b| b.to_vec());
-                if alpn.as_deref() == Some(b"h2") {
-                    establish_trusttunnel_h2(
-                        Box::new(tls_s),
-                        node.username.as_deref(),
-                        node.credential.as_deref(),
-                        target,
-                    )
-                    .await
-                } else {
-                    establish_http_connect_outbound(
-                        Box::new(tls_s),
-                        node.username.as_deref(),
-                        node.credential.as_deref(),
-                        target,
-                    )
-                    .await
-                }
+                establish_trusttunnel_h2(
+                    Box::new(tls_s),
+                    node.username.as_deref(),
+                    node.credential.as_deref(),
+                    target,
+                )
+                .await
             }
             OutboundProtocolKind::WireGuard => {
                 let priv_k = node
@@ -422,7 +413,9 @@ impl OutboundConnector {
                 }
             }
             OutboundProtocolKind::Sudoku => {
-                let base = self.dial_stream_carrier(node, server_sa, sni_host).await?;
+                let mut sudoku_node = node.clone();
+                sudoku_node.extra.insert("morph".to_string(), "off".to_string());
+                let base = self.dial_stream_carrier(&sudoku_node, server_sa, sni_host).await?;
                 let key = node
                     .opt("key")
                     .or(node.credential.as_deref())
@@ -430,7 +423,7 @@ impl OutboundConnector {
                 let aead = node.opt("aead-method").or(node.cipher.as_deref()).unwrap_or("chacha20-poly1305");
                 let pad_min: u8 = node.opt("padding-min").and_then(|s| s.parse().ok()).unwrap_or(2);
                 let pad_max: u8 = node.opt("padding-max").and_then(|s| s.parse().ok()).unwrap_or(7);
-                let pure_down = node.flag("enable-pure-downlink", false);
+                let pure_down = node.flag("enable-pure-downlink", true);
                 let disable_mask = node.flag("disable-http-mask", false) || !node.flag("http-mask", true);
                 let mask_host = node.opt("http-mask-host").unwrap_or(sni_host);
                 let opts = SudokuDialOptions {
@@ -475,6 +468,21 @@ impl OutboundConnector {
         server_sa: SocketAddr,
         sni_host: &str,
     ) -> io::Result<BoxedByteStream> {
+        self.dial_stream_carrier_ext(node, server_sa, sni_host, false)
+            .await
+            .map(|(s, _)| s)
+    }
+
+    pub(crate) async fn dial_stream_carrier_ext(
+        &self,
+        node: &OutboundNodeSpec,
+        server_sa: SocketAddr,
+        sni_host: &str,
+        enable_vision_splice: bool,
+    ) -> io::Result<(
+        BoxedByteStream,
+        Option<Arc<crate::vision_reality::VisionSpliceControl>>,
+    )> {
         let is_ws_flag = node.flag("ws", false);
         let has_grpc_svc = node.opt("grpc-service-name").is_some();
         let net = node
@@ -502,7 +510,7 @@ impl OutboundConnector {
 
         if net == "kcp" || net == "mkcp" {
             let s = dial_mkcp_carrier(server_sa, self.fwmark).await?;
-            return Ok(wrap_stream_with_morphing(s, morph_mode));
+            return Ok((wrap_stream_with_morphing(s, morph_mode), None));
         }
 
         let reality_key = node.opt("reality-public-key").or_else(|| {
@@ -515,7 +523,7 @@ impl OutboundConnector {
         if reality_key.is_none() && (net == "xhttp" || net == "splithttp") {
             let path = node.opt("path").or(node.ws_path.as_deref()).unwrap_or("/xhttp");
             let s = dial_xhttp_split_carrier(server_sa, sni_host, path, node.tls, node.skip_cert_verify, self.fwmark).await?;
-            return Ok(wrap_stream_with_morphing(s, morph_mode));
+            return Ok((wrap_stream_with_morphing(s, morph_mode), None));
         }
 
         let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
@@ -533,26 +541,33 @@ impl OutboundConnector {
             } else {
                 vec!["h2", "http/1.1"]
             };
-            let mut stream = match crate::reality_tls13::establish_reality_tls13_stream(
+            let splice_ctrl = if enable_vision_splice && net == "tcp" {
+                Some(Arc::new(crate::vision_reality::VisionSpliceControl::new()))
+            } else {
+                None
+            };
+            let mut stream = match crate::reality_tls13::establish_reality_tls13_stream_with_splice(
                 Box::new(tcp),
                 sni_host,
                 r_pub,
                 short_id,
                 &alpns,
                 pqc_on,
+                splice_ctrl.clone(),
             )
             .await
             {
                 Ok(s) => s,
                 Err(e) if pqc_on => {
                     if let Ok(tcp_retry) = dial_protected_tcp(server_sa, self.fwmark).await {
-                        crate::reality_tls13::establish_reality_tls13_stream(
+                        crate::reality_tls13::establish_reality_tls13_stream_with_splice(
                             Box::new(tcp_retry),
                             sni_host,
                             r_pub,
                             short_id,
                             &alpns,
                             false,
+                            splice_ctrl.clone(),
                         )
                         .await?
                     } else {
@@ -578,14 +593,27 @@ impl OutboundConnector {
                 let ws_host = node.opt("ws-host").or_else(|| node.opt("host")).unwrap_or(sni_host);
                 stream = upgrade_websocket_client(stream, ws_host, ws_path).await?;
             }
-            return Ok(wrap_stream_with_morphing(stream, morph_mode));
+            let eff_morph = if splice_ctrl.is_some() {
+                TrafficMorphMode::Off
+            } else {
+                morph_mode
+            };
+            return Ok((wrap_stream_with_morphing(stream, eff_morph), splice_ctrl));
         }
 
         let mut stream: BoxedByteStream = if node.tls {
-            let alpn = if net == "ws" {
+            let alpn = if let Some(explicit_alpn) = node.opt("alpn") {
+                explicit_alpn
+                    .split(',')
+                    .map(|s| s.trim().as_bytes().to_vec())
+                    .filter(|v| !v.is_empty())
+                    .collect()
+            } else if net == "ws" || node.kind == OutboundProtocolKind::HttpOut {
                 vec![b"http/1.1".to_vec()]
             } else if net == "h2" || net == "http2" || net == "grpc" {
                 vec![b"h2".to_vec()]
+            } else if node.kind == OutboundProtocolKind::Socks5Out {
+                Vec::new()
             } else {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
             };
@@ -611,7 +639,7 @@ impl OutboundConnector {
             let h2_path = node.opt("path").or(node.ws_path.as_deref()).unwrap_or("/");
             stream = upgrade_h2_carrier(stream, sni_host, h2_path).await?;
         }
-        Ok(wrap_stream_with_morphing(stream, morph_mode))
+        Ok((wrap_stream_with_morphing(stream, morph_mode), None))
     }
 }
 
@@ -659,6 +687,17 @@ pub async fn establish_vless_cmd_stream(
     enable_vision: bool,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
+    establish_vless_cmd_stream_with_splice(inner, uuid_str, cmd, enable_vision, None, target).await
+}
+
+pub async fn establish_vless_cmd_stream_with_splice(
+    inner: BoxedByteStream,
+    uuid_str: &str,
+    cmd: u8,
+    enable_vision: bool,
+    splice_ctrl: Option<Arc<crate::vision_reality::VisionSpliceControl>>,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
     let parsed_uuid = uuid::Uuid::parse_str(uuid_str.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VLESS UUID: {e}")))?;
     let mut hdr = Vec::with_capacity(96);
@@ -671,8 +710,10 @@ pub async fn establish_vless_cmd_stream(
     } else {
         hdr.push(0x00);
     }
-    hdr.push(cmd); // 0x01=TCP, 0x02=UDP, 0x03=Mux/XUDP
-    target.encode_vless_addr(&mut hdr);
+    hdr.push(cmd); // 0x01=TCP, 0x02=UDP, 0x03=Mux/XUDP (no VLESS target addr when cmd == 0x03!)
+    if cmd != 0x03 {
+        target.encode_vless_addr(&mut hdr);
+    }
 
     let vless_s: BoxedByteStream = Box::new(VlessClientStream {
         inner,
@@ -683,7 +724,11 @@ pub async fn establish_vless_cmd_stream(
     });
 
     if enable_vision {
-        Ok(Box::new(VisionStream::new(vless_s, *parsed_uuid.as_bytes())))
+        Ok(Box::new(VisionStream::new_with_splice(
+            vless_s,
+            *parsed_uuid.as_bytes(),
+            splice_ctrl,
+        )))
     } else {
         Ok(vless_s)
     }
@@ -1434,7 +1479,7 @@ impl ShadowsocksAeadStream {
             peer_rx_salt: Vec::new(),
             tx_cipher,
             tx_nonce: [0u8; 12],
-            tx_buf: tx_salt,
+            tx_buf: Vec::with_capacity(16384),
             tx_cursor: 0,
             pending_addr_hdr: Some(addr_hdr),
             tx_2022_srv_hdr_sent: false,
@@ -1719,6 +1764,8 @@ impl AsyncWrite for ShadowsocksAeadStream {
 
         let take = src.len().min(0x3f00);
         if let Some(mut addr_hdr) = self.pending_addr_hdr.take() {
+            let salt_prefix = self.local_tx_salt.clone();
+            self.tx_buf.extend_from_slice(&salt_prefix);
             if self.is_2022 {
                 self.seal_sip022_client_request(&addr_hdr, &src[..take])?;
             } else {
@@ -2022,6 +2069,7 @@ async fn spawn_salamander_udp_bridge(
     Ok((quinn_sock, bridge_sa))
 }
 
+#[allow(dead_code)]
 pub(crate) async fn open_quic_connection(
     server_sa: SocketAddr,
     sni: &str,
@@ -2127,6 +2175,7 @@ pub(crate) async fn open_quic_endpoint_and_conn_ext(
     Ok((ep, conn))
 }
 
+#[allow(dead_code)]
 pub(crate) async fn open_quic_connection_ext(
     server_sa: SocketAddr,
     sni: &str,
@@ -2187,7 +2236,24 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic(
     auth_str: &str,
     skip_verify: bool,
 ) -> io::Result<quinn::Connection> {
-    let conn = open_quic_connection(server_sa, sni, alpn_str.as_bytes(), skip_verify).await?;
+    let key: QuicMuxKey = (
+        server_sa,
+        format!("{sni}|{alpn_str}"),
+        auth_str.to_string(),
+        format!("{up_bps}:{down_bps}"),
+        skip_verify,
+    );
+    let pool = HY1_MUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut guard = pool.lock().await;
+        if let Some((_, existing)) = guard.get(&key) {
+            if existing.close_reason().is_none() {
+                return Ok(existing.clone());
+            }
+            guard.remove(&key);
+        }
+    }
+    let (ep, conn) = open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify).await?;
     let (mut auth_send, mut auth_recv) = conn
         .open_bi()
         .await
@@ -2216,7 +2282,16 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic(
         let _ = auth_recv.read_exact(&mut msg_buf).await;
     }
     if auth_resp[0] != 1 {
+        conn.close(0x100u32.into(), b"auth failed");
+        ep.close(0u32.into(), b"auth failed");
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Hysteria v1 auth rejected"));
+    }
+    {
+        let mut guard = pool.lock().await;
+        if guard.len() > 32 {
+            guard.retain(|_, (_, c)| c.close_reason().is_none());
+        }
+        guard.insert(key, (ep, conn.clone()));
     }
     Ok(conn)
 }
@@ -2303,6 +2378,8 @@ fn qpack_encode_literal(out: &mut Vec<u8>, name: &str, val: &str) {
 }
 
 type QuicMuxKey = (SocketAddr, String, String, String, bool);
+static HY1_MUX_POOL: std::sync::OnceLock<tokio::sync::Mutex<std::collections::HashMap<QuicMuxKey, (quinn::Endpoint, quinn::Connection)>>> =
+    std::sync::OnceLock::new();
 static HY2_MUX_POOL: std::sync::OnceLock<tokio::sync::Mutex<std::collections::HashMap<QuicMuxKey, (quinn::Endpoint, quinn::Connection)>>> =
     std::sync::OnceLock::new();
 static TUIC_MUX_POOL: std::sync::OnceLock<tokio::sync::Mutex<std::collections::HashMap<QuicMuxKey, (quinn::Endpoint, quinn::Connection)>>> =
@@ -2355,6 +2432,11 @@ pub(crate) async fn dial_authenticated_hysteria2_quic(
     .await?;
     if let Ok(mut ctrl) = conn.open_uni().await {
         let _ = ctrl.write_all(&[0x00, 0x04, 0x00]).await;
+        let conn_watch = conn.clone();
+        tokio::spawn(async move {
+            conn_watch.closed().await;
+            drop(ctrl);
+        });
     }
     let (mut auth_s, mut auth_r) = conn
         .open_bi()
@@ -2410,6 +2492,120 @@ pub(crate) async fn dial_authenticated_hysteria2_quic(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_parse_quic_varint_slice(buf: &[u8]) -> Option<(usize, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let head = (first & 0x3f) as u64;
+    let val = match len {
+        1 => head,
+        2 => (head << 8) | (buf[1] as u64),
+        4 => (head << 24) | ((buf[1] as u64) << 16) | ((buf[2] as u64) << 8) | (buf[3] as u64),
+        _ => {
+            let mut v = head;
+            for &b in &buf[1..8] {
+                v = (v << 8) | (b as u64);
+            }
+            v
+        }
+    };
+    Some((val.min(65536) as usize, len))
+}
+
+struct Hysteria2TcpStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    hdr_done: bool,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+}
+
+impl AsyncRead for Hysteria2TcpStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if !self.hdr_done {
+                let avail = &self.rx_buf[self.rx_pos..];
+                if !avail.is_empty() {
+                    let status = avail[0];
+                    if let Some((msg_len, v1)) = try_parse_quic_varint_slice(&avail[1..]) {
+                        let after_msg = 1 + v1 + msg_len;
+                        if avail.len() >= after_msg {
+                            if let Some((pad_len, v2)) = try_parse_quic_varint_slice(&avail[after_msg..]) {
+                                let total_hdr = after_msg + v2 + pad_len;
+                                if avail.len() >= total_hdr {
+                                    if status != 0x00 {
+                                        let detail = String::from_utf8_lossy(&avail[1 + v1..after_msg]).to_string();
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::ConnectionRefused,
+                                            format!("Hysteria2 remote TCP dial failed: {detail}"),
+                                        )));
+                                    }
+                                    self.rx_pos += total_hdr;
+                                    self.hdr_done = true;
+                                    if self.rx_pos == self.rx_buf.len() {
+                                        self.rx_buf.clear();
+                                        self.rx_pos = 0;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut tmp = [0u8; 4096];
+                let mut rbuf = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut self.recv).poll_read(cx, &mut rbuf) {
+                    Poll::Ready(Ok(())) => {
+                        let filled = rbuf.filled();
+                        if filled.is_empty() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "Hysteria2 stream closed before response header",
+                            )));
+                        }
+                        self.rx_buf.extend_from_slice(filled);
+                    }
+                    other => return other,
+                }
+                continue;
+            }
+
+            if self.rx_pos < self.rx_buf.len() {
+                let avail = &self.rx_buf[self.rx_pos..];
+                let n = avail.len().min(buf.remaining());
+                buf.put_slice(&avail[..n]);
+                self.rx_pos += n;
+                if self.rx_pos == self.rx_buf.len() {
+                    self.rx_buf.clear();
+                    self.rx_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            return Pin::new(&mut self.recv).poll_read(cx, buf);
+        }
+    }
+}
+
+impl AsyncWrite for Hysteria2TcpStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.send)
+            .poll_write(cx, src)
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let _ = self.send.finish();
+        Poll::Ready(Ok(()))
+    }
+}
+
 async fn establish_hysteria2_quic_stream(
     server_sa: SocketAddr,
     sni: &str,
@@ -2431,13 +2627,16 @@ async fn establish_hysteria2_quic_stream(
     )
     .await?;
 
-    // 2. Open Hysteria2 TCP Request stream (`0x401` + variable random padding)
-    let (mut send, mut recv) = conn
+    let (mut send, recv) = conn
         .open_bi()
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
-    let addr_str = format!("{}:{}", target.host_string(), target.port());
+    let addr_str = if target.host_string().contains(':') && !target.host_string().starts_with('[') {
+        format!("[{}]:{}", target.host_string(), target.port())
+    } else {
+        format!("{}:{}", target.host_string(), target.port())
+    };
     let req_pad_len: usize = rand::thread_rng().gen_range(16..=112);
     let mut req = Vec::with_capacity(16 + addr_str.len() + req_pad_len);
     push_quic_varint(&mut req, 0x401);
@@ -2451,70 +2650,23 @@ async fn establish_hysteria2_quic_stream(
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
 
-    async fn read_quic_varint_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<usize> {
-        let mut first = [0u8; 1];
-        r.read_exact(&mut first).await?;
-        let tag = first[0] >> 6;
-        let head = (first[0] & 0x3f) as u64;
-        let val = match tag {
-            0 => head,
-            1 => {
-                let mut b = [0u8; 1];
-                r.read_exact(&mut b).await?;
-                (head << 8) | (b[0] as u64)
-            }
-            2 => {
-                let mut b = [0u8; 3];
-                r.read_exact(&mut b).await?;
-                (head << 24) | ((b[0] as u64) << 16) | ((b[1] as u64) << 8) | (b[2] as u64)
-            }
-            _ => {
-                let mut b = [0u8; 7];
-                r.read_exact(&mut b).await?;
-                let mut v = head;
-                for byte in b {
-                    v = (v << 8) | (byte as u64);
-                }
-                v
-            }
-        };
-        Ok(val.min(65536) as usize)
-    }
-
-    let mut status = [0u8; 1];
-    recv.read_exact(&mut status)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-    let msg_len = read_quic_varint_async(&mut recv)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-    let mut err_msg_buf = vec![0u8; msg_len];
-    if msg_len > 0 {
-        recv.read_exact(&mut err_msg_buf)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-    }
-    let pad_len = read_quic_varint_async(&mut recv)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-    if pad_len > 0 {
-        let mut pad_buf = vec![0u8; pad_len];
-        recv.read_exact(&mut pad_buf)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::UnexpectedEof, e.to_string()))?;
-    }
-    if status[0] != 0x00 {
-        let detail = String::from_utf8_lossy(&err_msg_buf);
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            format!("Hysteria2 remote TCP dial failed: {detail}"),
-        ));
-    }
-
-    Ok(Box::new(QuinnBiStreamAdapter { send, recv }))
+    Ok(Box::new(Hysteria2TcpStream {
+        send,
+        recv,
+        hdr_done: false,
+        rx_buf: Vec::with_capacity(512),
+        rx_pos: 0,
+    }))
 }
 
 pub async fn shutdown_all_protocol_pools() {
+    if let Some(pool) = HY1_MUX_POOL.get() {
+        let mut g = pool.lock().await;
+        for (_, (ep, conn)) in g.drain() {
+            conn.close(0u32.into(), b"shutdown");
+            ep.close(0u32.into(), b"shutdown");
+        }
+    }
     if let Some(pool) = HY2_MUX_POOL.get() {
         let mut g = pool.lock().await;
         for (_, (ep, conn)) in g.drain() {
@@ -2556,22 +2708,43 @@ pub(crate) fn encode_tuic_v5_addr(target: &ProxyTargetAddr, out: &mut Vec<u8>) {
     }
 }
 
+/// Sends TUIC v5 `Authenticate (0x05 0x00)` over a QUIC unidirectional stream:
+/// Per `Itsusinn/tuic` & `rust-proxy/wind` (`wind-tuic/src/proto/client_proto.rs:116`),
+/// RFC 5705 `export_keying_material` label MUST be the **16 raw UUID bytes (`uid.as_bytes()`)**,
+/// NOT the 36-byte hyphenated ASCII string!
 pub(crate) async fn send_tuic_v5_auth(conn: &quinn::Connection, uuid_str: &str, password: &str) -> io::Result<()> {
-    let uid = uuid::Uuid::parse_str(uuid_str.trim()).unwrap_or_else(|_| uuid::Uuid::nil());
-    let uid_hyphenated = uid.hyphenated().to_string();
+    let uid = uuid::Uuid::parse_str(uuid_str.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TUIC v5 UUID: {e}")))?;
     let mut tok = [0u8; 32];
-    conn.export_keying_material(&mut tok, uid_hyphenated.as_bytes(), password.as_bytes())
+    conn.export_keying_material(&mut tok, uid.as_bytes(), password.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "TUIC v5 TLS keying material export failed"))?;
 
-    if let Ok(mut auth_uni) = conn.open_uni().await {
-        let mut auth_pkt = Vec::with_capacity(50);
-        auth_pkt.push(0x05);
-        auth_pkt.push(0x00);
-        auth_pkt.extend_from_slice(uid.as_bytes());
-        auth_pkt.extend_from_slice(&tok);
-        let _ = auth_uni.write_all(&auth_pkt).await;
-        let _ = auth_uni.finish();
-    }
+    let mut auth_uni = conn
+        .open_uni()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC v5 auth stream failed: {e}")))?;
+    let mut auth_pkt = Vec::with_capacity(50);
+    auth_pkt.push(0x05);
+    auth_pkt.push(0x00);
+    auth_pkt.extend_from_slice(uid.as_bytes());
+    auth_pkt.extend_from_slice(&tok);
+    auth_uni
+        .write_all(&auth_pkt)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("TUIC v5 auth write failed: {e}")))?;
+    let _ = auth_uni.finish();
+
+    // Spawn TUIC v5 periodic `Heartbeat (0x05 0x04)` datagram task (`wind-tuic/src/client/session.rs`)
+    let hb_conn = conn.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if hb_conn.close_reason().is_some() {
+                break;
+            }
+            let _ = hb_conn.send_datagram(bytes::Bytes::from_static(&[0x05, 0x04]));
+        }
+    });
     Ok(())
 }
 
@@ -2712,7 +2885,11 @@ pub async fn establish_http_connect_outbound(
     password: Option<&str>,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
-    let authority = format!("{}:{}", target.host_string(), target.port());
+    let authority = if target.host_string().contains(':') && !target.host_string().starts_with('[') {
+        format!("[{}]:{}", target.host_string(), target.port())
+    } else {
+        format!("{}:{}", target.host_string(), target.port())
+    };
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let (Some(u), Some(p)) = (username, password) {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));

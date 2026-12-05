@@ -1,6 +1,4 @@
-//! Sleek Frameless Immersive Header Bar (`38px`, `v0.9.4`) + Optional `L2` Top Capsule Navigation Dock.
-//! Displays window title, `⌘K` Quick Command button, layout switcher, live telemetry speed pills (`↑` / `↓`),
-//! active routing mode pill, and crisp custom Minimize / Maximize / Close controls across all 3 OSes.
+//! Sleek Frameless Header Bar (`38px`, `v0.9.4`) + Optional `L2` Top Capsule Navigation Dock.
 
 use crate::components::icons::{draw_brand_emblem, draw_nav_icon};
 use crate::state::{fmt_bytes_rate, NavPage, UiRuntimeCache};
@@ -44,7 +42,7 @@ pub fn render_frameless_titlebar(
             let drag_rect = Rect::from_min_max(
                 full_rect.min,
                 Pos2::new(
-                    (full_rect.right() - controls_w - 490.0_f32).max(full_rect.left() + 260.0_f32),
+                    (full_rect.right() - controls_w - 490.0_f32).max(full_rect.left() + 200.0_f32),
                     full_rect.bottom(),
                 ),
             );
@@ -59,7 +57,7 @@ pub fn render_frameless_titlebar(
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
 
-            // Left title & status indicator
+            // Left concise app title & status dot
             let painter = ui.painter();
             let status_col = if tun_on || sys_proxy_on { p.success } else { p.accent };
             painter.circle_filled(
@@ -70,7 +68,7 @@ pub fn render_frameless_titlebar(
             painter.text(
                 Pos2::new(full_rect.left() + 30.0_f32, full_rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                "Hajimi Desktop v0.9.4  ·  纯 Rust 19 协议全栈代理引擎",
+                "Hajimi Desktop v0.9.4",
                 egui::FontId::proportional(12.2_f32),
                 p.text_secondary,
             );
@@ -78,7 +76,7 @@ pub fn render_frameless_titlebar(
             // Live speed, layout switcher, ⌘K trigger & mode strip
             let strip_rect = Rect::from_min_max(
                 Pos2::new(
-                    (full_rect.right() - controls_w - 520.0_f32).max(full_rect.left() + 310.0_f32),
+                    (full_rect.right() - controls_w - 520.0_f32).max(full_rect.left() + 210.0_f32),
                     full_rect.top(),
                 ),
                 Pos2::new(full_rect.right() - controls_w - 10.0_f32, full_rect.bottom()),
@@ -98,7 +96,6 @@ pub fn render_frameless_titlebar(
                             ui.label(RichText::new(m_txt).size(10.6_f32).strong().color(m_col));
                         });
 
-                    // ⌘K Quick Command Palette Pill
                     let cmd_btn = egui::Button::new(
                         RichText::new("⌘K 指令")
                             .size(10.5_f32)
@@ -111,13 +108,12 @@ pub fn render_frameless_titlebar(
                     .rounding(Rounding::same(5.5_f32));
                     if ui
                         .add(cmd_btn)
-                        .on_hover_text("打开全局快捷命令面板 (Ctrl+K / ⌘K)")
+                        .on_hover_text("打开快捷命令面板 (Ctrl+K / ⌘K)")
                         .clicked()
                     {
                         out.open_cmd_palette = true;
                     }
 
-                    // Layout Mode Switcher Pill (`L1` / `L3` / `L2`)
                     let lay_btn = egui::Button::new(
                         RichText::new(p.nav_layout.label())
                             .size(10.4_f32)
@@ -128,7 +124,7 @@ pub fn render_frameless_titlebar(
                     .rounding(Rounding::same(5.5_f32));
                     if ui
                         .add(lay_btn)
-                        .on_hover_text("一键切换导航骨架形态：L1 宽栏 / L3 窄轨图标 / L2 顶栏胶囊")
+                        .on_hover_text("切换导航布局")
                         .clicked()
                     {
                         out.cycle_layout = true;
@@ -234,7 +230,6 @@ pub fn render_frameless_titlebar(
             }
         });
 
-    // Optional L2 Panorama Top Capsule Navigation Bar
     if p.nav_layout == NavLayoutMode::TopCapsule {
         egui::TopBottomPanel::top("hajimi_top_capsule_nav")
             .exact_height(46.0_f32)

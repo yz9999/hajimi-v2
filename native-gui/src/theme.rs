@@ -1,7 +1,5 @@
 //! Design System & Zero-Thrash High-Order Theme Engine (`v0.9.4`).
-//! Unlocks all 20+ visual tokens from `hajimi-all-50-themes-pack.hajimitheme.json` (`layoutStyle`,
-//! `innerCornerRadius`, `mutedPanelHex`, `accentTextHex`, `indigoAccentHex`, `borderAlpha`,
-//! `highlightAlpha`, `featureSummary`), applying `egui::Visuals` ONLY when the theme changes.
+//! Applies `egui::Visuals` ONLY when the theme or focus blink state actually changes.
 
 use eframe::egui::{self, Color32, Rounding, Stroke};
 use serde::Deserialize;
@@ -151,6 +149,7 @@ pub struct ThemeManager {
     pub active_idx: usize,
     pub layout_override: Option<NavLayoutMode>,
     applied_idx: Option<usize>,
+    applied_cursor_blink: Option<bool>,
 }
 
 impl ThemeManager {
@@ -239,6 +238,7 @@ impl ThemeManager {
             active_idx: 0,
             layout_override: None,
             applied_idx: None,
+            applied_cursor_blink: None,
         }
     }
 
@@ -333,7 +333,6 @@ impl ThemeManager {
             };
             let specular_top = Color32::from_rgba_unmultiplied(255, 255, 255, spec_alpha);
 
-            // Compute readable foreground on accent fill using perceptual luminance
             let lum = 0.299 * (accent.r() as f32)
                 + 0.587 * (accent.g() as f32)
                 + 0.114 * (accent.b() as f32);
@@ -390,12 +389,23 @@ impl ThemeManager {
         }
     }
 
-    /// Applies Visuals & Spacing ONLY when `active_idx` actually changed — never spams `set_visuals` per frame!
     pub fn sync_visuals_if_needed(&mut self, ctx: &egui::Context) {
+        let want_blink = ctx.input(|i| i.focused) && ctx.wants_keyboard_input();
+        if self.applied_idx == Some(self.active_idx)
+            && self.applied_cursor_blink == Some(want_blink)
+        {
+            return;
+        }
         if self.applied_idx == Some(self.active_idx) {
+            // Fast path: only update cursor blink without rebuilding entire theme palette
+            self.applied_cursor_blink = Some(want_blink);
+            ctx.style_mut(|s| {
+                s.visuals.text_cursor.blink = want_blink;
+            });
             return;
         }
         self.applied_idx = Some(self.active_idx);
+        self.applied_cursor_blink = Some(want_blink);
         let p = self.palette();
 
         ctx.set_theme(if p.is_light {
@@ -414,6 +424,7 @@ impl ThemeManager {
         } else {
             egui::Visuals::dark()
         };
+        visuals.text_cursor.blink = want_blink;
         visuals.panel_fill = p.workspace;
         visuals.window_fill = p.panel;
         visuals.extreme_bg_color = p.muted_panel;

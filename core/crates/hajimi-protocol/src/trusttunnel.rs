@@ -184,7 +184,8 @@ async fn open_trusttunnel_connect_authority(
     password: Option<&str>,
 ) -> io::Result<BoxedByteStream> {
     let (mut client, h2_conn) = h2::client::Builder::new()
-        .initial_window_size(TRUSTTUNNEL_H2_INITIAL_WINDOW)
+        .initial_window_size(2 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
         .max_frame_size(64 * 1024)
         .handshake(tls_stream)
         .await

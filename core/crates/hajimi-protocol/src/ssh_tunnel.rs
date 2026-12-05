@@ -532,6 +532,19 @@ impl SshChannelStream {
 impl AsyncRead for SshChannelStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         loop {
+            while self.tx_pos < self.tx_buf.len() {
+                let s = &mut *self;
+                match Pin::new(&mut s.inner).poll_write(cx, &s.tx_buf[s.tx_pos..]) {
+                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(n)) => s.tx_pos += n,
+                    Poll::Ready(Err(_)) | Poll::Pending => break,
+                }
+            }
+            if self.tx_pos == self.tx_buf.len() && !self.tx_buf.is_empty() {
+                self.tx_buf.clear();
+                self.tx_pos = 0;
+                let _ = Pin::new(&mut self.inner).poll_flush(cx);
+            }
             if self.rx_pos < self.rx_plain.len() {
                 let avail = &self.rx_plain[self.rx_pos..];
                 let n = avail.len().min(buf.remaining());

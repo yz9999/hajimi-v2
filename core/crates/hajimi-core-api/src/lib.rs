@@ -1225,18 +1225,52 @@ impl RuntimeEngine {
         serde_json::to_value(&*self.net_env.read()).unwrap_or_else(|_| json!({}))
     }
 
+    /// Genuine end-to-end proxy latency probe (`HEAD /generate_204 HTTP/1.1` through the full protocol
+    /// tunnel, verifying real authentication, framing, and internet reachability rather than bare TCP SYN).
     pub async fn probe_all_nodes_latency(&self) -> HashMap<String, u32> {
+        let probe_override = std::env::var("HAJIMI_PROBE_TARGET").ok();
+        self.probe_all_nodes_latency_with_target(probe_override.as_deref()).await
+    }
+
+    pub async fn probe_all_nodes_latency_with_target(&self, custom_host_port: Option<&str>) -> HashMap<String, u32> {
+        let (probe_target, host_hdr) = if let Some(raw) = custom_host_port.filter(|s| !s.trim().is_empty()) {
+            if let Ok(sa) = raw.trim().parse::<SocketAddr>() {
+                (ProxyTargetAddr::Ip(sa), sa.to_string())
+            } else if let Some((h, p_s)) = raw.trim().rsplit_once(':') {
+                let p = p_s.parse::<u16>().unwrap_or(80);
+                let clean_h = h.trim_matches(['[', ']']).to_string();
+                (ProxyTargetAddr::Domain(clean_h.clone(), p), clean_h)
+            } else {
+                (ProxyTargetAddr::Domain(raw.trim().to_string(), 80), raw.trim().to_string())
+            }
+        } else {
+            (
+                ProxyTargetAddr::Domain("cp.cloudflare.com".to_string(), 80),
+                "cp.cloudflare.com".to_string(),
+            )
+        };
+
+        let http_probe_req = Arc::new(
+            format!(
+                "HEAD /generate_204 HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: curl/8.7.1\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+        );
+
         let nodes: Vec<OutboundNodeSpec> = self.profile.load().proxies.clone();
         let sem = Arc::new(tokio::sync::Semaphore::new(24));
         let mut set = tokio::task::JoinSet::new();
         let dns = self.dns.clone();
         let fwmark = self.connector.fwmark;
+
         for node in nodes {
             if is_placeholder_demo_server(&node.server) {
                 continue;
             }
             let dns_c = dns.clone();
             let sem_c = sem.clone();
+            let target_c = probe_target.clone();
+            let req_c = http_probe_req.clone();
             set.spawn(async move {
                 let _permit = sem_c.acquire_owned().await.ok();
                 let Ok(ips) = dns_c.resolve_host(&node.server).await else {
@@ -1245,81 +1279,62 @@ impl RuntimeEngine {
                 let Some(&ip) = ips.first() else {
                     return (node.name, None);
                 };
-                let server_sa = SocketAddr::new(ip, node.port);
-                let sni_host = node.sni.as_deref().unwrap_or(&node.server);
-                let start = Instant::now();
+                let effective_target = if node.kind == OutboundProtocolKind::WireGuard {
+                    match &target_c {
+                        ProxyTargetAddr::Domain(d, p) => {
+                            if let Ok(t_ips) = dns_c.resolve_host(d).await {
+                                if let Some(&tip) = t_ips.first() {
+                                    ProxyTargetAddr::Ip(SocketAddr::new(tip, *p))
+                                } else {
+                                    ProxyTargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], *p)))
+                                }
+                            } else {
+                                ProxyTargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], *p)))
+                            }
+                        }
+                        other => other.clone(),
+                    }
+                } else {
+                    target_c
+                };
 
+                let start = Instant::now();
                 let probe_fut = async {
-                    match node.kind {
-                        OutboundProtocolKind::Hysteria => {
-                            let alpn = node.opt("alpn").unwrap_or("hysteria");
-                            let up_mbps: u64 = node.opt("up").and_then(|s| s.parse().ok()).unwrap_or(100);
-                            let down_mbps: u64 = node.opt("down").and_then(|s| s.parse().ok()).unwrap_or(100);
-                            let connector = OutboundConnector::new(fwmark);
-                            let target = ProxyTargetAddr::Domain("www.gstatic.com".to_string(), 80);
-                            connector
-                                .connect_node(&node, ip, &target)
-                                .await
-                                .map(|_| ())
-                                .or_else(|e| {
-                                    // If QUIC auth succeeded and only remote target dial varied, treat QUIC handshake as alive
-                                    let _ = (alpn, up_mbps, down_mbps);
-                                    Err(e)
-                                })
+                    let connector = OutboundConnector::new(fwmark);
+                    let coalesces_init = node.kind == OutboundProtocolKind::QVeil;
+                    let mut stream = connector
+                        .connect_node_with_init(
+                            &node,
+                            ip,
+                            &effective_target,
+                            if coalesces_init { &req_c } else { &[] },
+                        )
+                        .await?;
+                    if !coalesces_init {
+                        stream.write_all(&req_c).await?;
+                        stream.flush().await?;
+                    }
+                    let mut resp_head = [0u8; 16];
+                    let mut got = 0usize;
+                    while got < 8 {
+                        let n = stream.read(&mut resp_head[got..]).await?;
+                        if n == 0 {
+                            break;
                         }
-                        OutboundProtocolKind::Hysteria2 | OutboundProtocolKind::TuicV5 => {
-                            let connector = OutboundConnector::new(fwmark);
-                            let target = ProxyTargetAddr::Domain("www.gstatic.com".to_string(), 80);
-                            connector.open_udp_session(&node, ip, &target).await.map(|_| ())
-                        }
-                        OutboundProtocolKind::WireGuard => {
-                            let priv_k = node.opt("private-key").or(node.credential.as_deref()).unwrap_or("");
-                            let pub_k = node.opt("peer-public-key").or_else(|| node.opt("public-key")).unwrap_or("");
-                            let psk = node.opt("pre-shared-key").or_else(|| node.opt("preshared-key"));
-                            hajimi_protocol::wireguard::probe_wireguard_handshake_rtt(
-                                server_sa, priv_k, pub_k, psk, fwmark,
-                            )
-                            .await
-                            .map(|_| ())
-                        }
-                        OutboundProtocolKind::Mieru
-                            if node.opt("transport").map(|t| t.eq_ignore_ascii_case("udp")).unwrap_or(false) =>
-                        {
-                            let mtu: usize = node.opt("mtu").and_then(|s| s.parse().ok()).unwrap_or(1400);
-                            let target = ProxyTargetAddr::Domain("www.gstatic.com".to_string(), 80);
-                            hajimi_protocol::mieru::establish_mieru_udp_stream(
-                                server_sa,
-                                node.username.as_deref().unwrap_or("default"),
-                                node.credential.as_deref().unwrap_or(""),
-                                mtu,
-                                fwmark,
-                                0x01,
-                                &target,
-                            )
-                            .await
-                            .map(|_| ())
-                        }
-                        OutboundProtocolKind::QVeil
-                            if node
-                                .opt("mode")
-                                .or_else(|| node.opt("transport-mode"))
-                                .map(|m| m.eq_ignore_ascii_case("udp"))
-                                .unwrap_or(false) =>
-                        {
-                            let connector = OutboundConnector::new(fwmark);
-                            let target = ProxyTargetAddr::Domain("www.gstatic.com".to_string(), 80);
-                            connector.open_udp_session(&node, ip, &target).await.map(|_| ())
-                        }
-                        _ => {
-                            let _ = sni_host;
-                            hajimi_protocol::carriers::dial_protected_tcp(server_sa, fwmark)
-                                .await
-                                .map(|_| ())
-                        }
+                        got += n;
+                    }
+                    if got >= 5 && &resp_head[..5] == b"HTTP/" {
+                        let _ = stream.shutdown().await;
+                        Ok::<(), std::io::Error>(())
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid HTTP 204 probe response",
+                        ))
                     }
                 };
 
-                if tokio::time::timeout(Duration::from_millis(2800), probe_fut)
+                if tokio::time::timeout(Duration::from_millis(4200), probe_fut)
                     .await
                     .map(|r| r.is_ok())
                     .unwrap_or(false)
@@ -1383,6 +1398,185 @@ impl RuntimeEngine {
         let next = if res.is_ok() { prev } else { RuntimeState::Degraded as u32 };
         self.state.store(next, Ordering::SeqCst);
         res
+    }
+
+    /// Returns a cloned `OutboundNodeSpec` by node name for editing in the GUI modal.
+    pub fn get_outbound_node(&self, name: &str) -> Option<OutboundNodeSpec> {
+        self.profile
+            .load()
+            .proxies
+            .iter()
+            .find(|n| n.name == name)
+            .cloned()
+    }
+
+    /// Inserts or updates a single `OutboundNodeSpec` in the active profile (cleaning demo placeholders
+    /// when a real node is added and updating policy groups + UCB1 scorer atomically).
+    pub fn upsert_outbound_node(
+        &self,
+        original_name: Option<&str>,
+        spec: OutboundNodeSpec,
+    ) -> Result<(), String> {
+        let clean_name = spec.name.trim();
+        if clean_name.is_empty() {
+            return Err("节点名称不能为空".to_string());
+        }
+        if spec.server.trim().is_empty() {
+            return Err("服务器域名或 IP 不能为空".to_string());
+        }
+        if spec.port == 0 {
+            return Err("服务器端口必须在 1..65535 之间".to_string());
+        }
+
+        let mut cloned = (*self.profile.load_full()).clone();
+        if !is_placeholder_demo_server(&spec.server) {
+            let demo_names: std::collections::HashSet<String> = cloned
+                .proxies
+                .iter()
+                .filter(|n| is_placeholder_demo_server(&n.server))
+                .map(|n| n.name.clone())
+                .collect();
+            if !demo_names.is_empty() {
+                cloned.proxies.retain(|n| !demo_names.contains(&n.name));
+                for g in cloned.groups.values_mut() {
+                    g.members.retain(|m| !demo_names.contains(m));
+                }
+            }
+        }
+
+        let target_old = original_name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(old_name) = target_old {
+            if old_name != clean_name && cloned.proxies.iter().any(|p| p.name == clean_name) {
+                return Err(format!("节点名称 '{}' 已存在，请使用其他名称", clean_name));
+            }
+            if let Some(pos) = cloned.proxies.iter().position(|p| p.name == old_name) {
+                cloned.proxies[pos] = spec.clone();
+                if old_name != clean_name {
+                    for g in cloned.groups.values_mut() {
+                        for m in &mut g.members {
+                            if m == old_name {
+                                *m = clean_name.to_string();
+                            }
+                        }
+                    }
+                    let mut sels = self.group_selections.write();
+                    for v in sels.values_mut() {
+                        if v == old_name {
+                            *v = clean_name.to_string();
+                        }
+                    }
+                    drop(sels);
+                    if self.global_policy() == old_name {
+                        self.set_global_policy(clean_name);
+                    }
+                }
+            } else {
+                cloned.proxies.push(spec.clone());
+                if let Some(g) = cloned.groups.get_mut("Proxy") {
+                    if !g.members.iter().any(|m| m == clean_name) {
+                        let idx = g.members.iter().position(|m| m == "DIRECT").unwrap_or(g.members.len());
+                        g.members.insert(idx, clean_name.to_string());
+                    }
+                }
+            }
+        } else if let Some(pos) = cloned.proxies.iter().position(|p| p.name == clean_name) {
+            cloned.proxies[pos] = spec.clone();
+        } else {
+            cloned.proxies.push(spec.clone());
+            if cloned.groups.is_empty() {
+                cloned.groups.insert(
+                    "Proxy".to_string(),
+                    crate::config::PolicyGroupSpec {
+                        name: "Proxy".to_string(),
+                        group_type: "select".to_string(),
+                        members: vec![clean_name.to_string(), "DIRECT".to_string()],
+                        test_url: None,
+                    },
+                );
+            } else {
+                for (gname, grp) in &mut cloned.groups {
+                    if (gname == "Proxy" || grp.group_type == "select" || grp.group_type == "url-test")
+                        && !grp.members.iter().any(|m| m == clean_name)
+                    {
+                        let idx = grp.members.iter().position(|m| m == "DIRECT").unwrap_or(grp.members.len());
+                        grp.members.insert(idx, clean_name.to_string());
+                    }
+                }
+            }
+        }
+
+        let cur_global = self.global_policy();
+        if cur_global.is_empty() || cur_global == "DIRECT" || !cloned.proxies.iter().any(|p| p.name == cur_global) {
+            *self.global_policy.write() = clean_name.to_string();
+        }
+        {
+            let mut sels = self.group_selections.write();
+            let cur_p = sels.get("Proxy").cloned().unwrap_or_default();
+            if cur_p.is_empty() || cur_p == "DIRECT" || !cloned.proxies.iter().any(|p| p.name == cur_p) {
+                sels.insert("Proxy".to_string(), clean_name.to_string());
+            }
+        }
+
+        let names: Vec<String> = cloned.proxies.iter().map(|n| n.name.clone()).collect();
+        *self.ucb1.lock() = Ucb1NodeScorer::new(names, 1.2);
+        self.profile.store(Arc::new(cloned));
+        self.push_log("INFO", format!("Saved outbound node '{clean_name}' ({:?})", spec.kind));
+        Ok(())
+    }
+
+    /// Deletes an outbound node by name from the active profile and policy groups.
+    pub fn delete_outbound_node(&self, name: &str) -> bool {
+        let mut cloned = (*self.profile.load_full()).clone();
+        let before = cloned.proxies.len();
+        cloned.proxies.retain(|p| p.name != name);
+        if cloned.proxies.len() == before {
+            return false;
+        }
+        for g in cloned.groups.values_mut() {
+            g.members.retain(|m| m != name);
+            if g.members.is_empty() {
+                g.members.push("DIRECT".to_string());
+            }
+        }
+        let fallback = cloned
+            .proxies
+            .first()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "DIRECT".to_string());
+        {
+            let mut sels = self.group_selections.write();
+            for v in sels.values_mut() {
+                if v == name {
+                    *v = fallback.clone();
+                }
+            }
+        }
+        if self.global_policy() == name {
+            *self.global_policy.write() = fallback;
+        }
+        self.node_latencies_ms.write().remove(name);
+        let names: Vec<String> = cloned.proxies.iter().map(|n| n.name.clone()).collect();
+        *self.ucb1.lock() = Ucb1NodeScorer::new(names, 1.2);
+        self.profile.store(Arc::new(cloned));
+        self.push_log("INFO", format!("Deleted outbound node '{name}'"));
+        true
+    }
+
+    /// Parses one or more share links (`qveil://`, `vless://`, `vmess://`, `trojan://`, `hy2://`,
+    /// `tuic://`, `ss://`, `ssr://`, `mieru://`, `sudoku://`, `anytls://`, `snell://`, `trusttunnel://`,
+    /// `wg://`, `socks5://`, `https://`, `ssh://`, or Base64 bundle) and imports them into the active node matrix.
+    pub fn import_share_links(&self, raw: &str) -> Result<Vec<String>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("请输入节点分享链接".to_string());
+        }
+        let parsed = HajimiProfile::parse_subscription_uris(trimmed);
+        if parsed.is_empty() {
+            return Err("未能解析出有效节点，请检查分享链接格式（支持 qveil://、vless://、vmess://、trojan://、hy2://、tuic://、ss://、ssr://、mieru://、sudoku://、anytls://、snell://、trusttunnel://、wg://、socks5://、https://、ssh://）".to_string());
+        }
+        let names: Vec<String> = parsed.iter().map(|n| n.name.clone()).collect();
+        self.import_subscription_content(trimmed);
+        Ok(names)
     }
 
     pub fn import_subscription_content(&self, raw: &str) -> usize {

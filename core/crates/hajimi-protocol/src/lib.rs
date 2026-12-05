@@ -2,6 +2,7 @@ pub mod anytls;
 pub mod batch_writer;
 pub mod carriers;
 pub mod connector;
+pub mod go_rand;
 pub mod inbound;
 pub mod inbound_server;
 pub mod mieru;

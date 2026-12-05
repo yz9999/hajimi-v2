@@ -1,6 +1,4 @@
-//! Reusable Frontier UI Primitives (`v0.9.4`):
-//! Hover-reactive Liquid-Glass `SurfaceCard` (with 1px top inner specular highlight), `pill_switch`,
-//! `signal_bars_compact`, `protocol_badge_compact`, monospace `latency_badge_compact`, and `security_badge_compact`.
+//! Reusable UI Primitives (`v0.9.4`).
 
 use crate::state::{protocol_badge_color, NodeSecurityTier};
 use crate::theme::Palette;
@@ -59,12 +57,11 @@ impl SurfaceCard {
             .show(ui, add_contents);
 
         let r = resp.response.rect;
-        // Subtle tactile hover micro-illumination on pointer hover
-        if ui.rect_contains_pointer(r) {
+        if ui.ctx().input(|i| i.focused) && ui.rect_contains_pointer(r) {
             ui.painter().rect_stroke(
                 r,
                 Rounding::same(self.rounding),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
             );
         }
 
@@ -84,7 +81,6 @@ impl SurfaceCard {
     }
 }
 
-/// Animated macOS/iOS stadium pill switch (`44 x 23 px`).
 pub fn pill_switch(ui: &mut egui::Ui, id_salt: &str, value: &mut bool, p: &Palette) -> bool {
     let desired_size = Vec2::new(44.0_f32, 23.0_f32);
     let (rect, resp) = ui.allocate_exact_size(desired_size, Sense::click());
@@ -93,7 +89,7 @@ pub fn pill_switch(ui: &mut egui::Ui, id_salt: &str, value: &mut bool, p: &Palet
         *value = !*value;
         toggled = true;
     }
-    let how_on = ui.ctx().animate_bool_with_time(ui.make_persistent_id(id_salt), *value, 0.14_f32);
+    let how_on = ui.ctx().animate_bool_with_time(ui.make_persistent_id(id_salt), *value, 0.12_f32);
     let off_bg = p.text_secondary.gamma_multiply(if p.is_light { 0.24_f32 } else { 0.26_f32 });
     let bg = Color32::from_rgba_unmultiplied(
         (off_bg.r() as f32 + (p.accent.r() as f32 - off_bg.r() as f32) * how_on) as u8,
@@ -138,7 +134,6 @@ pub fn protocol_badge_compact(ui: &mut egui::Ui, badge_txt: &str, p: &Palette) {
         });
 }
 
-/// Renders a crisp 4-column signal-strength micro-bar indicator next to latency badges.
 pub fn signal_bars_compact(ui: &mut egui::Ui, latency_ms: Option<u32>, is_demo: bool, p: &Palette) {
     let (lit_bars, active_col) = if is_demo {
         (0u8, p.text_muted)
@@ -203,7 +198,6 @@ pub fn latency_badge_compact(ui: &mut egui::Ui, latency_ms: Option<u32>, is_demo
         });
 }
 
-/// Renders a concise security posture badge (`零信任`/`AEAD`/`免验CA`/`弱保护`).
 pub fn security_badge_compact(ui: &mut egui::Ui, tier: NodeSecurityTier, p: &Palette) {
     let (txt, col, tip) = match tier {
         NodeSecurityTier::PqcOrZeroTrust => (
@@ -219,7 +213,7 @@ pub fn security_badge_compact(ui: &mut egui::Ui, tier: NodeSecurityTier, p: &Pal
         NodeSecurityTier::SkipCertVerify => (
             "免验CA",
             p.warning,
-            "节点开启了 skip-cert-verify=true，存在中间人伪造证书风险",
+            "节点开启了 skip-cert-verify=true",
         ),
         NodeSecurityTier::WeakOrUnverified => (
             "弱保护",
@@ -245,11 +239,16 @@ pub fn page_header(
     right_slot: impl FnOnce(&mut egui::Ui),
 ) {
     let full_w = ui.available_width();
-    let left_max_w = (full_w - 265.0_f32).max(240.0_f32);
+    let left_max_w = (full_w - 310.0_f32).max(200.0_f32);
+    let hdr_h = if subtitle.trim().is_empty() { 30.0_f32 } else { 44.0_f32 };
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            Vec2::new(left_max_w, 44.0_f32),
-            egui::Layout::top_down(egui::Align::Min),
+            Vec2::new(left_max_w, hdr_h),
+            if subtitle.trim().is_empty() {
+                egui::Layout::left_to_right(egui::Align::Center)
+            } else {
+                egui::Layout::top_down(egui::Align::Min)
+            },
             |ui| {
                 ui.add(
                     egui::Label::new(
@@ -260,15 +259,17 @@ pub fn page_header(
                     )
                     .truncate(),
                 );
-                ui.add_space(1.5_f32);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(subtitle)
-                            .size(11.6_f32)
-                            .color(p.text_secondary),
-                    )
-                    .truncate(),
-                );
+                if !subtitle.trim().is_empty() {
+                    ui.add_space(1.5_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .size(11.6_f32)
+                                .color(p.text_secondary),
+                        )
+                        .truncate(),
+                    );
+                }
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

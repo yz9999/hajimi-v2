@@ -116,7 +116,7 @@ pub async fn dial_protected_tcp(addr: SocketAddr, fwmark: Option<u32>) -> io::Re
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
     let _ = sock.set_nodelay(true);
-    tune_socket_buffers(&sock, 1024 * 1024, 1024 * 1024);
+    tune_socket_buffers(&sock, 4 * 1024 * 1024, 4 * 1024 * 1024);
 
     #[cfg(target_os = "linux")]
     if let Some(mark) = fwmark {
@@ -569,6 +569,7 @@ pub async fn upgrade_h2_carrier(
 ) -> io::Result<BoxedByteStream> {
     let (mut client, h2_conn) = h2::client::Builder::new()
         .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
         .max_frame_size(64 * 1024)
         .handshake(stream)
         .await
@@ -790,6 +791,7 @@ pub async fn upgrade_grpc_gun_carrier(
 ) -> io::Result<BoxedByteStream> {
     let (mut client, h2_conn) = h2::client::Builder::new()
         .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
         .max_frame_size(64 * 1024)
         .handshake(stream)
         .await
@@ -863,7 +865,8 @@ pub async fn upgrade_xhttp_h2_xmux_carrier(
     base_path: &str,
 ) -> io::Result<BoxedByteStream> {
     let (mut client, h2_conn) = h2::client::Builder::new()
-        .initial_window_size(2 * 1024 * 1024)
+        .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
         .max_frame_size(64 * 1024)
         .handshake(stream)
         .await

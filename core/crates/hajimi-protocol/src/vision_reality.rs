@@ -1,5 +1,6 @@
 //! Pure-Rust VLESS `xtls-rprx-vision` Padding/Splice Codec & `REALITY` TLS 1.3 Auth Derivation.
-//! Faithfully implements `Sources/HajimiProtocolsCXX/Vision.cpp` & `Sources/HajimiCore/RealityTLS.swift`.
+//! Implements both `CommandPaddingEnd (1)` and zero-copy `CommandPaddingDirect (2)` raw TCP splice
+//! synchronized with `RealityTls13Stream` via `VisionSpliceControl`.
 
 use crate::carriers::BoxedByteStream;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
@@ -10,11 +11,46 @@ use rand::Rng;
 use sha2::Sha256;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroize;
+
+/// Shared zero-copy splice coordinator between `VisionStream` and `RealityTls13Stream`.
+#[derive(Default, Debug)]
+pub struct VisionSpliceControl {
+    tx_spliced: AtomicBool,
+    rx_spliced: AtomicBool,
+}
+
+impl VisionSpliceControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn activate_tx_splice(&self) {
+        self.tx_spliced.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_tx_spliced(&self) -> bool {
+        self.tx_spliced.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn activate_rx_splice(&self) {
+        self.rx_spliced.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_rx_spliced(&self) -> bool {
+        self.rx_spliced.load(Ordering::Acquire)
+    }
+}
 
 // ============================================================================
 // 1. REALITY TLS 1.3 Client Ephemeral ECDH + SessionId Seal
@@ -47,13 +83,11 @@ pub fn build_reality_client_auth(
     let client_pub = X25519Public::from(&secret);
     let shared = secret.diffie_hellman(&server_pub);
 
-    // HKDF-SHA256(salt = client_random[..20], ikm = shared_secret, info = "REALITY") -> 16B AES-128-GCM key
     let hk = Hkdf::<Sha256>::new(Some(&client_random32[..20]), shared.as_bytes());
     let mut auth_key = [0u8; 16];
     hk.expand(b"REALITY", &mut auth_key)
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "REALITY HKDF expand failed"))?;
 
-    // Plaintext 16B: [ver(1,8,4), 0, timestamp(4B BE), short_id(8B)] -> AES-128-GCM -> 32B (16B ct + 16B tag)
     let mut plain16 = [0u8; 16];
     plain16[0] = 1;
     plain16[1] = 8;
@@ -83,7 +117,7 @@ pub fn build_reality_client_auth(
 }
 
 // ============================================================================
-// 2. VLESS `xtls-rprx-vision` Codec & Async Stream (`Vision.cpp` 1:1 port)
+// 2. VLESS `xtls-rprx-vision` Codec & Async Stream
 // ============================================================================
 struct VisionTrafficTracker {
     packet_budget: u8,
@@ -153,7 +187,6 @@ impl VisionTrafficTracker {
             if elen > ext_end - off {
                 break;
             }
-            // SupportedVersions extension (0x002b) negotiating TLS 1.3 (0x0304)
             if etype == 0x002b && elen == 2 && b[off] == 3 && b[off + 1] == 4 {
                 self.direct = (0x1301..=0x1304).contains(&suite);
             }
@@ -195,6 +228,7 @@ pub struct VisionCodec {
     direct_write: bool,
     first_read: bool,
     padding_read: bool,
+    direct_read: bool,
     rx_buf: Vec<u8>,
 }
 
@@ -209,8 +243,19 @@ impl VisionCodec {
             direct_write: false,
             first_read: true,
             padding_read: true,
+            direct_read: false,
             rx_buf: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn is_direct_write(&self) -> bool {
+        self.direct_write
+    }
+
+    #[inline]
+    pub fn is_direct_read(&self) -> bool {
+        self.direct_read
     }
 
     fn frame_slice(&mut self, content: &[u8], command: u8, long_padding: bool) -> Vec<u8> {
@@ -246,7 +291,13 @@ impl VisionCodec {
         let tls_boundary = self.traffic.tls && is_complete_tls_appdata_records(data);
         let should_direct = self.can_direct && self.traffic.direct && tls_boundary;
         let should_end = tls_boundary || (!self.traffic.tls12 && self.traffic.packet_budget <= 1);
-        let final_cmd: u8 = if should_direct { 2 } else if should_end { 1 } else { 0 };
+        let final_cmd: u8 = if should_direct {
+            2
+        } else if should_end {
+            1
+        } else {
+            0
+        };
         let long_pad = self.traffic.tls;
 
         let mut out = Vec::new();
@@ -280,7 +331,10 @@ impl VisionCodec {
                 return Ok(Vec::new());
             }
             if self.rx_buf[..16] != self.uuid {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "VLESS Vision response UUID mismatch"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "VLESS Vision response UUID mismatch",
+                ));
             }
             cursor += 16;
             self.first_read = false;
@@ -290,7 +344,10 @@ impl VisionCodec {
         while self.padding_read && self.rx_buf.len() - cursor >= 5 {
             let cmd = self.rx_buf[cursor];
             if cmd > 2 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Vision padding command"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Vision padding command",
+                ));
             }
             let len = u16::from_be_bytes([self.rx_buf[cursor + 1], self.rx_buf[cursor + 2]]) as usize;
             let pad = u16::from_be_bytes([self.rx_buf[cursor + 3], self.rx_buf[cursor + 4]]) as usize;
@@ -306,6 +363,9 @@ impl VisionCodec {
             cursor += total;
             if cmd != 0 {
                 self.padding_read = false;
+                if cmd == 2 {
+                    self.direct_read = true;
+                }
                 if cursor < self.rx_buf.len() {
                     let tail = &self.rx_buf[cursor..];
                     self.traffic.inspect_downlink(tail);
@@ -322,6 +382,8 @@ impl VisionCodec {
 pub struct VisionStream {
     inner: BoxedByteStream,
     codec: VisionCodec,
+    splice_ctrl: Option<Arc<VisionSpliceControl>>,
+    pending_tx_splice: bool,
     tx_buf: Vec<u8>,
     tx_pos: usize,
     rx_plain: Vec<u8>,
@@ -330,9 +392,30 @@ pub struct VisionStream {
 
 impl VisionStream {
     pub fn new(inner: BoxedByteStream, uuid: [u8; 16]) -> Self {
+        // Without a raw splice handle (`RealityTls13Stream`), disable `cmd=2` direct splice and use `cmd=1` (`PaddingEnd`).
         Self {
             inner,
-            codec: VisionCodec::new(uuid, true),
+            codec: VisionCodec::new(uuid, false),
+            splice_ctrl: None,
+            pending_tx_splice: false,
+            tx_buf: Vec::new(),
+            tx_pos: 0,
+            rx_plain: Vec::new(),
+            rx_pos: 0,
+        }
+    }
+
+    pub fn new_with_splice(
+        inner: BoxedByteStream,
+        uuid: [u8; 16],
+        splice_ctrl: Option<Arc<VisionSpliceControl>>,
+    ) -> Self {
+        let can_direct = splice_ctrl.is_some();
+        Self {
+            inner,
+            codec: VisionCodec::new(uuid, can_direct),
+            splice_ctrl,
+            pending_tx_splice: false,
             tx_buf: Vec::new(),
             tx_pos: 0,
             rx_plain: Vec::new(),
@@ -355,7 +438,7 @@ impl AsyncRead for VisionStream {
                 }
                 return Poll::Ready(Ok(()));
             }
-            let mut tmp = [0u8; 8192];
+            let mut tmp = [0u8; 16384];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
@@ -363,7 +446,13 @@ impl AsyncRead for VisionStream {
                     if filled.is_empty() {
                         return Poll::Ready(Ok(()));
                     }
+                    let was_direct = self.codec.is_direct_read();
                     let decoded = self.codec.decode(filled)?;
+                    if !was_direct && self.codec.is_direct_read() {
+                        if let Some(ctrl) = &self.splice_ctrl {
+                            ctrl.activate_rx_splice();
+                        }
+                    }
                     if !decoded.is_empty() {
                         self.rx_plain.extend_from_slice(&decoded);
                     }
@@ -385,8 +474,33 @@ impl AsyncWrite for VisionStream {
                 Poll::Pending => return Poll::Pending,
             }
         }
+        if self.pending_tx_splice {
+            self.pending_tx_splice = false;
+            if let Some(ctrl) = &self.splice_ctrl {
+                ctrl.activate_tx_splice();
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+
+        if self.codec.is_direct_write()
+            && self
+                .splice_ctrl
+                .as_ref()
+                .map(|c| c.is_tx_spliced())
+                .unwrap_or(false)
+        {
+            return Pin::new(&mut self.inner).poll_write(cx, src);
+        }
+
+        let was_direct = self.codec.is_direct_write();
         self.tx_buf = self.codec.encode(src);
         self.tx_pos = 0;
+        let switched_direct = !was_direct && self.codec.is_direct_write();
+        if switched_direct {
+            self.pending_tx_splice = true;
+        }
+
         while self.tx_pos < self.tx_buf.len() {
             let s = &mut *self;
             match Pin::new(&mut s.inner).poll_write(cx, &s.tx_buf[s.tx_pos..]) {
@@ -399,6 +513,12 @@ impl AsyncWrite for VisionStream {
         if self.tx_pos == self.tx_buf.len() {
             self.tx_buf.clear();
             self.tx_pos = 0;
+            if self.pending_tx_splice {
+                self.pending_tx_splice = false;
+                if let Some(ctrl) = &self.splice_ctrl {
+                    ctrl.activate_tx_splice();
+                }
+            }
         }
         Poll::Ready(Ok(src.len()))
     }
@@ -415,6 +535,12 @@ impl AsyncWrite for VisionStream {
         }
         self.tx_buf.clear();
         self.tx_pos = 0;
+        if self.pending_tx_splice {
+            self.pending_tx_splice = false;
+            if let Some(ctrl) = &self.splice_ctrl {
+                ctrl.activate_tx_splice();
+            }
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 

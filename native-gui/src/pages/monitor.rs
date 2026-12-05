@@ -1,8 +1,4 @@
-//! Live Observability, Diagnostics & 53-Theme Studio Views (`v0.9.4`):
-//! - `render_connections_page`: Zero-clipping proportional table with search & 1-click disconnect
-//! - `render_logs_page`: Human-readable `HH:MM:SS` timestamps + color-coded `INFO`/`WARN`/`ERROR` badges
-//! - `render_diagnostics_page`: TUN readiness cards + v0.9.4 lossless dual-stack ring buffer watermarks
-//! - `render_themes_page`: Full 53-theme studio swatches showcasing layout style (`L1`-`L10`), 4-token dots & feature summary
+//! Live Observability, Kernel Log Export, Diagnostics & Theme Studio Views (`v0.9.4`).
 
 use crate::components::widgets::{page_header, primary_button, soft_button, SurfaceCard};
 use crate::state::{fmt_total_bytes, LogLevel, UiRuntimeCache};
@@ -35,6 +31,11 @@ pub enum ConnectionsEvent {
     None,
     KillOne(u64),
     KillAll,
+}
+
+pub enum LogsEvent {
+    None,
+    ExportLogs(String),
 }
 
 pub fn render_connections_page(
@@ -82,38 +83,21 @@ pub fn render_connections_page(
                 started_unix_secs: 0,
                 active: true,
             },
-            ConnectionRecord {
-                id: 106,
-                inbound_proto: "socks5-udp".into(),
-                client_addr: "127.0.0.1:60912".into(),
-                process_name: Some("Discord.exe".into()),
-                target: "media.discordapp.net:443".into(),
-                matched_rule: if cache.outbound_mode == "global" {
-                    "MODE-GLOBAL".into()
-                } else {
-                    "FINAL".into()
-                },
-                outbound: cache.active_node_label.clone(),
-                upload_bytes: 95_400,
-                download_bytes: 1_940_000,
-                started_unix_secs: 0,
-                active: true,
-            },
         ];
     }
 
     page_header(
         ui,
         &format!(
-            "实时连接监控 ({} 活跃 / {} 历史)",
+            "活跃连接 ({} 活跃 / {} 历史)",
             active_list.len(),
             cache.recent_conns.len()
         ),
-        "精准追踪本机发起进程 (libproc / ExtendedTcpTable / procfs)、入站协议、分流命中规则与单流熔断",
+        "",
         p,
         |ui| {
             ui.add_space(4.0_f32);
-            if ui.add(soft_button("断开全部活跃", p.danger, p.is_light)).clicked() {
+            if ui.add(soft_button("断开全部", p.danger, p.is_light)).clicked() {
                 ev = ConnectionsEvent::KillAll;
             }
             ui.add_space(6.0_f32);
@@ -250,7 +234,7 @@ pub fn render_connections_page(
                 if row_idx == 0 {
                     ui.add_space(28.0_f32);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("当前暂无匹配的连接记录").size(13.0_f32).color(p.text_muted));
+                        ui.label(RichText::new("暂无匹配的连接记录").size(13.0_f32).color(p.text_muted));
                     });
                     ui.add_space(28.0_f32);
                 }
@@ -266,44 +250,73 @@ pub fn render_logs_page(
     cache: &mut UiRuntimeCache,
     st: &mut MonitorState,
     raw_total_count: usize,
-) {
+) -> LogsEvent {
+    let mut ev = LogsEvent::None;
     let mut clear_clicked = false;
-    page_header(
-        ui,
-        "内核实时结构化日志",
-        "展示出站握手、SIP022 / REALITY / QVeil / WireGuard 隧道状态、DNS 防环路与虚拟网卡事件",
-        p,
-        |ui| {
-            ui.add_space(4.0_f32);
-            if ui.add(soft_button("清空当前日志", p.text_secondary, p.is_light)).clicked() {
-                clear_clicked = true;
-            }
-            let err_btn = egui::Button::new(
-                RichText::new("仅看错误")
-                    .size(11.8_f32)
-                    .strong()
-                    .color(if st.log_only_errors { Color32::WHITE } else { p.danger }),
-            )
-            .fill(if st.log_only_errors { p.danger } else { p.danger.gamma_multiply(0.14_f32) })
-            .rounding(Rounding::same(7.0_f32));
-            if ui.add(err_btn).clicked() {
-                st.log_only_errors = !st.log_only_errors;
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut st.log_filter)
-                    .hint_text("搜索日志关键字...")
-                    .desired_width(185.0_f32),
-            );
-        },
-    );
+    let mut export_clicked = false;
+    let mut copy_clicked = false;
+
+    page_header(ui, "内核日志", "", p, |ui| {
+        ui.add_space(4.0_f32);
+        if ui.add(primary_button("导出日志", p)).clicked() {
+            export_clicked = true;
+        }
+        if ui.add(soft_button("复制日志", p.accent, p.is_light)).clicked() {
+            copy_clicked = true;
+        }
+        if ui.add(soft_button("清空", p.text_secondary, p.is_light)).clicked() {
+            clear_clicked = true;
+        }
+        let err_btn = egui::Button::new(
+            RichText::new("仅看错误")
+                .size(11.8_f32)
+                .strong()
+                .color(if st.log_only_errors { Color32::WHITE } else { p.danger }),
+        )
+        .fill(if st.log_only_errors { p.danger } else { p.danger.gamma_multiply(0.14_f32) })
+        .rounding(Rounding::same(7.0_f32));
+        if ui.add(err_btn).clicked() {
+            st.log_only_errors = !st.log_only_errors;
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut st.log_filter)
+                .hint_text("筛选关键字...")
+                .desired_width(175.0_f32),
+        );
+    });
+
     if clear_clicked {
         cache.cleared_log_count = raw_total_count;
         cache.logs.clear();
     }
 
+    let q = st.log_filter.trim().to_ascii_lowercase();
+    if export_clicked || copy_clicked {
+        let mut buf = String::with_capacity(cache.logs.len() * 80 + 128);
+        buf.push_str("# Hajimi Desktop v0.9.4 Kernel Logs Export\n");
+        for entry in &cache.logs {
+            if st.log_only_errors && entry.level != LogLevel::Error {
+                continue;
+            }
+            if !q.is_empty() && !entry.message.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            let lvl = match entry.level {
+                LogLevel::Error => "ERROR",
+                LogLevel::Warn => "WARN ",
+                LogLevel::Info => "INFO ",
+            };
+            buf.push_str(&format!("[{}] [{}] {}\n", entry.time_hms, lvl.trim(), entry.message));
+        }
+        if copy_clicked {
+            ui.ctx().copy_text(buf);
+        } else {
+            ev = LogsEvent::ExportLogs(buf);
+        }
+    }
+
     ui.add_space(10.0_f32);
 
-    let q = st.log_filter.trim().to_ascii_lowercase();
     SurfaceCard::panel(p).show(ui, |ui| {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -367,6 +380,8 @@ pub fn render_logs_page(
                 }
             });
     });
+
+    ev
 }
 
 pub fn render_diagnostics_page(
@@ -379,25 +394,19 @@ pub fn render_diagnostics_page(
     let readiness: TunReadinessStatus = engine.check_tun_readiness(data_dir);
     let net_env = engine.network_environment_json();
 
-    page_header(
-        ui,
-        "TUN 双栈增强网卡与网络自检中心",
-        "实时核查 Wintun / utun / tun 虚拟网卡驱动、特权守护进程签名边界、物理出口防环路与流控水位",
-        p,
-        |ui| {
-            if ui.add(primary_button("打开 TUN 一键引导向导", p)).clicked() {
-                open_wizard = true;
-            }
-        },
-    );
+    page_header(ui, "TUN 与网络诊断", "", p, |ui| {
+        if ui.add(primary_button("打开 TUN 引导向导", p)).clicked() {
+            open_wizard = true;
+        }
+    });
 
     ui.add_space(12.0_f32);
 
     ui.columns(3, |cols| {
         for (i, (title, ok, detail)) in [
-            ("虚拟网卡内核驱动", readiness.driver_ready, &readiness.driver_detail),
-            ("系统路由管理权限", readiness.privilege_ready, &readiness.privilege_detail),
-            ("物理出口防环路保护", readiness.egress_ready, &readiness.egress_detail),
+            ("虚拟网卡驱动", readiness.driver_ready, &readiness.driver_detail),
+            ("系统路由权限", readiness.privilege_ready, &readiness.privilege_detail),
+            ("物理出口防环路", readiness.egress_ready, &readiness.egress_detail),
         ]
         .into_iter()
         .enumerate()
@@ -412,7 +421,7 @@ pub fn render_diagnostics_page(
                 });
                 ui.add_space(6.0_f32);
                 ui.label(
-                    RichText::new(if ok { "状态：已就绪" } else { "状态：待引导配置" })
+                    RichText::new(if ok { "状态：已就绪" } else { "状态：待配置" })
                         .size(12.0_f32)
                         .strong()
                         .color(col),
@@ -426,20 +435,18 @@ pub fn render_diagnostics_page(
     ui.add_space(12.0_f32);
 
     SurfaceCard::panel(p).show(ui, |ui| {
-        ui.label(RichText::new("v0.9.4 内核吞吐、内存边界与安全水位").size(14.2_f32).strong().color(p.text_primary));
+        ui.label(RichText::new("内核运行环境").size(14.2_f32).strong().color(p.text_primary));
         ui.add_space(8.0_f32);
         let egress_ip = net_env
             .get("primary_egress_ip")
             .and_then(|v| v.as_str())
-            .unwrap_or("自动锁定物理出口网卡");
+            .unwrap_or("自动绑定默认物理网卡");
         let epoch = net_env.get("network_epoch").and_then(|v| v.as_u64()).unwrap_or(1);
 
         for (k, v) in [
-            ("物理出口 IP / 接口绑定", egress_ip.to_string()),
-            ("宿主网络切换纪元 (Epoch)", format!("#{epoch} (切换 Wi-Fi / 有线时自动刷新 DNS 与连接池)")),
-            ("双栈 TUN Socket 窗口与流控", "IPv4+IPv6 双栈 · 256 KiB 环形窗口 · 512 KiB Poll::Pending 零丢包背压".to_string()),
-            ("加密与连接池硬上限", "TLS 会话票据 256 · DoH H2 池 16 · DNS CoW 缓存 4096 · WG 共享隧道自动轮换密钥".to_string()),
-            ("三端原生进程匹配器", "macOS libproc 零子进程 + Linux 250ms procfs 快照 + Windows IPv4/IPv6 扩展表".to_string()),
+            ("物理出口地址", egress_ip.to_string()),
+            ("网络切换纪元 (Epoch)", format!("#{epoch}")),
+            ("双栈 TUN 缓冲水位", "IPv4+IPv6 双栈 · 256 KiB 环形窗口 · 512 KiB 背压流控".to_string()),
         ] {
             SurfaceCard::compact(p, true).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -466,22 +473,22 @@ pub fn render_themes_page(
 
     page_header(
         ui,
-        &format!("主题外观工坊 ({} 款高定全令牌主题)", tm.themes.len()),
-        "完整激活圆角梯度、1px 镜面顶缘高光、L1/L2/L3 自适应骨架与双模态品牌徽标（零闪烁即时生效）",
+        &format!("主题外观 ({} 款)", tm.themes.len()),
+        "",
         p,
         |ui| {
             if tm.layout_override.is_some()
                 && ui
-                    .add(soft_button("恢复主题默认骨架", p.accent, p.is_light))
+                    .add(soft_button("恢复默认布局", p.accent, p.is_light))
                     .clicked()
             {
                 tm.reset_layout_to_theme();
-                banner = Some("已恢复为跟随各款主题自带的推荐导航骨架".to_string());
+                banner = Some("已恢复为跟随主题默认导航布局".to_string());
             }
             ui.add(
                 egui::TextEdit::singleline(&mut st.theme_search)
-                    .hint_text("搜索编号 / 名称 / 分类 / L1-L10...")
-                    .desired_width(210.0_f32),
+                    .hint_text("搜索主题编号 / 名称...")
+                    .desired_width(200.0_f32),
             );
         },
     );
@@ -556,12 +563,6 @@ pub fn render_themes_page(
                                         egui::Label::new(RichText::new(&t.category).size(10.8_f32).color(sw_sub)).truncate(),
                                     );
                                 });
-                                if !t.feature_summary.is_empty() {
-                                    ui.add_space(3.0_f32);
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&t.feature_summary).size(10.3_f32).color(sw_sub)).truncate(),
-                                    );
-                                }
                             });
 
                         let r = ui.interact(
@@ -586,10 +587,7 @@ pub fn render_themes_page(
     if let Some(idx) = picked {
         tm.select(idx);
         if let Some(t) = tm.themes.get(idx) {
-            banner = Some(format!(
-                "已切换界面主题：{} {}（推荐骨架：{}）",
-                t.code, t.name, t.layout_style
-            ));
+            banner = Some(format!("已切换主题：{} {}", t.code, t.name));
         }
     }
     banner

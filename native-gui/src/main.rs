@@ -1,11 +1,4 @@
 //! Hajimi Desktop v0.9.4 — Pure-Rust Modular Cross-Platform Desktop Client (Windows / macOS / Linux).
-//! Architecture:
-//! - `theme`: High-order token engine (3 studio flagships + 50 official themes + L1/L2/L3 navigation layouts)
-//! - `state`: Adaptive `UiRuntimeCache`, `NodeSecurityTier` grading, and dual-stack pair key extraction
-//! - `platform`: Native Win32/macOS/Linux file dialogs, system proxy, WHQL `wintun.dll` & UAC elevation
-//! - `components/*`: `icons`, `widgets`, `titlebar`, `sidebar`, `tun_modal`
-//! - `pages/*`: `dashboard`, `proxies`, `profiles`, `rules_dns`, `monitor`
-//! - `app`: Top-level `eframe::App` orchestrator with `⌘K` Command Palette & `<0.2%` idle GPU scheduling
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -91,14 +84,20 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_inner_size([1240.0_f32, 790.0_f32])
         .with_min_inner_size([980.0_f32, 640.0_f32])
-        .with_title("哈基米 (Hajimi) Desktop v0.9.4 — 纯 Rust 19 协议三端统一客户端");
+        .with_title("Hajimi Desktop v0.9.4");
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
 
+    // Low-power 2D swapchain configuration: disable MSAA, depth, and stencil renderbuffers
+    // to eliminate unnecessary GPU memory bandwidth and compositor load when idle.
     let options = eframe::NativeOptions {
         viewport,
         vsync: true,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         ..Default::default()
     };
 
