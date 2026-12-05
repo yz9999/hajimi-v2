@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Hajimi Desktop Project</vendor>
+  <vendor_url>https://github.com/yz9999/hajimi</vendor_url>
+
+  <action id="org.yz9999.hajimi.manage-network">
+    <description>Manage Hajimi TUN virtual interface, routing rules, and system proxy</description>
+    <description xml:lang="zh_CN">管理哈基米 (Hajimi) TUN 虚拟网卡、策略路由与系统代理</description>
+    <message>Authentication is required to configure Hajimi TUN adapter or system network settings.</message>
+    <message xml:lang="zh_CN">配置哈基米 (Hajimi) TUN 虚拟网卡或系统网络代理需要管理员授权。</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -1,0 +1,2 @@
+# Grants /dev/net/tun device access for hardened hajimi-daemon service
+KERNEL=="tun", MODE="0660", GROUP="netdev", OPTIONS+="static_node=net/tun"

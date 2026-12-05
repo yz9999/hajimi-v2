@@ -1,0 +1,26 @@
+[Unit]
+Description=Hajimi Cross-Platform Network Privilege & TUN Helper Service
+After=network-online.target systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/hajimi/hajimi-daemon
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=hajimi
+StateDirectory=hajimi
+UMask=0007
+
+# Least-privilege systemd sandboxing (avoids unconstrained root surface)
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

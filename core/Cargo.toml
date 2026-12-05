@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hajimi-dataplane",
+    "crates/hajimi-protocol",
+    "crates/hajimi-dns",
+    "crates/hajimi-routing",
+    "crates/hajimi-core-api",
+]
+
+[workspace.package]
+version = "0.9.4"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+bytes = "1.7"
+tokio = { version = "1.41", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+parking_lot = "0.12"
+arc-swap = "1.7"
+socket2 = { version = "0.5", features = ["all"] }
+smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "tls12", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pki-types = "1.10"
+webpki-roots = "0.26"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h2 = "0.4"
+http = "1.1"
+aes = "0.8"
+aes-gcm = "0.10"
+cfb-mode = "0.8"
+ctr = "0.9"
+chacha20 = "0.9"
+chacha20poly1305 = "0.10"
+blake2 = "0.10"
+blake3 = "1.5"
+argon2 = "0.5"
+fips203 = "0.4"
+brotli = "7.0"
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+sha3 = "0.10"
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+crc32fast = "1.4"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+uuid = { version = "1.10", features = ["v4"] }
+libc = "0.2"

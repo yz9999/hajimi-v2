@@ -1,0 +1,28 @@
+# Rust & Daemon build artifacts
+**/target/
+Cargo.lock
+
+# Go build artifacts
+dist/
+*.so
+*.dylib
+*.dll
+*.h.bak
+
+# Flutter / Dart build & ephemeral tool directories
+ui/.dart_tool/
+ui/.flutter-plugins
+ui/.flutter-plugins-dependencies
+ui/.packages
+ui/build/
+ui/windows/flutter/ephemeral/
+ui/linux/flutter/ephemeral/
+ui/macos/Flutter/ephemeral/
+ui/macos/Pods/
+ui/pubspec.lock
+
+# Local test binaries & OS cruft
+hajimi_c_test
+unix_ipc_test
+.DS_Store
+Thumbs.db

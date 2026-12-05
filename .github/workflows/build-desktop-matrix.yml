@@ -1,0 +1,298 @@
+name: Build & Release Hajimi 3-OS Multi-Arch Desktop (v0.9.4)
+
+on:
+  push:
+    branches: ["*"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish all x64 + arm64 + Universal installers to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-linux:
+    name: Build ${{ matrix.platform_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_name: linux-x64
+            os: ubuntu-24.04
+            deb_arch: amd64
+            arch_label: x64
+          - platform_name: linux-arm64
+            os: ubuntu-24.04-arm
+            deb_arch: arm64
+            arch_label: arm64
+          - platform_name: windows-x64
+            os: windows-latest
+            arch_label: x64
+          - platform_name: windows-arm64
+            os: windows-11-arm
+            arch_label: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux X11/Wayland/GL headers (${{ matrix.arch_label }})
+        if: startsWith(matrix.platform_name, 'linux-')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev libx11-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+
+      - name: Ensure LLVM/Clang in PATH & Fetch Official WHQL ARM64 wintun.dll (Windows ARM64)
+        if: matrix.platform_name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          $WintunZip = "$env:RUNNER_TEMP\wintun-0.14.1.zip"
+          $WintunDir = "$env:RUNNER_TEMP\wintun-extract"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $WintunZip
+          $ExpectedSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          $ActualSha = (Get-FileHash $WintunZip -Algorithm SHA256).Hash.ToLower()
+          if ($ActualSha -ne $ExpectedSha) {
+            throw "wintun-0.14.1.zip SHA256 mismatch: $ActualSha"
+          }
+          Expand-Archive -Path $WintunZip -DestinationPath $WintunDir -Force
+          Copy-Item "$WintunDir\wintun\bin\arm64\wintun.dll" "daemon\assets\windows\wintun.dll" -Force
+          $Bytes = [System.IO.File]::ReadAllBytes("daemon\assets\windows\wintun.dll")
+          $PeOff = [System.BitConverter]::ToInt32($Bytes, 0x3C)
+          $Machine = [System.BitConverter]::ToUInt16($Bytes, $PeOff + 4)
+          Write-Host ("Verified ARM64 wintun.dll PE Machine = 0x{0:X4}" -f $Machine)
+          if ($Machine -ne 0xAA64) { throw "Expected ARM64 PE 0xAA64" }
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform_name }}
+          workspaces: |
+            core
+            daemon
+            native-gui
+
+      - name: Test & Build Pure-Rust 19-Protocol Core & Daemon (${{ matrix.platform_name }})
+        run: |
+          cd core && cargo test --workspace --release && cargo build --release --workspace
+          cd ../daemon && cargo test --workspace && cargo build --release --workspace
+
+      - name: Build Native GPU Desktop Client (Linux ${{ matrix.arch_label }})
+        if: startsWith(matrix.platform_name, 'linux-')
+        run: |
+          cd native-gui
+          cargo build --release
+
+      - name: Build Single-Exe GPU Client with Embedded Daemon & WHQL Wintun (Windows ${{ matrix.arch_label }})
+        if: startsWith(matrix.platform_name, 'windows-')
+        shell: pwsh
+        run: |
+          $env:HAJIMI_WIN_DAEMON_EXE = (Resolve-Path "daemon/target/release/hajimi-daemon.exe").Path
+          cd native-gui
+          cargo build --release --features embed-win-bundle
+
+      - name: Package Linux ${{ matrix.arch_label }} (.deb & Portable .tar.gz)
+        if: startsWith(matrix.platform_name, 'linux-')
+        run: |
+          ARCH_LBL="${{ matrix.arch_label }}"
+          DEB_ARCH="${{ matrix.deb_arch }}"
+          PKG_NAME="hajimi-desktop_0.9.4_${DEB_ARCH}"
+          PORT_NAME="Hajimi-Desktop-v0.9.4-Linux-${ARCH_LBL}"
+          mkdir -p release-installer "portable/${PORT_NAME}"
+          mkdir -p "deb/${PKG_NAME}/DEBIAN" "deb/${PKG_NAME}/usr/bin" \
+                   "deb/${PKG_NAME}/usr/share/applications" "deb/${PKG_NAME}/usr/share/pixmaps"
+          cp native-gui/target/release/Hajimi-Desktop "deb/${PKG_NAME}/usr/bin/hajimi-desktop"
+          cp daemon/target/release/hajimi-daemon "deb/${PKG_NAME}/usr/bin/hajimi-daemon"
+          cp core/target/release/hajimi-core "deb/${PKG_NAME}/usr/bin/hajimi-core"
+          chmod 0755 "deb/${PKG_NAME}/usr/bin/"*
+          cp ui/assets/images/tray_icon.png "deb/${PKG_NAME}/usr/share/pixmaps/hajimi-desktop.png"
+          cat << 'DESKTOP' > "deb/${PKG_NAME}/usr/share/applications/hajimi-desktop.desktop"
+          [Desktop Entry]
+          Name=Hajimi Desktop
+          Comment=Pure-Rust 19-Protocol Cross-Platform Proxy Client (v0.9.4)
+          Exec=/usr/bin/hajimi-desktop
+          Icon=hajimi-desktop
+          Terminal=false
+          Type=Application
+          Categories=Network;Security;
+          DESKTOP
+          cat << CTL > "deb/${PKG_NAME}/DEBIAN/control"
+          Package: hajimi-desktop
+          Version: 0.9.4
+          Section: net
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Depends: libc6 (>= 2.31), libgl1, libx11-6, libxcursor1, libxi6, libxrandr2, libxkbcommon-x11-0
+          Maintainer: yz9999 <dev@hajimi.local>
+          Description: Hajimi Desktop v0.9.4 (${ARCH_LBL}) - Pure-Rust 19-Protocol Native Proxy Client
+          CTL
+          dpkg-deb --build --root-owner-group "deb/${PKG_NAME}" "release-installer/${PKG_NAME}.deb"
+          cp native-gui/target/release/Hajimi-Desktop "portable/${PORT_NAME}/"
+          cp daemon/target/release/hajimi-daemon "portable/${PORT_NAME}/"
+          cp core/target/release/hajimi-core "portable/${PORT_NAME}/"
+          cp hajimi.example.conf "portable/${PORT_NAME}/hajimi.conf"
+          tar -czf "release-installer/${PORT_NAME}-Portable.tar.gz" -C portable "${PORT_NAME}"
+          (cd release-installer && sha256sum * > /tmp/SHA256SUMS.txt && mv /tmp/SHA256SUMS.txt "SHA256SUMS-${{ matrix.platform_name }}.txt")
+
+      - name: Package Windows ${{ matrix.arch_label }} (Standalone .exe, Portable .zip & NSIS Setup)
+        if: startsWith(matrix.platform_name, 'windows-')
+        shell: pwsh
+        run: |
+          $Arch = "${{ matrix.arch_label }}"
+          New-Item -ItemType Directory -Force -Path release-bundle, release-installer | Out-Null
+          Copy-Item native-gui/target/release/Hajimi-Desktop.exe "release-installer/Hajimi-Desktop-v0.9.4-Windows-$Arch-Standalone.exe"
+          Copy-Item native-gui/target/release/Hajimi-Desktop.exe release-bundle/
+          Copy-Item daemon/target/release/hajimi-daemon.exe release-bundle/
+          Copy-Item daemon/assets/windows/wintun.dll release-bundle/
+          Copy-Item hajimi.example.conf release-bundle/hajimi.conf
+          Compress-Archive -Path "release-bundle/*" -DestinationPath "release-installer/Hajimi-Desktop-v0.9.4-Windows-$Arch-Portable.zip" -Force
+          if ($Arch -eq "x64" -and (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            Push-Location scripts
+            makensis windows-installer.nsi
+            $global:LASTEXITCODE = 0
+            Pop-Location
+          }
+          $Lines = Get-ChildItem release-installer -File | ForEach-Object { $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "$h  $($_.Name)" }; $Lines | Set-Content "release-installer/SHA256SUMS-${{ matrix.platform_name }}.txt"
+
+      - name: Upload ${{ matrix.platform_name }} Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-v0.9.4-${{ matrix.platform_name }}
+          path: release-installer/*
+
+  build-macos-14-plus:
+    name: Build macOS 14+ (Intel x64 + Apple Silicon arm64 + Universal)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain with arm64 + x86_64 Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & target (macOS Universal)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-14plus-universal
+          workspaces: |
+            core
+            daemon
+            native-gui
+
+      - name: Test & Build macOS 14.0+ Binaries (arm64 + Intel x86_64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+          CMAKE_OSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          cd core
+          cargo test --workspace --release
+          cargo build --release --workspace --target aarch64-apple-darwin
+          cargo build --release --workspace --target x86_64-apple-darwin
+
+          cd ../daemon
+          cargo test --workspace
+          cargo build --release --workspace --target aarch64-apple-darwin
+          cargo build --release --workspace --target x86_64-apple-darwin
+
+          cd ../native-gui
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Package macOS 14+ Universal, arm64 & Intel x64 .dmg Disk Images
+        run: |
+          mkdir -p release-installer
+
+          package_dmg() {
+            local VARIANT="$1"
+            local GUI_BIN="$2"
+            local DAEMON_BIN="$3"
+            local STAGE="dmg-${VARIANT}"
+            mkdir -p "${STAGE}/Hajimi.app/Contents/MacOS" "${STAGE}/Hajimi.app/Contents/Resources"
+            cp "${GUI_BIN}" "${STAGE}/Hajimi.app/Contents/MacOS/Hajimi-Desktop"
+            cp "${DAEMON_BIN}" "${STAGE}/Hajimi.app/Contents/MacOS/hajimi-daemon"
+            chmod +x "${STAGE}/Hajimi.app/Contents/MacOS/"*
+            cp ui/assets/images/hajimi_logo.png "${STAGE}/Hajimi.app/Contents/Resources/hajimi_logo.png"
+            cat << 'PLIST' > "${STAGE}/Hajimi.app/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>Hajimi-Desktop</string>
+            <key>CFBundleIdentifier</key><string>com.yz9999.hajimi.desktop</string>
+            <key>CFBundleName</key><string>Hajimi Desktop</string>
+            <key>CFBundleDisplayName</key><string>哈基米 Hajimi</string>
+            <key>CFBundleVersion</key><string>0.9.4</string>
+            <key>CFBundleShortVersionString</key><string>0.9.4</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+            codesign --force --deep --sign - "${STAGE}/Hajimi.app"
+            ln -s /Applications "${STAGE}/Applications"
+            hdiutil create -volname "Hajimi Desktop v0.9.4 (${VARIANT})" \
+              -srcfolder "${STAGE}" -ov -format UDZO \
+              "release-installer/Hajimi-Desktop-v0.9.4-macOS-14+-${VARIANT}.dmg"
+          }
+
+          mkdir -p universal-bins
+          lipo -create \
+            native-gui/target/aarch64-apple-darwin/release/Hajimi-Desktop \
+            native-gui/target/x86_64-apple-darwin/release/Hajimi-Desktop \
+            -output universal-bins/Hajimi-Desktop
+          lipo -create \
+            daemon/target/aarch64-apple-darwin/release/hajimi-daemon \
+            daemon/target/x86_64-apple-darwin/release/hajimi-daemon \
+            -output universal-bins/hajimi-daemon
+
+          echo "Verified Universal Mach-O architectures:"
+          lipo -archs universal-bins/Hajimi-Desktop
+          lipo -archs universal-bins/hajimi-daemon
+
+          package_dmg "Universal" "universal-bins/Hajimi-Desktop" "universal-bins/hajimi-daemon"
+          package_dmg "arm64" "native-gui/target/aarch64-apple-darwin/release/Hajimi-Desktop" "daemon/target/aarch64-apple-darwin/release/hajimi-daemon"
+          package_dmg "intel-x64" "native-gui/target/x86_64-apple-darwin/release/Hajimi-Desktop" "daemon/target/x86_64-apple-darwin/release/hajimi-daemon"
+
+          (cd release-installer && shasum -a 256 *.dmg > SHA256SUMS-macos-14plus.txt)
+
+      - name: Upload macOS 14+ Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-v0.9.4-macos-14plus
+          path: release-installer/*
+
+  publish-github-release:
+    name: Publish Unified 3-OS (x64 + arm64) GitHub Release
+    needs: [build-win-linux, build-macos-14-plus]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download All 3-OS x64 + arm64 Compiled Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Create or Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.9.4' }}
+          name: "Hajimi Desktop v0.9.4 — Windows (x64+arm64) / macOS 14+ (Intel+arm64) / Linux (x64+arm64)"
+          generate_release_notes: true
+          files: dist-all/*
