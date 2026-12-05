@@ -1,4 +1,4 @@
-name: Build & Release Hajimi Desktop (Quota-Safe Win + Linux Priority)
+name: Build & Release Hajimi Desktop (Win + Linux Priority)
 
 on:
   push:
@@ -6,12 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       include_arm64:
-        description: "Also build Windows ARM64 & Linux ARM64 (unchecked = x64 only, saves quota)"
+        description: "Also build Windows ARM64 & Linux ARM64"
         required: false
         default: true
         type: boolean
       include_macos:
-        description: "Also build macOS 14+ Universal .dmg (uses 10x GitHub Actions minutes)"
+        description: "Also build macOS 14+ Universal .dmg (10x Actions minutes)"
         required: false
         default: false
         type: boolean
@@ -30,7 +30,7 @@ permissions:
 
 jobs:
   build-linux-x64:
-    name: Build linux-x64 (1x Gate & Package)
+    name: Build linux-x64
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -109,25 +109,98 @@ jobs:
           name: hajimi-v0.9.4-linux-x64
           path: release-installer/*
 
-  build-win-and-arm64:
+  build-windows-x64:
+    name: Build windows-x64
+    needs: [build-linux-x64]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Official WHQL x64 wintun.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $WintunDestDir = Join-Path $PWD "daemon\assets\windows"
+          New-Item -ItemType Directory -Force -Path $WintunDestDir | Out-Null
+          $WintunDest = Join-Path $WintunDestDir "wintun.dll"
+          $NeedDownload = $true
+          if (Test-Path $WintunDest) {
+            $ExistingBytes = [System.IO.File]::ReadAllBytes($WintunDest)
+            if ($ExistingBytes.Length -gt 100000) {
+              $PeOff0 = [System.BitConverter]::ToInt32($ExistingBytes, 0x3C)
+              $Mach0 = [System.BitConverter]::ToUInt16($ExistingBytes, $PeOff0 + 4)
+              if ($Mach0 -eq 0x8664) { $NeedDownload = $false }
+            }
+          }
+          if ($NeedDownload) {
+            $WintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+            $WintunDir = Join-Path $env:RUNNER_TEMP "wintun-extract"
+            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $WintunZip
+            $ExpectedSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+            $ActualSha = (Get-FileHash $WintunZip -Algorithm SHA256).Hash.ToLower()
+            if ($ActualSha -ne $ExpectedSha) { throw "wintun-0.14.1.zip SHA256 mismatch: $ActualSha" }
+            Expand-Archive -Path $WintunZip -DestinationPath $WintunDir -Force
+            Copy-Item (Join-Path $WintunDir "wintun\bin\amd64\wintun.dll") $WintunDest -Force
+          }
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target (windows-x64)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+          workspaces: |
+            daemon
+            native-gui
+
+      - name: Build & Package Windows x64 (Standalone .exe + Portable .zip + NSIS Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --manifest-path daemon/Cargo.toml --bin hajimi-daemon --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:HAJIMI_WIN_DAEMON_EXE = (Resolve-Path "daemon/target/release/hajimi-daemon.exe").Path
+          cargo build --manifest-path native-gui/Cargo.toml --release --features embed-win-bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path release-bundle, release-installer | Out-Null
+          Copy-Item native-gui/target/release/Hajimi-Desktop.exe "release-installer/Hajimi-Desktop-v0.9.4-Windows-x64-Standalone.exe"
+          Copy-Item native-gui/target/release/Hajimi-Desktop.exe release-bundle/
+          Copy-Item daemon/target/release/hajimi-daemon.exe release-bundle/
+          Copy-Item daemon/assets/windows/wintun.dll release-bundle/
+          Copy-Item hajimi.example.conf release-bundle/hajimi.conf
+          Compress-Archive -Path "release-bundle/*" -DestinationPath "release-installer/Hajimi-Desktop-v0.9.4-Windows-x64-Portable.zip" -Force
+          if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            Push-Location scripts
+            makensis windows-installer.nsi
+            $global:LASTEXITCODE = 0
+            Pop-Location
+          }
+          $Lines = Get-ChildItem release-installer -File | ForEach-Object { $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "$h  $($_.Name)" }
+          $Lines | Set-Content "release-installer/SHA256SUMS-windows-x64.txt"
+
+      - name: Upload windows-x64 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-v0.9.4-windows-x64
+          path: release-installer/*
+
+  build-arm64:
     name: Build ${{ matrix.platform_name }}
     needs: [build-linux-x64]
-    if: matrix.arch_label == 'x64' || github.event.inputs.include_arm64 != 'false'
+    if: github.event.inputs.include_arm64 != 'false'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
       matrix:
         include:
-          - platform_name: windows-x64
-            os: windows-latest
-            arch_label: x64
-          - platform_name: windows-arm64
-            os: windows-11-arm
-            arch_label: arm64
           - platform_name: linux-arm64
             os: ubuntu-24.04-arm
-            deb_arch: arm64
-            arch_label: arm64
+          - platform_name: windows-arm64
+            os: windows-11-arm
 
     steps:
       - name: Checkout repository
@@ -141,8 +214,8 @@ jobs:
             build-essential pkg-config dpkg-dev libx11-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
 
-      - name: Ensure LLVM/Clang & Official WHQL wintun.dll (Windows ${{ matrix.arch_label }})
-        if: startsWith(matrix.platform_name, 'windows-')
+      - name: Ensure LLVM/Clang & Official WHQL ARM64 wintun.dll
+        if: matrix.platform_name == 'windows-arm64'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -152,42 +225,18 @@ jobs:
           $WintunDestDir = Join-Path $PWD "daemon\assets\windows"
           New-Item -ItemType Directory -Force -Path $WintunDestDir | Out-Null
           $WintunDest = Join-Path $WintunDestDir "wintun.dll"
-          $IsArm64 = "${{ matrix.arch_label }}" -eq "arm64"
-          $WintunArchSubdir = if ($IsArm64) { "arm64" } else { "amd64" }
-          $ExpectedMachine = if ($IsArm64) { 0xAA64 } else { 0x8664 }
-
-          $NeedDownload = $true
-          if (Test-Path $WintunDest) {
-            $ExistingBytes = [System.IO.File]::ReadAllBytes($WintunDest)
-            if ($ExistingBytes.Length -gt 100000) {
-              $PeOff0 = [System.BitConverter]::ToInt32($ExistingBytes, 0x3C)
-              $Mach0 = [System.BitConverter]::ToUInt16($ExistingBytes, $PeOff0 + 4)
-              if ($Mach0 -eq $ExpectedMachine) {
-                $NeedDownload = $false
-                Write-Host ("Using tracked WHQL wintun.dll (PE Machine = 0x{0:X4})" -f $Mach0)
-              }
-            }
-          }
-
-          if ($NeedDownload) {
-            $WintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
-            $WintunDir = Join-Path $env:RUNNER_TEMP "wintun-extract"
-            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $WintunZip
-            $ExpectedSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
-            $ActualSha = (Get-FileHash $WintunZip -Algorithm SHA256).Hash.ToLower()
-            if ($ActualSha -ne $ExpectedSha) {
-              throw "wintun-0.14.1.zip SHA256 mismatch: $ActualSha"
-            }
-            Expand-Archive -Path $WintunZip -DestinationPath $WintunDir -Force
-            Copy-Item (Join-Path $WintunDir "wintun\bin\$WintunArchSubdir\wintun.dll") $WintunDest -Force
-          }
-
+          $WintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+          $WintunDir = Join-Path $env:RUNNER_TEMP "wintun-extract"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $WintunZip
+          $ExpectedSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          $ActualSha = (Get-FileHash $WintunZip -Algorithm SHA256).Hash.ToLower()
+          if ($ActualSha -ne $ExpectedSha) { throw "wintun-0.14.1.zip SHA256 mismatch: $ActualSha" }
+          Expand-Archive -Path $WintunZip -DestinationPath $WintunDir -Force
+          Copy-Item (Join-Path $WintunDir "wintun\bin\arm64\wintun.dll") $WintunDest -Force
           $Bytes = [System.IO.File]::ReadAllBytes($WintunDest)
           $PeOff = [System.BitConverter]::ToInt32($Bytes, 0x3C)
           $Machine = [System.BitConverter]::ToUInt16($Bytes, $PeOff + 4)
-          if ($Machine -ne $ExpectedMachine) {
-            throw ("Expected PE Machine 0x{0:X4}, got 0x{1:X4}" -f $ExpectedMachine, $Machine)
-          }
+          if ($Machine -ne 0xAA64) { throw ("Expected ARM64 PE 0xAA64, got 0x{0:X4}" -f $Machine) }
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -201,7 +250,7 @@ jobs:
             daemon
             native-gui
 
-      - name: Build Linux arm64 Binaries & Package (.deb & Portable .tar.gz)
+      - name: Build & Package Linux arm64 (.deb & Portable .tar.gz)
         if: matrix.platform_name == 'linux-arm64'
         run: |
           set -euo pipefail
@@ -247,8 +296,8 @@ jobs:
           tar -czf "release-installer/${PORT_NAME}-Portable.tar.gz" -C portable "${PORT_NAME}"
           (cd release-installer && sha256sum * > /tmp/SHA256SUMS.txt && mv /tmp/SHA256SUMS.txt "SHA256SUMS-linux-arm64.txt")
 
-      - name: Build & Package Windows ${{ matrix.arch_label }} (Daemon + Embedded Single-Exe + Portable .zip + NSIS)
-        if: startsWith(matrix.platform_name, 'windows-')
+      - name: Build & Package Windows arm64 (Standalone .exe & Portable .zip)
+        if: matrix.platform_name == 'windows-arm64'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -259,22 +308,15 @@ jobs:
           cargo build --manifest-path native-gui/Cargo.toml --release --features embed-win-bundle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $Arch = "${{ matrix.arch_label }}"
           New-Item -ItemType Directory -Force -Path release-bundle, release-installer | Out-Null
-          Copy-Item native-gui/target/release/Hajimi-Desktop.exe "release-installer/Hajimi-Desktop-v0.9.4-Windows-$Arch-Standalone.exe"
+          Copy-Item native-gui/target/release/Hajimi-Desktop.exe "release-installer/Hajimi-Desktop-v0.9.4-Windows-arm64-Standalone.exe"
           Copy-Item native-gui/target/release/Hajimi-Desktop.exe release-bundle/
           Copy-Item daemon/target/release/hajimi-daemon.exe release-bundle/
           Copy-Item daemon/assets/windows/wintun.dll release-bundle/
           Copy-Item hajimi.example.conf release-bundle/hajimi.conf
-          Compress-Archive -Path "release-bundle/*" -DestinationPath "release-installer/Hajimi-Desktop-v0.9.4-Windows-$Arch-Portable.zip" -Force
-          if ($Arch -eq "x64" -and (Get-Command makensis -ErrorAction SilentlyContinue)) {
-            Push-Location scripts
-            makensis windows-installer.nsi
-            $global:LASTEXITCODE = 0
-            Pop-Location
-          }
+          Compress-Archive -Path "release-bundle/*" -DestinationPath "release-installer/Hajimi-Desktop-v0.9.4-Windows-arm64-Portable.zip" -Force
           $Lines = Get-ChildItem release-installer -File | ForEach-Object { $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(); "$h  $($_.Name)" }
-          $Lines | Set-Content "release-installer/SHA256SUMS-${{ matrix.platform_name }}.txt"
+          $Lines | Set-Content "release-installer/SHA256SUMS-windows-arm64.txt"
 
       - name: Upload ${{ matrix.platform_name }} Artifacts
         uses: actions/upload-artifact@v4
@@ -283,7 +325,7 @@ jobs:
           path: release-installer/*
 
   build-macos-14-plus:
-    name: Build macOS 14+ (Opt-In Only to Save 10x Quota)
+    name: Build macOS 14+
     needs: [build-linux-x64]
     if: github.event.inputs.include_macos == 'true'
     runs-on: macos-15
@@ -372,12 +414,13 @@ jobs:
           path: release-installer/*
 
   publish-github-release:
-    name: Publish Compiled Installers to GitHub Release v0.9.4
-    needs: [build-linux-x64, build-win-and-arm64, build-macos-14-plus]
+    name: Publish GitHub Release v0.9.4
+    needs: [build-linux-x64, build-windows-x64, build-arm64, build-macos-14-plus]
     if: >-
       always() &&
       needs.build-linux-x64.result == 'success' &&
-      needs.build-win-and-arm64.result == 'success' &&
+      needs.build-windows-x64.result == 'success' &&
+      (needs.build-arm64.result == 'success' || needs.build-arm64.result == 'skipped') &&
       (needs.build-macos-14-plus.result == 'success' || needs.build-macos-14-plus.result == 'skipped') &&
       github.event.inputs.publish_release != 'false'
     runs-on: ubuntu-24.04
