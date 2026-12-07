@@ -1843,14 +1843,12 @@ pub mod windows_wintun_pump {
                 })
                 .map_err(|e| format!("启动 Wintun 转发线程失败: {e}"))?;
 
-            if engine.is_core_log_enabled() {
-                let ip_label = phys_v4_opt.map(|v| v.to_string()).unwrap_or_else(|| "auto".to_string());
-                crate::klog!(
+            let ip_label = phys_v4_opt.map(|v| v.to_string()).unwrap_or_else(|| "auto".to_string());
+            crate::klog!(
                     engine,
                     "INFO",
                     "Windows Wintun '{effective_ifname}' (ifIndex={tun_if_idx}) active (198.18.0.1/15, bound physical NIC #{phys_idx}, ip={ip_label})"
                 );
-            }
             return Ok(format!(
                 "已激活 {effective_ifname} 虚拟网卡 (锁定物理出口 IP {ip_label} · 索引 #{phys_idx})"
             ));
