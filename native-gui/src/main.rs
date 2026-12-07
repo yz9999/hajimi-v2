@@ -31,6 +31,7 @@ fn load_window_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = env::args().collect();
     let auto_enable_tun = args.iter().any(|a| a == "--enable-tun");
+    let force_enable_core_log = args.iter().any(|a| a == "--enable-core-log");
     let demo_wave = args.iter().any(|a| a == "--demo-wave");
     let demo_conns = args.iter().any(|a| a == "--demo-conns");
     let open_wizard = args.iter().any(|a| a == "--open-tun-wizard");
@@ -72,6 +73,7 @@ fn main() -> eframe::Result<()> {
 
     let flags = StartupFlags {
         auto_enable_tun,
+        force_enable_core_log,
         open_wizard,
         demo_wave,
         demo_conns,
@@ -159,5 +161,50 @@ FINAL, Omega
         );
         assert_eq!(mgr.palette().nav_layout, NavLayoutMode::StandardSidebar);
         assert_eq!(mgr.palette().nav_layout.label(), "L1 宽栏导航");
+    }
+
+    #[test]
+    fn test_core_log_switch_cache_and_headless_ui_render() {
+        use crate::pages::monitor::{render_logs_page, MonitorState};
+        use eframe::egui;
+
+        let eng = RuntimeEngine::new();
+        let mut cache = UiRuntimeCache::new(&eng);
+        assert!(!cache.core_log_enabled);
+        assert!(cache.logs.is_empty());
+
+        eng.push_log("ERROR", "silent-drop");
+        cache.refresh_now(&eng);
+        assert!(!cache.core_log_enabled);
+        assert!(cache.logs.is_empty());
+
+        let mgr = ThemeManager::new();
+        let pal = mgr.palette();
+        let mut mon_st = MonitorState::default();
+        let ctx = egui::Context::default();
+        for sz in [egui::vec2(930.0, 592.0), egui::vec2(735.0, 480.0)] {
+            let raw_in = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_in, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let cnt = cache.total_kernel_logs;
+                    let _ = render_logs_page(ui, &pal, &mut cache, &mut mon_st, cnt);
+                });
+            });
+        }
+
+        eng.set_core_log_enabled(true);
+        eng.push_log("INFO", "[TCP] #1 example.com:443 -> Proxy (12ms)");
+        cache.refresh_now(&eng);
+        assert!(cache.core_log_enabled);
+        assert_eq!(cache.logs.len(), 1);
+
+        eng.set_core_log_enabled(false);
+        cache.refresh_now(&eng);
+        assert!(!cache.core_log_enabled);
+        assert!(cache.logs.is_empty());
+        assert_eq!(cache.total_kernel_logs, 0);
     }
 }

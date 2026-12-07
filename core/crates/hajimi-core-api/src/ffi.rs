@@ -69,6 +69,17 @@ pub unsafe extern "C" fn hajimi_core_poll_telemetry(out_snapshot: *mut HajimiTel
 }
 
 #[no_mangle]
+pub extern "C" fn hajimi_core_set_log_enabled(enabled: i32) -> i32 {
+    engine().set_core_log_enabled(enabled != 0);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn hajimi_core_is_log_enabled() -> i32 {
+    if engine().is_core_log_enabled() { 1 } else { 0 }
+}
+
+#[no_mangle]
 pub extern "C" fn hajimi_core_stop() -> i32 {
     engine().stop();
     0

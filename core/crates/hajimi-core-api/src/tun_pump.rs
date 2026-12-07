@@ -887,9 +887,10 @@ pub mod unix_fd_pump {
 
         let ip_lbl = phys_v4.map(|v| v.to_string()).unwrap_or_else(|| "auto".to_string());
         let mode_lbl = if used_daemon { "守护服务 SCM_RIGHTS" } else { "内核直通" };
-        engine.push_log(
+        crate::klog!(
+            engine,
             "INFO",
-            format!("Unix TUN '{actual_if}' active ({mode_lbl}, bound physical ifindex={phys_idx}, ip={ip_lbl})"),
+            "Unix TUN '{actual_if}' active ({mode_lbl}, bound physical ifindex={phys_idx}, ip={ip_lbl})"
         );
         Ok(format!("已激活 {actual_if} 虚拟网卡 ({mode_lbl} · 物理出口 {ip_lbl})"))
     }
@@ -1483,8 +1484,10 @@ pub mod windows_wintun_pump {
                 adapter = fn_create(alt_name_w.as_ptr(), tunnel_w.as_ptr(), null());
             }
 
-            for line in wintun_log_buf().lock().iter() {
-                engine.push_log("INFO", line);
+            if engine.is_core_log_enabled() {
+                for line in wintun_log_buf().lock().iter() {
+                    engine.push_log("INFO", line);
+                }
             }
 
             if adapter.is_null() {
@@ -1524,10 +1527,15 @@ pub mod windows_wintun_pump {
                 return Err(format!("启动 Wintun 环形缓冲区会话失败 (Win32 错误码 {err})"));
             }
 
-            // Detach static logger once adapter & session are running
+            // Detach static logger & release startup buffer once adapter & session are running
             if !set_logger_ptr.is_null() {
                 let fn_set_logger: FnSetLogger = std::mem::transmute(set_logger_ptr);
                 fn_set_logger(None);
+            }
+            {
+                let mut wbuf = wintun_log_buf().lock();
+                wbuf.clear();
+                wbuf.shrink_to_fit();
             }
 
             // Resolve numeric `ifIndex` from Wintun's authoritative NET_LUID so localized Windows / NLA renames never fail!
@@ -1831,15 +1839,18 @@ pub mod windows_wintun_pump {
                     hajimi_protocol::carriers::set_windows_outbound_binding(0, None);
                     hajimi_dns::resolver::set_dns_windows_outbound_binding(0, None);
                     hajimi_dns::resolver::set_dns_tun_active(false);
-                    eng_thread.push_log("INFO", "Windows Wintun virtual adapter stopped and routes restored");
+                    crate::klog!(eng_thread, "INFO", "Windows Wintun virtual adapter stopped and routes restored");
                 })
                 .map_err(|e| format!("启动 Wintun 转发线程失败: {e}"))?;
 
-            let ip_label = phys_v4_opt.map(|v| v.to_string()).unwrap_or_else(|| "auto".to_string());
-            engine.push_log(
-                "INFO",
-                format!("Windows Wintun '{effective_ifname}' (ifIndex={tun_if_idx}) active (198.18.0.1/15, bound physical NIC #{phys_idx}, ip={ip_label})"),
-            );
+            if engine.is_core_log_enabled() {
+                let ip_label = phys_v4_opt.map(|v| v.to_string()).unwrap_or_else(|| "auto".to_string());
+                crate::klog!(
+                    engine,
+                    "INFO",
+                    "Windows Wintun '{effective_ifname}' (ifIndex={tun_if_idx}) active (198.18.0.1/15, bound physical NIC #{phys_idx}, ip={ip_label})"
+                );
+            }
             return Ok(format!(
                 "已激活 {effective_ifname} 虚拟网卡 (锁定物理出口 IP {ip_label} · 索引 #{phys_idx})"
             ));

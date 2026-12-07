@@ -12,11 +12,19 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 #[test]
 fn test_kernel_log_hub_clear_epoch_incremental_cursor_and_wakeup() {
     let engine = RuntimeEngine::new();
+    assert!(!engine.is_core_log_enabled(), "default must be silent");
     let wakeups = Arc::new(AtomicUsize::new(0));
     let w_clone = wakeups.clone();
     engine.set_log_wakeup(Arc::new(move || {
         w_clone.fetch_add(1, Ordering::SeqCst);
     }));
+
+    engine.push_log("ERROR", "must-be-dropped-while-off");
+    assert_eq!(wakeups.load(Ordering::SeqCst), 0);
+    assert!(engine.recent_logs().is_empty());
+
+    engine.set_core_log_enabled(true);
+    assert!(engine.is_core_log_enabled());
 
     for i in 1..=2150 {
         let lvl = if i % 50 == 0 { "WARN" } else { "INFO" };

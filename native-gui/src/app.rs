@@ -7,7 +7,7 @@ use crate::components::widgets::{modal_window_frame, render_modal_backdrop, soft
 use crate::pages::dashboard::{render_dashboard, DashboardEvent, DashboardProps};
 use crate::pages::monitor::{
     render_connections_page, render_diagnostics_page, render_logs_page, render_themes_page,
-    ConnectionsEvent, LogsEvent, MonitorState,
+    ConnectionsEvent, DiagnosticsEvent, LogsEvent, MonitorState,
 };
 use crate::pages::profiles::{
     render_profiles_page, ProfilesEvent, ProfilesPageState, SavedSubscriptionEntry,
@@ -50,8 +50,15 @@ fn current_local_hms() -> String {
     format!("{:02}:{:02}:{:02}", (day_s / 3600) % 24, (day_s % 3600) / 60, day_s % 60)
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct DesktopSettingsFile {
+    #[serde(default)]
+    core_log_enabled: bool,
+}
+
 pub struct StartupFlags {
     pub auto_enable_tun: bool,
+    pub force_enable_core_log: bool,
     pub open_wizard: bool,
     pub demo_wave: bool,
     pub demo_conns: bool,
@@ -74,6 +81,7 @@ pub struct HajimiApp {
     up_history: VecDeque<u64>,
 
     sys_proxy_enabled: bool,
+    core_log_enabled: bool,
     tun_enabled: bool,
     tun_activating: Arc<AtomicBool>,
     tun_async_result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -140,8 +148,16 @@ impl HajimiApp {
         }
         platform::extract_bundled_windows_binaries(&data_dir);
 
+        let ui_settings_path = data_dir.join("ui_settings.json");
+        let saved_ui_settings: DesktopSettingsFile = fs::read_to_string(&ui_settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let core_log_enabled = flags.force_enable_core_log || saved_ui_settings.core_log_enabled;
+
         let conf_text = fs::read_to_string(&conf_path).unwrap_or_else(|_| DEFAULT_CONF_TEXT.to_string());
         let engine = RuntimeEngine::new();
+        engine.set_core_log_enabled(core_log_enabled);
         let cache_dirty_async = Arc::new(AtomicBool::new(false));
         {
             let wakeup_ctx = cc.egui_ctx.clone();
@@ -153,6 +169,7 @@ impl HajimiApp {
         }
         let _ = engine.try_load_mmdb_from_dir(&data_dir);
         let _ = engine.load_config(&conf_text);
+        engine.set_core_log_enabled(core_log_enabled);
         let _ = engine.start();
 
         let mut down_history = VecDeque::from(vec![0u64; 60]);
@@ -203,6 +220,7 @@ impl HajimiApp {
             down_history,
             up_history,
             sys_proxy_enabled: false,
+            core_log_enabled,
             tun_enabled,
             tun_activating: Arc::new(AtomicBool::new(false)),
             tun_async_result: Arc::new(Mutex::new(None)),
@@ -549,6 +567,31 @@ impl HajimiApp {
         }
     }
 
+    fn save_desktop_settings(&self) {
+        let st = DesktopSettingsFile {
+            core_log_enabled: self.core_log_enabled,
+        };
+        if let Ok(raw) = serde_json::to_string_pretty(&st) {
+            let _ = fs::write(self.data_dir.join("ui_settings.json"), raw);
+        }
+    }
+
+    fn apply_core_log_enabled(&mut self, enabled: bool) {
+        self.core_log_enabled = enabled;
+        self.engine.set_core_log_enabled(enabled);
+        if !enabled {
+            self.monitor_st.log_only_errors = false;
+            self.monitor_st.log_filter.clear();
+        }
+        self.save_desktop_settings();
+        self.cache.refresh_now(&self.engine);
+        self.set_banner(if enabled {
+            "已开启内核日志实时记录"
+        } else {
+            "已关闭内核日志（彻底静默 · 零性能损耗）"
+        });
+    }
+
     fn persist_active_profile_to_disk(&mut self) {
         if let Ok(json_text) = self.engine.export_profile_json_pretty() {
             let _ = fs::write(&self.conf_path, &json_text);
@@ -781,6 +824,7 @@ impl HajimiApp {
         let mut pick_theme: Option<usize> = None;
         let mut run_probe = false;
         let mut flush_dns = false;
+        let mut toggle_core_log: Option<bool> = None;
 
         let scr = ctx.screen_rect();
         let cmdk_w = (scr.width() - 48.0_f32).clamp(420.0_f32, 560.0_f32);
@@ -825,18 +869,26 @@ impl HajimiApp {
                         let cmd_r = format!("执行节点延迟测试 ({})", platform::shortcut_label("R"));
                         let cmd_2 = format!("跳转至节点矩阵 ({})", platform::shortcut_label("2"));
                         let cmd_4 = format!("跳转至分流规则 ({})", platform::shortcut_label("4"));
+                        let cmd_7 = format!("跳转至内核日志 ({})", platform::shortcut_label("7"));
                         let cmd_9 = format!("跳转至主题外观 ({})", platform::shortcut_label("9"));
-                        let quick_cmds: [(&str, &str, u8); 11] = [
+                        let log_toggle_lbl = if self.core_log_enabled {
+                            "关闭内核日志（彻底静默省性能）"
+                        } else {
+                            "开启内核日志实时记录"
+                        };
+                        let quick_cmds: [(&str, &str, u8); 13] = [
                             ("切换为【规则分流】模式", "MODE · RULE", 1),
                             ("切换为【全局代理】模式", "MODE · GLOBAL", 2),
                             ("切换为【全局直连】模式", "MODE · DIRECT", 3),
                             (cmd_r.as_str(), "ACTION · PROBE", 4),
                             ("清空 DNS 缓存", "ACTION · DNS", 5),
+                            (log_toggle_lbl, "ACTION · LOG", 12),
                             ("包长整形：握手重分帧 Balanced", "DPI · BALANCED", 9),
                             ("包长整形：全周期隐匿 Stealth", "DPI · STEALTH", 10),
                             ("包长整形：直通模式 Off", "DPI · OFF", 11),
                             (cmd_2.as_str(), "NAV · PROXIES", 6),
                             (cmd_4.as_str(), "NAV · RULES", 7),
+                            (cmd_7.as_str(), "NAV · LOGS", 13),
                             (cmd_9.as_str(), "NAV · THEMES", 8),
                         ];
 
@@ -878,6 +930,8 @@ impl HajimiApp {
                                     9 => pick_morph = Some(TrafficMorphMode::Balanced),
                                     10 => pick_morph = Some(TrafficMorphMode::Stealth),
                                     11 => pick_morph = Some(TrafficMorphMode::Off),
+                                    12 => toggle_core_log = Some(!self.core_log_enabled),
+                                    13 => pick_page = Some(NavPage::Logs),
                                     _ => pick_page = Some(NavPage::Settings),
                                 }
                                 close_now = true;
@@ -995,6 +1049,9 @@ impl HajimiApp {
             self.engine.flush_dns();
             self.set_banner("已清空加密 DNS 与 Fake-IP 缓存");
         }
+        if let Some(en) = toggle_core_log {
+            self.apply_core_log_enabled(en);
+        }
         if backdrop_clicked {
             if let Some(ref inner) = win_resp {
                 if !ctx
@@ -1033,7 +1090,7 @@ impl eframe::App for HajimiApp {
                     }
                     Err(err) => {
                         self.tun_enabled = false;
-                        self.engine.push_log("ERROR", format!("TUN activation failed: {err}"));
+                        hajimi_core::klog!(self.engine, "ERROR", "TUN activation failed: {err}");
                         self.tun_wizard_last_err = Some(err.clone());
                         self.show_tun_wizard = true;
                         self.cache.refresh_now(&self.engine);
@@ -1258,13 +1315,13 @@ impl eframe::App for HajimiApp {
             2500
         } else if traffic_idle {
             match self.page {
-                NavPage::Logs => 550,
+                NavPage::Logs if self.cache.core_log_enabled => 550,
                 NavPage::Dashboard | NavPage::Connections => 2000,
                 _ => 4000,
             }
         } else {
             match self.page {
-                NavPage::Logs => 450,
+                NavPage::Logs if self.cache.core_log_enabled => 450,
                 NavPage::Dashboard | NavPage::Connections => 900,
                 _ => 2500,
             }
@@ -1382,14 +1439,11 @@ impl eframe::App for HajimiApp {
                         DashboardEvent::ToggleSysProxy(v) => {
                             self.sys_proxy_enabled = v;
                             platform::set_os_system_proxy(v, http_port);
-                            self.engine.push_log(
-                                "INFO",
-                                if v {
-                                    format!("System proxy enabled (127.0.0.1:{http_port})")
-                                } else {
-                                    "System proxy disabled".to_string()
-                                },
-                            );
+                            if v {
+                                hajimi_core::klog!(self.engine, "INFO", "System proxy enabled (127.0.0.1:{http_port})");
+                            } else {
+                                hajimi_core::klog!(self.engine, "INFO", "System proxy disabled");
+                            }
                             self.cache.refresh_now(&self.engine);
                             self.set_banner(if v {
                                 format!("已开启系统代理 (127.0.0.1:{http_port})")
@@ -1828,6 +1882,7 @@ impl eframe::App for HajimiApp {
                     let raw_cnt = self.cache.total_kernel_logs;
                     match render_logs_page(ui, &p, &mut self.cache, &mut self.monitor_st, raw_cnt) {
                         LogsEvent::None => {}
+                        LogsEvent::ToggleCoreLog(en) => self.apply_core_log_enabled(en),
                         LogsEvent::ClearLogs => {
                             self.engine.clear_logs();
                             self.monitor_st.log_only_errors = false;
@@ -1839,11 +1894,11 @@ impl eframe::App for HajimiApp {
                         LogsEvent::ExportLogs(content) => self.handle_export_logs(&content),
                     }
                 }
-                NavPage::Diagnostics => {
-                    if render_diagnostics_page(ui, &p, &self.engine, &self.data_dir) {
-                        self.show_tun_wizard = true;
-                    }
-                }
+                NavPage::Diagnostics => match render_diagnostics_page(ui, &p, &self.engine, &self.data_dir) {
+                    DiagnosticsEvent::None => {}
+                    DiagnosticsEvent::OpenWizard => self.show_tun_wizard = true,
+                    DiagnosticsEvent::ToggleCoreLog(en) => self.apply_core_log_enabled(en),
+                },
                 NavPage::Settings => {
                     if let Some(msg) = render_themes_page(ui, &p, &mut self.theme_mgr, &mut self.monitor_st) {
                         self.theme_mgr.sync_visuals_if_needed(ctx);

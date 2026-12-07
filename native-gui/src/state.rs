@@ -93,6 +93,7 @@ pub struct UiRuntimeCache {
     pub groups: Vec<PolicyGroupItem>,
     pub active_conns: Vec<ConnectionRecord>,
     pub recent_conns: Vec<ConnectionRecord>,
+    pub core_log_enabled: bool,
     pub logs: Vec<ParsedLogEntry>,
     pub last_log_revision: u64,
     pub last_log_seq: u64,
@@ -118,6 +119,7 @@ impl UiRuntimeCache {
             groups: Vec::new(),
             active_conns: Vec::new(),
             recent_conns: Vec::new(),
+            core_log_enabled: engine.is_core_log_enabled(),
             logs: Vec::new(),
             last_log_revision: 0,
             last_log_seq: 0,
@@ -138,11 +140,14 @@ impl UiRuntimeCache {
 
     pub fn refresh_if_due(&mut self, engine: &RuntimeEngine, active_page: NavPage) {
         let idle = self.is_traffic_idle();
-        if engine.log_revision() != self.last_log_revision {
+        let log_en = engine.is_core_log_enabled();
+        if log_en != self.core_log_enabled
+            || (log_en && engine.log_revision() != self.last_log_revision)
+        {
             self.dirty = true;
         }
         let interval = match active_page {
-            NavPage::Logs => Duration::from_millis(350),
+            NavPage::Logs if log_en => Duration::from_millis(350),
             NavPage::Connections => {
                 if idle {
                     Duration::from_millis(800)
@@ -254,34 +259,46 @@ impl UiRuntimeCache {
         rec.reverse();
         self.recent_conns = rec;
 
-        let cur_rev = engine.log_revision();
-        if cur_rev != self.last_log_revision || self.log_clear_epoch != engine.log_clear_epoch() {
-            let batch = engine.pull_logs_incremental(self.last_log_seq, self.log_clear_epoch);
-            if batch.reset_required {
+        let log_en = engine.is_core_log_enabled();
+        self.core_log_enabled = log_en;
+        if !log_en {
+            if !self.logs.is_empty() {
                 self.logs.clear();
+                self.logs.shrink_to_fit();
             }
-            for e in batch.entries {
-                let level = match e.level {
-                    KernelLogLevel::Error => LogLevel::Error,
-                    KernelLogLevel::Warn => LogLevel::Warn,
-                    KernelLogLevel::Info => LogLevel::Info,
-                };
-                self.logs.push(ParsedLogEntry {
-                    seq: e.seq,
-                    time_hms: e.local_time,
-                    level,
-                    category: e.category,
-                    message: e.message,
-                });
+            self.total_kernel_logs = 0;
+            self.last_log_revision = engine.log_revision();
+            self.log_clear_epoch = engine.log_clear_epoch();
+        } else {
+            let cur_rev = engine.log_revision();
+            if cur_rev != self.last_log_revision || self.log_clear_epoch != engine.log_clear_epoch() {
+                let batch = engine.pull_logs_incremental(self.last_log_seq, self.log_clear_epoch);
+                if batch.reset_required {
+                    self.logs.clear();
+                }
+                for e in batch.entries {
+                    let level = match e.level {
+                        KernelLogLevel::Error => LogLevel::Error,
+                        KernelLogLevel::Warn => LogLevel::Warn,
+                        KernelLogLevel::Info => LogLevel::Info,
+                    };
+                    self.logs.push(ParsedLogEntry {
+                        seq: e.seq,
+                        time_hms: e.local_time,
+                        level,
+                        category: e.category,
+                        message: e.message,
+                    });
+                }
+                if self.logs.len() > 2000 {
+                    let extra = self.logs.len() - 2000;
+                    self.logs.drain(..extra);
+                }
+                self.last_log_seq = batch.latest_seq;
+                self.log_clear_epoch = batch.clear_epoch;
+                self.total_kernel_logs = batch.total_buffered;
+                self.last_log_revision = cur_rev;
             }
-            if self.logs.len() > 2000 {
-                let extra = self.logs.len() - 2000;
-                self.logs.drain(..extra);
-            }
-            self.last_log_seq = batch.latest_seq;
-            self.log_clear_epoch = batch.clear_epoch;
-            self.total_kernel_logs = batch.total_buffered;
-            self.last_log_revision = cur_rev;
         }
     }
 }

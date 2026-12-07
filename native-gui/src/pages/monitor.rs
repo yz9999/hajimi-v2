@@ -1,6 +1,6 @@
 //! Live Observability, Kernel Log Export, Diagnostics & Theme Studio Views (`v0.9.4`).
 
-use crate::components::widgets::{page_header, primary_button, soft_button, SurfaceCard};
+use crate::components::widgets::{page_header, pill_switch, primary_button, soft_button, SurfaceCard};
 use crate::state::{fmt_total_bytes, LogLevel, UiRuntimeCache};
 use crate::theme::{parse_hex_color, Palette, ThemeManager};
 use eframe::egui::{self, Align, Color32, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
@@ -37,8 +37,15 @@ pub enum ConnectionsEvent {
 
 pub enum LogsEvent {
     None,
+    ToggleCoreLog(bool),
     ClearLogs,
     ExportLogs(String),
+}
+
+pub enum DiagnosticsEvent {
+    None,
+    OpenWizard,
+    ToggleCoreLog(bool),
 }
 
 pub fn render_connections_page(
@@ -260,54 +267,73 @@ pub fn render_logs_page(
     let mut copy_clicked = false;
 
     let total_shown_hdr = raw_total_count.max(cache.logs.len());
+    let log_enabled = cache.core_log_enabled;
+    let hdr_title = if log_enabled {
+        format!("内核日志 ({total_shown_hdr})")
+    } else {
+        "内核日志 (已静默)".to_string()
+    };
     page_header(
         ui,
-        &format!("内核日志 ({total_shown_hdr})"),
+        &hdr_title,
         "",
         p,
         |ui| {
             ui.add_space(4.0_f32);
-            if ui.add(primary_button("导出日志", p)).clicked() {
-                export_clicked = true;
+            let mut sw_val = log_enabled;
+            if pill_switch(ui, "sw_kernel_log_master", &mut sw_val, p) {
+                ev = LogsEvent::ToggleCoreLog(sw_val);
             }
-            if ui.add(soft_button("复制日志", p.accent, p.is_light)).clicked() {
-                copy_clicked = true;
-            }
-            if ui.add(soft_button("清空", p.text_secondary, p.is_light)).clicked() {
-                clear_clicked = true;
-            }
-            let auto_btn = egui::Button::new(
-                RichText::new(if st.log_auto_scroll { "跟随底部" } else { "已锁定滚动" })
-                    .size(11.5_f32)
+            ui.label(
+                RichText::new(if log_enabled { "日志开启" } else { "彻底静默" })
+                    .size(11.6_f32)
                     .strong()
-                    .color(if st.log_auto_scroll { p.accent } else { p.text_secondary }),
-            )
-            .fill(if st.log_auto_scroll {
-                p.accent.gamma_multiply(0.15_f32)
-            } else {
-                p.muted_panel
-            })
-            .rounding(Rounding::same(7.0_f32));
-            if ui.add(auto_btn).clicked() {
-                st.log_auto_scroll = !st.log_auto_scroll;
-            }
-            let err_btn = egui::Button::new(
-                RichText::new("仅看错误")
-                    .size(11.8_f32)
-                    .strong()
-                    .color(if st.log_only_errors { Color32::WHITE } else { p.danger }),
-            )
-            .fill(if st.log_only_errors { p.danger } else { p.danger.gamma_multiply(0.14_f32) })
-            .rounding(Rounding::same(7.0_f32));
-            if ui.add(err_btn).clicked() {
-                st.log_only_errors = !st.log_only_errors;
-            }
-            let filter_w = (ui.available_width() - 90.0_f32).clamp(88.0_f32, 165.0_f32);
-            ui.add(
-                egui::TextEdit::singleline(&mut st.log_filter)
-                    .hint_text("筛选节点 / 模块 / 关键字...")
-                    .desired_width(filter_w),
+                    .color(if log_enabled { p.accent } else { p.text_muted }),
             );
+            if log_enabled {
+                ui.add_space(4.0_f32);
+                if ui.add(primary_button("导出", p)).clicked() {
+                    export_clicked = true;
+                }
+                if ui.add(soft_button("复制", p.accent, p.is_light)).clicked() {
+                    copy_clicked = true;
+                }
+                if ui.add(soft_button("清空", p.text_secondary, p.is_light)).clicked() {
+                    clear_clicked = true;
+                }
+                let auto_btn = egui::Button::new(
+                    RichText::new(if st.log_auto_scroll { "跟随底部" } else { "锁定滚动" })
+                        .size(11.4_f32)
+                        .strong()
+                        .color(if st.log_auto_scroll { p.accent } else { p.text_secondary }),
+                )
+                .fill(if st.log_auto_scroll {
+                    p.accent.gamma_multiply(0.15_f32)
+                } else {
+                    p.muted_panel
+                })
+                .rounding(Rounding::same(7.0_f32));
+                if ui.add(auto_btn).clicked() {
+                    st.log_auto_scroll = !st.log_auto_scroll;
+                }
+                let err_btn = egui::Button::new(
+                    RichText::new("仅错误")
+                        .size(11.4_f32)
+                        .strong()
+                        .color(if st.log_only_errors { Color32::WHITE } else { p.danger }),
+                )
+                .fill(if st.log_only_errors { p.danger } else { p.danger.gamma_multiply(0.14_f32) })
+                .rounding(Rounding::same(7.0_f32));
+                if ui.add(err_btn).clicked() {
+                    st.log_only_errors = !st.log_only_errors;
+                }
+                let filter_w = (ui.available_width() - 128.0_f32).clamp(76.0_f32, 155.0_f32);
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.log_filter)
+                        .hint_text("筛选节点 / 模块...")
+                        .desired_width(filter_w),
+                );
+            }
         },
     );
 
@@ -358,6 +384,39 @@ pub fn render_logs_page(
     ui.add_space(10.0_f32);
 
     SurfaceCard::panel(p).show(ui, |ui| {
+        if !log_enabled {
+            let avail_h = ui.available_height().max(180.0_f32);
+            ui.add_space((avail_h * 0.24_f32).clamp(24.0_f32, 88.0_f32));
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("内核日志已关闭（彻底静默 · 零性能开销）")
+                        .size(15.0_f32)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.add_space(8.0_f32);
+                ui.label(
+                    RichText::new(
+                        "日常使用默认关闭内核日志，不执行字符串格式化、时间戳调用、锁同步与后台重绘唤醒。",
+                    )
+                    .size(12.2_f32)
+                    .color(p.text_secondary),
+                );
+                ui.add_space(4.0_f32);
+                ui.label(
+                    RichText::new("需要排查节点握手、DNS 解析或分流规则时可一键实时开启，无需重启代理连接。")
+                        .size(11.8_f32)
+                        .color(p.text_muted),
+                );
+                ui.add_space(16.0_f32);
+                if ui.add(primary_button("开启内核日志", p)).clicked() {
+                    ev = LogsEvent::ToggleCoreLog(true);
+                }
+            });
+            ui.add_space((avail_h * 0.20_f32).clamp(20.0_f32, 72.0_f32));
+            return;
+        }
+
         // Epoch-keyed ScrollArea guarantees scroll offset resets cleanly to 0 on every `清空` click!
         egui::ScrollArea::vertical()
             .id_salt(("hajimi_kernel_logs_scroll", cache.log_clear_epoch))
@@ -440,14 +499,14 @@ pub fn render_diagnostics_page(
     p: &Palette,
     engine: &RuntimeEngine,
     data_dir: &Path,
-) -> bool {
-    let mut open_wizard = false;
+) -> DiagnosticsEvent {
+    let mut ev = DiagnosticsEvent::None;
     let readiness: TunReadinessStatus = engine.check_tun_readiness(data_dir);
     let net_env = engine.network_environment_json();
 
     page_header(ui, "TUN 与网络诊断", "", p, |ui| {
         if ui.add(primary_button("打开 TUN 引导向导", p)).clicked() {
-            open_wizard = true;
+            ev = DiagnosticsEvent::OpenWizard;
         }
     });
 
@@ -562,9 +621,36 @@ pub fn render_diagnostics_page(
             });
             ui.add_space(5.0_f32);
         }
+
+        let mut log_en = engine.is_core_log_enabled();
+        SurfaceCard::compact(p, true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("内核日志开关").size(12.2_f32).color(p.text_secondary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pill_switch(ui, "sw_diag_kernel_log", &mut log_en, p) {
+                        ev = DiagnosticsEvent::ToggleCoreLog(log_en);
+                    }
+                    ui.add_space(8.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if log_en {
+                                "实时记录中"
+                            } else {
+                                "已关闭 · 彻底静默零开销"
+                            })
+                            .size(11.6_f32)
+                            .monospace()
+                            .strong()
+                            .color(if log_en { p.accent } else { p.text_muted }),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
     });
 
-    open_wizard
+    ev
 }
 
 pub fn render_themes_page(

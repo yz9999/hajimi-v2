@@ -33,6 +33,8 @@ int32_t hajimi_core_attach_tun_fd(int64_t os_tun_handle, uint16_t mtu);
 int32_t hajimi_core_activate_tun_via_unix_ipc(const char* sock_path, const char* if_name, uint16_t mtu);
 int32_t hajimi_core_reload_config(const char* config_text);
 int32_t hajimi_core_poll_telemetry(HajimiTelemetrySnapshot* out_snapshot);
+int32_t hajimi_core_set_log_enabled(int32_t enabled);
+int32_t hajimi_core_is_log_enabled(void);
 int32_t hajimi_core_stop(void);
 
 #ifdef __cplusplus

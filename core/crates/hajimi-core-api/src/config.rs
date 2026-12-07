@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneralConfig {
     pub loglevel: String,
+    #[serde(default)]
+    pub enable_core_log: bool,
     pub socks_port: u16,
     pub http_port: u16,
     pub http_api: Option<String>,
@@ -37,7 +39,8 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            loglevel: "info".to_string(),
+            loglevel: "silent".to_string(),
+            enable_core_log: false,
             socks_port: 7891,
             http_port: 7890,
             http_api: Some("127.0.0.1:6171".to_string()),
@@ -196,7 +199,20 @@ impl HajimiProfile {
                     if let Some((k, v)) = line.split_once('=') {
                         let (key, val) = (k.trim(), v.trim());
                         match key {
-                            "loglevel" => profile.general.loglevel = val.to_string(),
+                            "loglevel" => {
+                                profile.general.loglevel = val.to_string();
+                                if matches!(
+                                    val.to_ascii_lowercase().as_str(),
+                                    "silent" | "off" | "none" | "false" | "0"
+                                ) {
+                                    profile.general.enable_core_log = false;
+                                }
+                            }
+                            "enable-core-log" | "core-log" => {
+                                profile.general.enable_core_log = val.eq_ignore_ascii_case("true")
+                                    || val == "1"
+                                    || val.eq_ignore_ascii_case("on");
+                            }
                             "socks-port" | "socks5-listen" | "socks-listen" => {
                                 let port_str = val.rsplit_once(':').map(|(_, p)| p).unwrap_or(val).trim();
                                 if let Ok(p) = port_str.parse::<u16>() {

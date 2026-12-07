@@ -172,7 +172,13 @@ pub fn render_control_center_html(api_key: &str) -> String {
   </section>
 
   <section id="tab-logs" class="tab">
-    <div class="header-row"><h1>实时内核事件流</h1></div>
+    <div class="header-row">
+      <h1>实时内核事件流</h1>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button class="btn-outline" id="btn-log-toggle" onclick="toggleCoreLog()">开启内核日志</button>
+        <button class="btn-outline" onclick="clearCoreLogs()">清空日志</button>
+      </div>
+    </div>
     <pre class="logbox num" id="log-box"></pre>
   </section>
 </main>
@@ -301,6 +307,19 @@ async function flushDns() {{
   await fetch('/v1/dns/flush', {{method:'POST', headers:hdrs(true), body:'{{}}'}});
   toast('已清空加密 DNS CoW 缓存与 Fake-IP 映射');
 }}
+let coreLogEnabled = false;
+async function toggleCoreLog() {{
+  const next = !coreLogEnabled;
+  const r = await fetch('/v1/logs/enabled', {{method:'POST', headers:hdrs(true), body:JSON.stringify({{enabled:next}})}}).then(x=>x.json());
+  coreLogEnabled = !!r.enabled;
+  toast(coreLogEnabled ? '已开启内核日志实时记录' : '已关闭内核日志（彻底静默零开销）');
+  pollTick();
+}}
+async function clearCoreLogs() {{
+  await fetch('/v1/logs/clear', {{method:'POST', headers:hdrs(true), body:'{{}}'}});
+  toast('已清空内核日志缓冲区');
+  pollTick();
+}}
 async function refreshRulesets() {{
   const r = await fetch('/v1/rulesets/refresh', {{method:'POST', headers:hdrs(true), body:'{{}}'}}).then(x=>x.json());
   toast('已更新 ' + (r.refreshed_rulesets || 0) + ' 个远程 RULE-SET');
@@ -330,7 +349,15 @@ async function pollTick() {{
       <td class="num">${{esc(c.target)}}</td><td>${{esc(c.matched_rule)}}</td><td>${{esc(c.outbound)}}</td>
       <td><button class="btn-danger" onclick="killConn(${{Number(c.id)}})">阻断</button></td>
     </tr>`).join('') || '<tr><td colspan="7" style="color:var(--sub)">当前无活跃代理流</td></tr>';
-    document.getElementById('log-box').textContent = (lg.logs || []).join('\n');
+    coreLogEnabled = !!lg.enabled;
+    const logBtn = document.getElementById('btn-log-toggle');
+    if (logBtn) {{
+      logBtn.textContent = coreLogEnabled ? '关闭内核日志' : '开启内核日志';
+      logBtn.className = coreLogEnabled ? 'btn' : 'btn-outline';
+    }}
+    document.getElementById('log-box').textContent = coreLogEnabled
+      ? ((lg.logs && lg.logs.length) ? lg.logs.join('\n') : '内核日志已开启，等待新的连接、路由或测速事件...')
+      : '内核日志当前处于关闭状态（彻底静默 · 零性能开销）。排查节点或分流问题时可点击右上角「开启内核日志」。';
   }} catch (_) {{}}
 }}
 loadNodes();

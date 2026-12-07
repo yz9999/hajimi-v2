@@ -367,15 +367,24 @@ async fn dispatch_v1_route(
         }
         ("GET", "/v1/logs") => {
             let _ = query;
+            let en = engine.is_core_log_enabled();
             (
                 200,
                 json!({
-                    "logs": engine.recent_logs(),
-                    "entries": engine.structured_logs(),
+                    "enabled": en,
+                    "logs": if en { engine.recent_logs() } else { Vec::new() },
+                    "entries": if en { engine.structured_logs() } else { Vec::new() },
                     "clear_epoch": engine.log_clear_epoch(),
                     "revision": engine.log_revision(),
                 }),
             )
+        }
+        ("POST", "/v1/logs/enabled") => {
+            let Some(en) = body.get("enabled").and_then(|x| x.as_bool()) else {
+                return (400, json!({ "error": "missing boolean 'enabled'" }));
+            };
+            engine.set_core_log_enabled(en);
+            (200, json!({ "enabled": engine.is_core_log_enabled() }))
         }
         ("POST", "/v1/logs/clear") => {
             engine.clear_logs();

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -475,7 +475,19 @@ fn infer_log_category(msg: &str) -> &'static str {
     }
 }
 
+/// Zero-overhead kernel log macro: evaluates `format!(...)` ONLY when kernel logging is enabled.
+#[macro_export]
+macro_rules! klog {
+    ($eng:expr, $lvl:expr, $($arg:tt)+) => {{
+        let __eng = &($eng);
+        if __eng.is_core_log_enabled() {
+            __eng.push_log($lvl, format!($($arg)+));
+        }
+    }};
+}
+
 pub struct KernelLogHub {
+    enabled: AtomicBool,
     entries: RwLock<VecDeque<KernelLogEntry>>,
     next_seq: AtomicU64,
     clear_epoch: AtomicU64,
@@ -487,7 +499,8 @@ pub struct KernelLogHub {
 impl KernelLogHub {
     pub fn new() -> Self {
         Self {
-            entries: RwLock::new(VecDeque::with_capacity(KERNEL_LOG_CAPACITY)),
+            enabled: AtomicBool::new(false),
+            entries: RwLock::new(VecDeque::new()),
             next_seq: AtomicU64::new(1),
             clear_epoch: AtomicU64::new(1),
             revision: AtomicU64::new(1),
@@ -496,11 +509,43 @@ impl KernelLogHub {
         }
     }
 
+    #[inline(always)]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
+        if !enabled {
+            {
+                let mut q = self.entries.write();
+                q.clear();
+                q.shrink_to_fit();
+            }
+            if prev {
+                self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+                self.revision.fetch_add(1, Ordering::Release);
+                self.last_wakeup_ms.store(0, Ordering::Relaxed);
+                if let Some(cb) = self.wakeup_cb.read().clone() {
+                    cb();
+                }
+            }
+        } else if !prev {
+            self.revision.fetch_add(1, Ordering::Release);
+            if let Some(cb) = self.wakeup_cb.read().clone() {
+                cb();
+            }
+        }
+    }
+
     pub fn set_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.wakeup_cb.write() = Some(cb);
     }
 
     pub fn push(&self, level_str: &str, msg: &str) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -842,7 +887,25 @@ impl RuntimeEngine {
         })
     }
 
+    #[inline(always)]
+    pub fn is_core_log_enabled(&self) -> bool {
+        self.log_hub.is_enabled()
+    }
+
+    pub fn set_core_log_enabled(&self, enabled: bool) {
+        self.log_hub.set_enabled(enabled);
+        let cur = self.profile.load_full();
+        if cur.general.enable_core_log != enabled {
+            let mut cloned = (*cur).clone();
+            cloned.general.enable_core_log = enabled;
+            self.profile.store(Arc::new(cloned));
+        }
+    }
+
     pub fn push_log(&self, level: &str, msg: impl AsRef<str>) {
+        if !self.log_hub.is_enabled() {
+            return;
+        }
         self.log_hub.push(level, msg.as_ref());
     }
 
@@ -872,6 +935,10 @@ impl RuntimeEngine {
 
     pub fn load_config(&self, text: &str) -> Result<(), String> {
         let trimmed = text.trim().trim_start_matches('\u{feff}');
+        let lower_check = trimmed.to_ascii_lowercase();
+        let has_explicit_log_switch = (trimmed.starts_with('{') && lower_check.contains("\"enable_core_log\""))
+            || lower_check.contains("enable-core-log")
+            || lower_check.contains("core-log");
         let mut parsed: HajimiProfile = if trimmed.starts_with('{') {
             if let Ok(json_prof) = serde_json::from_str::<HajimiProfile>(trimmed) {
                 json_prof
@@ -965,6 +1032,11 @@ impl RuntimeEngine {
         }
         drop(grp_sel);
 
+        if has_explicit_log_switch {
+            self.log_hub.set_enabled(parsed.general.enable_core_log);
+        } else {
+            parsed.general.enable_core_log = self.log_hub.is_enabled();
+        }
         self.profile.store(Arc::new(parsed));
         self.router.store(Arc::new(compiled));
         self.route_ip_cache.lock().clear();
@@ -975,9 +1047,10 @@ impl RuntimeEngine {
         }
         let next_global = self.resolve_global_outbound();
         *self.global_policy.write() = next_global;
-        self.push_log(
+        crate::klog!(
+            self,
             "INFO",
-            format!("Configuration profile loaded cleanly ({node_cnt} nodes, {rule_cnt} rules)"),
+            "Configuration profile loaded cleanly ({node_cnt} nodes, {rule_cnt} rules)"
         );
         Ok(())
     }
@@ -1097,7 +1170,7 @@ impl RuntimeEngine {
                                 }
                                 mon_eng.flush_dns();
                                 mon_eng.udp_nat_table.lock().await.clear();
-                                mon_eng.push_log("INFO", "Detected host physical network transition; refreshed DNS & UDP NAT epoch");
+                                crate::klog!(mon_eng, "INFO", "Detected host physical network transition; refreshed DNS & UDP NAT epoch");
                             }
                         }
                     }
@@ -1150,7 +1223,7 @@ impl RuntimeEngine {
         *self.bg_runtime.lock() = Some(rt);
 
         self.state.store(RuntimeState::Running as u32, Ordering::SeqCst);
-        self.push_log("INFO", "Hajimi pure-Rust async proxy engine started");
+        crate::klog!(self, "INFO", "Hajimi pure-Rust async proxy engine started");
         Ok(())
     }
 
@@ -1274,7 +1347,7 @@ impl RuntimeEngine {
             )?;
             *self.tun_shutdown.lock() = Some(tx);
             *self.tun_handle.lock() = Some((1, 1500));
-            self.push_log("INFO", format!("TUN virtual adapter activated ({msg})"));
+            crate::klog!(self, "INFO", "TUN virtual adapter activated ({msg})");
             return Ok(msg);
         }
         #[cfg(unix)]
@@ -1294,7 +1367,7 @@ impl RuntimeEngine {
             )?;
             *self.tun_shutdown.lock() = Some(tx);
             *self.tun_handle.lock() = Some((1, 1500));
-            self.push_log("INFO", format!("TUN virtual adapter activated ({msg})"));
+            crate::klog!(self, "INFO", "TUN virtual adapter activated ({msg})");
             return Ok(msg);
         }
     }
@@ -1302,7 +1375,7 @@ impl RuntimeEngine {
     pub fn stop_tun_native(&self) {
         if let Some(tx) = self.tun_shutdown.lock().take() {
             let _ = tx.send(true);
-            self.push_log("INFO", "TUN virtual adapter stopped");
+            crate::klog!(self, "INFO", "TUN virtual adapter stopped");
         }
         *self.tun_handle.lock() = None;
         #[cfg(unix)]
@@ -1485,13 +1558,10 @@ impl RuntimeEngine {
                 self.node_latencies_ms
                     .write()
                     .insert(resolved_node_name.clone(), rtt_ms.round() as u32);
-                self.push_log(
-                    "INFO",
-                    format!(
+                crate::klog!(self, "INFO", 
                         "[{}] #{conn_id} {target_label} -> {resolved_node_name} ({}, {:.0}ms)",
                         ctx.inbound_proto, record.matched_rule, rtt_ms
-                    ),
-                );
+                    );
 
                 if !ctx.initial_payload.is_empty() {
                     let n = ctx.initial_payload.len() as u64;
@@ -1517,14 +1587,14 @@ impl RuntimeEngine {
                 );
                 tokio::select! {
                     _ = kill_rx.changed() => {
-                        self.push_log("WARN", format!("Killed active connection #{conn_id} -> {target_label}"));
+                        crate::klog!(self, "WARN", "Killed active connection #{conn_id} -> {target_label}");
                     }
                     _ = relay_fut => {}
                 }
             }
             Err(e) => {
                 self.ucb1.lock().record_outcome(&resolved_node_name, None);
-                self.push_log("ERROR", format!("Outbound '{resolved_node_name}' dial to {target_label} failed: {e}"));
+                crate::klog!(self, "ERROR", "Outbound '{resolved_node_name}' dial to {target_label} failed: {e}");
                 if ctx.inbound_proto == "HTTP" {
                     let msg = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nHajimi Outbound Error ({resolved_node_name}): {e}\n");
                     let _ = client.write_all(msg.as_bytes()).await;
@@ -1632,10 +1702,7 @@ impl RuntimeEngine {
         };
 
         if is_placeholder_demo_server(&node.server) {
-            self.push_log(
-                "WARN",
-                format!("Node '{}' uses demo address '{}' — auto-routing DIRECT to preserve internet connectivity", node.name, node.server),
-            );
+            crate::klog!(self, "WARN", "Node '{}' uses demo address '{}' — auto-routing DIRECT to preserve internet connectivity", node.name, node.server);
             let ips = match target {
                 ProxyTargetAddr::Ip(sa) => vec![sa.ip()],
                 ProxyTargetAddr::Domain(d, _) => self
@@ -2108,7 +2175,11 @@ impl RuntimeEngine {
         if node_name == "REJECT" || node_name == "DROP-SELF-LOOP" {
             return;
         }
-        let target_label = format!("{}:{}", dst_target.host_string(), dst_target.port());
+        let orig_dst_for_log = if self.is_core_log_enabled() {
+            Some(format!("{}:{}", dst_target.host_string(), dst_target.port()))
+        } else {
+            None
+        };
         self.resolve_domain_udp_if_trojan(&node_name, &mut dst_target).await;
         let key = (client_udp_sa, format!("socks5:{node_name}"));
 
@@ -2138,7 +2209,7 @@ impl RuntimeEngine {
                 let new_sess = match dial_res {
                     Ok(s) => {
                         if dst_target.port() == 53 || dst_target.port() != 443 {
-                            self.push_log("INFO", format!("[socks5-udp] {target_label} -> {node_name}"));
+                            crate::klog!(self, "INFO", "[socks5-udp] {} -> {node_name}", orig_dst_for_log.as_deref().unwrap_or(""));
                         }
                         s
                     }
@@ -2147,10 +2218,7 @@ impl RuntimeEngine {
                             n.notify_waiters();
                         }
                         if e.kind() != std::io::ErrorKind::Unsupported {
-                            self.push_log(
-                                "ERROR",
-                                format!("Outbound '{node_name}' UDP dial to {target_label} failed: {e}"),
-                            );
+                            crate::klog!(self, "ERROR", "Outbound '{node_name}' UDP dial to {} failed: {e}", orig_dst_for_log.as_deref().unwrap_or(""));
                         }
                         return;
                     }
@@ -2195,7 +2263,7 @@ impl RuntimeEngine {
             }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::Unsupported {
-                    self.push_log("WARN", format!("Outbound '{node_name}' UDP send to {target_label} failed: {e}"));
+                    crate::klog!(self, "WARN", "Outbound '{node_name}' UDP send to {} failed: {e}", orig_dst_for_log.as_deref().unwrap_or(""));
                 }
             }
         }
@@ -2242,7 +2310,6 @@ impl RuntimeEngine {
                 };
                 s
             } else {
-                let target_label = format!("{}:{}", target.host_string(), target.port());
                 let epoch_before = self.route_epoch.load(Ordering::Acquire);
                 let dial_res = self.open_outbound_udp(&node_name, &target).await;
                 let notify = self.udp_inflight.lock().remove(&key);
@@ -2266,7 +2333,7 @@ impl RuntimeEngine {
                             })
                             .unwrap_or(false);
                         if !is_tcp_only_node || target.port() == 53 {
-                            self.push_log("INFO", format!("[tun-udp] {target_label} -> {node_name}"));
+                            crate::klog!(self, "INFO", "[tun-udp] {}:{} -> {node_name}", target.host_string(), target.port());
                         }
                         s
                     }
@@ -2274,7 +2341,8 @@ impl RuntimeEngine {
                         if let Some(n) = notify {
                             n.notify_waiters();
                         }
-                        if self.route_epoch.load(Ordering::Acquire) == epoch_before
+                        if self.is_core_log_enabled()
+                            && self.route_epoch.load(Ordering::Acquire) == epoch_before
                             && e.kind() != std::io::ErrorKind::Unsupported
                         {
                             static TUN_UDP_ERR_RL: std::sync::OnceLock<
@@ -2296,10 +2364,7 @@ impl RuntimeEngine {
                                 }
                             };
                             if should_log {
-                                self.push_log(
-                                    "ERROR",
-                                    format!("Outbound '{node_name}' TUN UDP dial to {target_label} failed: {e}"),
-                                );
+                                crate::klog!(self, "ERROR", "Outbound '{node_name}' TUN UDP dial to {}:{} failed: {e}", target.host_string(), target.port());
                             }
                         }
                         return;
@@ -2359,8 +2424,7 @@ impl RuntimeEngine {
             }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::Unsupported {
-                    let target_label = format!("{}:{}", target.host_string(), target.port());
-                    self.push_log("WARN", format!("Outbound '{node_name}' TUN UDP send to {target_label} failed: {e}"));
+                    crate::klog!(self, "WARN", "Outbound '{node_name}' TUN UDP send to {}:{} failed: {e}", target.host_string(), target.port());
                 }
             }
         }
@@ -2456,10 +2520,7 @@ impl RuntimeEngine {
                 nat.clear();
             }
             let route_label = via_proxy.as_deref().unwrap_or("DIRECT");
-            self.push_log(
-                "INFO",
-                format!("GeoIP Country.mmdb updated & hot-reloaded ({byte_len} bytes via {route_label})"),
-            );
+            crate::klog!(self, "INFO", "GeoIP Country.mmdb updated & hot-reloaded ({byte_len} bytes via {route_label})");
             Ok((byte_len, via_proxy))
         };
 
@@ -2583,7 +2644,7 @@ impl RuntimeEngine {
             );
             self.router.store(Arc::new(recompiled));
             self.route_ip_cache.lock().clear();
-            self.push_log("INFO", format!("Recompiled {} local routing rule(s)", prof.rules.len()));
+            crate::klog!(self, "INFO", "Recompiled {} local routing rule(s)", prof.rules.len());
             return (0, 0);
         }
 
@@ -2642,7 +2703,7 @@ impl RuntimeEngine {
             );
             self.router.store(Arc::new(recompiled));
             self.route_ip_cache.lock().clear();
-            self.push_log("INFO", format!("Hot-reloaded {count}/{total_targets} remote RULE-SET provider(s)"));
+            crate::klog!(self, "INFO", "Hot-reloaded {count}/{total_targets} remote RULE-SET provider(s)");
         }
         (count, total_targets)
     }
@@ -2796,16 +2857,13 @@ impl RuntimeEngine {
                 Err(err_msg) => {
                     self.node_latencies_ms.write().insert(name.clone(), LATENCY_TIMEOUT_MS);
                     self.ucb1.lock().record_outcome(&name, None);
-                    self.push_log("WARN", format!("Latency probe '{name}' failed: {err_msg}"));
+                    crate::klog!(self, "WARN", "Latency probe '{name}' failed: {err_msg}");
                     results.insert(name, LATENCY_TIMEOUT_MS);
                 }
             }
         }
         if total_cnt > 0 {
-            self.push_log(
-                "INFO",
-                format!("Latency test completed: {ok_cnt}/{total_cnt} node(s) reachable"),
-            );
+            crate::klog!(self, "INFO", "Latency test completed: {ok_cnt}/{total_cnt} node(s) reachable");
         }
         results
     }
@@ -2824,7 +2882,7 @@ impl RuntimeEngine {
         let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
         self.profile.store(Arc::new(cloned));
         self.router.store(Arc::new(recompiled));
-        self.push_log("INFO", format!("Added live routing rule: {line}"));
+        crate::klog!(self, "INFO", "Added live routing rule: {line}");
         Ok(line)
     }
 
@@ -2838,7 +2896,7 @@ impl RuntimeEngine {
         let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
         self.profile.store(Arc::new(cloned));
         self.router.store(Arc::new(recompiled));
-        self.push_log("INFO", format!("Removed routing rule #{index} and recompiled router"));
+        crate::klog!(self, "INFO", "Removed routing rule #{index} and recompiled router");
         true
     }
 
@@ -2965,7 +3023,7 @@ impl RuntimeEngine {
         let names: Vec<String> = cloned.proxies.iter().map(|n| n.name.clone()).collect();
         *self.ucb1.lock() = Ucb1NodeScorer::new(names, 1.2);
         self.profile.store(Arc::new(cloned));
-        self.push_log("INFO", format!("Saved outbound node '{clean_name}' ({:?})", spec.kind));
+        crate::klog!(self, "INFO", "Saved outbound node '{clean_name}' ({:?})", spec.kind);
         Ok(())
     }
 
@@ -3003,7 +3061,7 @@ impl RuntimeEngine {
         let names: Vec<String> = cloned.proxies.iter().map(|n| n.name.clone()).collect();
         *self.ucb1.lock() = Ucb1NodeScorer::new(names, 1.2);
         self.profile.store(Arc::new(cloned));
-        self.push_log("INFO", format!("Deleted outbound node '{name}'"));
+        crate::klog!(self, "INFO", "Deleted outbound node '{name}'");
         true
     }
 
@@ -3237,15 +3295,12 @@ impl RuntimeEngine {
         if let Ok(mut nat) = self.udp_nat_table.try_lock() {
             nat.clear();
         }
-        self.push_log(
-            "INFO",
-            format!(
+        crate::klog!(self, "INFO", 
                 "Saved policy group '{}' (type={}, {} members)",
                 clean_name,
                 spec.group_type,
                 spec.members.len()
-            ),
-        );
+            );
         Ok(())
     }
 
@@ -3310,10 +3365,7 @@ impl RuntimeEngine {
         if let Ok(mut nat) = self.udp_nat_table.try_lock() {
             nat.clear();
         }
-        self.push_log(
-            "INFO",
-            format!("Deleted policy group '{clean}' (updated {nested_refs} parent group(s), {rule_refs} rule(s))"),
-        );
+        crate::klog!(self, "INFO", "Deleted policy group '{clean}' (updated {nested_refs} parent group(s), {rule_refs} rule(s))");
         if nested_refs > 0 || rule_refs > 0 {
             Ok(format!(
                 "已删除策略组 [{clean}]（已从 {nested_refs} 个上级策略组移除，{rule_refs} 条规则已切至 DIRECT）"
@@ -3392,7 +3444,7 @@ impl RuntimeEngine {
             let names: Vec<String> = cloned.proxies.iter().map(|n| n.name.clone()).collect();
             *self.ucb1.lock() = Ucb1NodeScorer::new(names, 1.2);
             self.profile.store(Arc::new(cloned));
-            self.push_log("INFO", format!("Imported {count} subscription nodes"));
+            crate::klog!(self, "INFO", "Imported {count} subscription nodes");
         }
         count
     }
@@ -3424,10 +3476,7 @@ impl RuntimeEngine {
             };
             if prev != mode {
                 let closed = self.kill_all_connections();
-                self.push_log(
-                    "INFO",
-                    format!("Outbound mode switched '{prev}' -> '{mode}' (reset {closed} stale session(s) for clean re-routing)"),
-                );
+                crate::klog!(self, "INFO", "Outbound mode switched '{prev}' -> '{mode}' (reset {closed} stale session(s) for clean re-routing)");
             }
         }
     }
@@ -3482,13 +3531,10 @@ impl RuntimeEngine {
             ipv6_enabled: view.ipv6_dns_enabled,
         });
         self.dns.flush_caches();
-        self.push_log(
-            "INFO",
-            format!(
+        crate::klog!(self, "INFO", 
                 "Updated DNS engine settings (Fake-IP={}, IPv6={})",
                 view.fake_ip_enabled, view.ipv6_dns_enabled
-            ),
-        );
+            );
         Ok(())
     }
 
@@ -3591,6 +3637,7 @@ impl RuntimeEngine {
                 }
                 drop(grp_sel);
 
+                parsed.general.enable_core_log = self.log_hub.is_enabled();
                 self.profile.store(Arc::new(parsed));
                 self.router.store(Arc::new(compiled));
                 self.route_ip_cache.lock().clear();
@@ -3601,7 +3648,7 @@ impl RuntimeEngine {
                 }
                 let new_global = self.resolve_global_outbound();
                 *self.global_policy.write() = new_global;
-                self.push_log("INFO", format!("Loaded local Clash YAML profile ({p_cnt} nodes, {r_cnt} rules)"));
+                crate::klog!(self, "INFO", "Loaded local Clash YAML profile ({p_cnt} nodes, {r_cnt} rules)");
                 return Ok((p_cnt, r_cnt, "Clash YAML 完整配置".to_string()));
             } else {
                 let n = self.import_subscription_content(&yaml_text);
@@ -3620,6 +3667,7 @@ impl RuntimeEngine {
                     };
                     json_prof.general.http_port = cur_http;
                     json_prof.general.socks_port = cur_socks;
+                    json_prof.general.enable_core_log = self.log_hub.is_enabled();
                     let serialized = serde_json::to_string(&json_prof).map_err(|e| e.to_string())?;
                     self.load_config(&serialized)?;
                     let loaded = self.profile.load();
@@ -3644,6 +3692,7 @@ impl RuntimeEngine {
             }
             parsed.general.http_port = cur_http;
             parsed.general.socks_port = cur_socks;
+            parsed.general.enable_core_log = self.log_hub.is_enabled();
             let p_cnt = parsed.proxies.len();
             let r_cnt = parsed.rules.len();
             self.preload_disk_cached_rulesets(&parsed);
@@ -3682,10 +3731,7 @@ impl RuntimeEngine {
             }
             let new_global = self.resolve_global_outbound();
             *self.global_policy.write() = new_global;
-            self.push_log(
-                "INFO",
-                format!("Loaded local Surge/Hajimi .conf profile ({p_cnt} nodes, {r_cnt} rules)"),
-            );
+            crate::klog!(self, "INFO", "Loaded local Surge/Hajimi .conf profile ({p_cnt} nodes, {r_cnt} rules)");
             return Ok((p_cnt, r_cnt, "Surge / Hajimi .conf 配置".to_string()));
         }
 
@@ -3722,7 +3768,7 @@ impl RuntimeEngine {
             if let Ok(mut nat) = self.udp_nat_table.try_lock() {
                 nat.clear();
             }
-            self.push_log("INFO", format!("Global outbound policy switched '{prev}' -> '{policy}'"));
+            crate::klog!(self, "INFO", "Global outbound policy switched '{prev}' -> '{policy}'");
         }
     }
 
@@ -3737,7 +3783,7 @@ impl RuntimeEngine {
                 if let Ok(mut nat) = self.udp_nat_table.try_lock() {
                     nat.clear();
                 }
-                self.push_log("INFO", format!("Policy group '{group_name}' -> '{policy}'"));
+                crate::klog!(self, "INFO", "Policy group '{group_name}' -> '{policy}'");
                 return true;
             }
         }
@@ -3758,7 +3804,7 @@ impl RuntimeEngine {
 
     pub fn set_traffic_morph_mode(&self, mode: hajimi_protocol::traffic_shaper::TrafficMorphMode) {
         hajimi_protocol::traffic_shaper::set_global_traffic_morph_mode(mode);
-        self.push_log("INFO", format!("Traffic morphing mode -> {}", mode.label_zh()));
+        crate::klog!(self, "INFO", "Traffic morphing mode -> {}", mode.label_zh());
     }
 
     pub fn policies_json(&self) -> Value {
@@ -3930,12 +3976,9 @@ impl RuntimeEngine {
                                 &resp,
                                 &format_label,
                             );
-                            self.push_log(
-                                "INFO",
-                                format!(
+                            crate::klog!(self, "INFO", 
                                     "Subscription fetched directly (UA={ua}, {proxy_count} nodes, {rule_count} rules, file={suggested_filename})"
-                                ),
-                            );
+                                );
                             return Ok(FetchedSubscriptionResult {
                                 raw_content: body_text,
                                 proxy_count,
@@ -4010,12 +4053,9 @@ impl RuntimeEngine {
                                     &resp,
                                     &format_label,
                                 );
-                                self.push_log(
-                                    "INFO",
-                                    format!(
+                                crate::klog!(self, "INFO", 
                                         "Subscription fetched via proxy '{proxy_name}' (UA={ua}, {proxy_count} nodes, {rule_count} rules, file={suggested_filename})"
-                                    ),
-                                );
+                                    );
                                 return Ok(FetchedSubscriptionResult {
                                     raw_content: body_text,
                                     proxy_count,
@@ -4317,7 +4357,7 @@ impl RuntimeEngine {
     pub fn flush_dns(&self) {
         self.dns.flush_caches();
         self.route_ip_cache.lock().clear();
-        self.push_log("INFO", "Flushed encrypted DNS & Fake-IP caches");
+        crate::klog!(self, "INFO", "Flushed encrypted DNS & Fake-IP caches");
     }
 
     pub fn recent_logs(&self) -> Vec<String> {
@@ -4342,7 +4382,7 @@ impl RuntimeEngine {
                 }
             }
         }
-        self.push_log("INFO", format!("Attached OS TUN descriptor {handle} (MTU={mtu})"));
+        crate::klog!(self, "INFO", "Attached OS TUN descriptor {handle} (MTU={mtu})");
     }
 
     pub fn snapshot(&self) -> HajimiTelemetrySnapshot {
@@ -4921,8 +4961,52 @@ rules:
     }
 
     #[test]
+    fn test_core_log_default_off_total_silence_and_hot_toggle() {
+        use std::sync::atomic::AtomicUsize;
+
+        let engine = RuntimeEngine::new();
+        assert!(!engine.is_core_log_enabled());
+
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let w_clone = wakeups.clone();
+        engine.set_log_wakeup(Arc::new(move || {
+            w_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let fmt_evals = AtomicUsize::new(0);
+        let rev0 = engine.log_revision();
+        engine.push_log("INFO", "dropped-info");
+        engine.push_log("WARN", "dropped-warn");
+        engine.push_log("ERROR", "dropped-error");
+        crate::klog!(engine, "ERROR", "lazy-arg-{}", {
+            fmt_evals.fetch_add(1, Ordering::SeqCst);
+            42
+        });
+        assert_eq!(fmt_evals.load(Ordering::SeqCst), 0);
+        assert!(engine.recent_logs().is_empty());
+        assert_eq!(engine.log_revision(), rev0);
+        assert_eq!(wakeups.load(Ordering::SeqCst), 0);
+
+        engine.set_core_log_enabled(true);
+        crate::klog!(engine, "INFO", "live-entry-{}", {
+            fmt_evals.fetch_add(1, Ordering::SeqCst);
+            99
+        });
+        assert_eq!(fmt_evals.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.recent_logs().len(), 1);
+
+        let epoch_before = engine.log_clear_epoch();
+        engine.set_core_log_enabled(false);
+        assert!(!engine.is_core_log_enabled());
+        assert!(engine.recent_logs().is_empty());
+        assert!(engine.log_clear_epoch() > epoch_before);
+    }
+
+    #[test]
     fn test_clear_logs_resumes_recording_past_ring_cap() {
         let engine = RuntimeEngine::new();
+        assert!(!engine.is_core_log_enabled());
+        engine.set_core_log_enabled(true);
         for i in 0..(KERNEL_LOG_CAPACITY + 150) {
             engine.push_log("INFO", format!("entry-{i}"));
         }
