@@ -239,7 +239,11 @@ async function loadNodes() {{
   ]);
   groupsCache = gRes || {{}};
   latencies = (lRes && lRes.latencies_ms) || {{}};
-  const gNames = Object.keys(groupsCache);
+  const rawOrder = (pRes && Array.isArray(pRes.group_order)) ? pRes.group_order : [];
+  const gNames = [
+    ...rawOrder.filter(g => Object.prototype.hasOwnProperty.call(groupsCache, g)),
+    ...Object.keys(groupsCache).filter(g => !rawOrder.includes(g))
+  ];
   if (gNames.length && !groupsCache[activeGroup]) activeGroup = gNames[0];
   const gBar = document.getElementById('group-bar');
   gBar.innerHTML = gNames.map((g, idx) => `<button class="${{g===activeGroup?'btn':'btn-outline'}}" data-gidx="${{idx}}">${{esc(g)}} (${{esc(groupsCache[g].selected || '')}})</button>`).join('');

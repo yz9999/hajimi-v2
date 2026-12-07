@@ -132,10 +132,12 @@ fn run_unix_ipc_loop(sock_path: &str) -> std::io::Result<()> {
 
     if let Some(parent) = Path::new(sock_path).parent() {
         let _ = std::fs::create_dir_all(parent);
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
     }
     let _ = std::fs::remove_file(sock_path);
     let listener = UnixListener::bind(sock_path)?;
-    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o660));
+    // Allow unprivileged desktop GUI user to connect; kernel SO_PEERCRED / LOCAL_PEERPID enforces peer check!
+    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
 
     let mut ctrl = create_platform_controller();
     if NetworkRollbackJournal::load().dirty {

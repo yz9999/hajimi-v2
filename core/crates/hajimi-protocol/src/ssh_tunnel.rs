@@ -10,7 +10,7 @@
 use crate::carriers::BoxedByteStream;
 use crate::connector::ProxyTargetAddr;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use base64::Engine;
 use ed25519_dalek::{Signature as EdSignature, Verifier, VerifyingKey};
 use rand::Rng;
@@ -125,19 +125,33 @@ fn ssh_derive_key(k_mpint: &[u8], h: &[u8; 32], letter: u8, session_id: &[u8; 32
     out
 }
 
+enum SshGcmCipher {
+    Aes128(Box<Aes128Gcm>),
+    Aes256(Box<Aes256Gcm>),
+}
+
 pub struct SshAes256GcmState {
-    cipher: Aes256Gcm,
+    cipher: SshGcmCipher,
     iv_fixed: [u8; 4],
     iv_counter: u64,
 }
 
 impl SshAes256GcmState {
     pub fn new(key32: &[u8], iv12: &[u8]) -> Self {
+        Self::new_with_key_len(key32, iv12, 32)
+    }
+
+    pub fn new_with_key_len(key: &[u8], iv12: &[u8], key_len: usize) -> Self {
         let mut fixed = [0u8; 4];
         fixed.copy_from_slice(&iv12[0..4]);
         let counter = u64::from_be_bytes(iv12[4..12].try_into().unwrap());
+        let cipher = if key_len == 16 {
+            SshGcmCipher::Aes128(Box::new(Aes128Gcm::new_from_slice(&key[..16]).unwrap()))
+        } else {
+            SshGcmCipher::Aes256(Box::new(Aes256Gcm::new_from_slice(&key[..32]).unwrap()))
+        };
         Self {
-            cipher: Aes256Gcm::new_from_slice(&key32[..32]).unwrap(),
+            cipher,
             iv_fixed: fixed,
             iv_counter: counter,
         }
@@ -151,7 +165,8 @@ impl SshAes256GcmState {
         n
     }
 
-    /// OpenSSH `aes256-gcm@openssh.com`: 4B cleartext AAD `packet_length` + encrypted `[pad_len | payload | pad]` + 16B tag.
+    /// OpenSSH `aes256-gcm@openssh.com` & `aes128-gcm@openssh.com`:
+    /// 4B cleartext AAD `packet_length` + encrypted `[pad_len | payload | pad]` + 16B tag.
     pub fn seal_packet(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
         let unpadded = 1 + payload.len();
         let mut pad_len = 16 - (unpadded % 16);
@@ -169,9 +184,11 @@ impl SshAes256GcmState {
         plain.extend_from_slice(&pad);
 
         let nonce = self.current_nonce();
-        self.cipher
-            .encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut plain)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "SSH AES-256-GCM seal failed"))?;
+        let res = match &self.cipher {
+            SshGcmCipher::Aes128(c) => c.encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut plain),
+            SshGcmCipher::Aes256(c) => c.encrypt_in_place(Nonce::from_slice(&nonce), &aad, &mut plain),
+        };
+        res.map_err(|_| io::Error::new(io::ErrorKind::Other, "SSH AES-GCM seal failed"))?;
 
         let mut out = Vec::with_capacity(4 + plain.len());
         out.extend_from_slice(&aad);
@@ -182,9 +199,11 @@ impl SshAes256GcmState {
     pub fn open_packet(&mut self, aad4: &[u8; 4], ct_plus_tag: &[u8]) -> io::Result<Vec<u8>> {
         let mut buf = ct_plus_tag.to_vec();
         let nonce = self.current_nonce();
-        self.cipher
-            .decrypt_in_place(Nonce::from_slice(&nonce), aad4, &mut buf)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SSH AES-256-GCM MAC failed"))?;
+        let res = match &self.cipher {
+            SshGcmCipher::Aes128(c) => c.decrypt_in_place(Nonce::from_slice(&nonce), aad4, &mut buf),
+            SshGcmCipher::Aes256(c) => c.decrypt_in_place(Nonce::from_slice(&nonce), aad4, &mut buf),
+        };
+        res.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SSH AES-GCM MAC failed"))?;
         if buf.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "empty SSH packet"));
         }
@@ -196,16 +215,41 @@ impl SshAes256GcmState {
     }
 }
 
+fn negotiate_ssh_gcm_key_lengths(server_kexinit: &[u8]) -> (usize, usize) {
+    // RFC 4253 §7.1: client list is ["aes256-gcm@openssh.com", "aes128-gcm@openssh.com"].
+    // The first algorithm on client's name-list that is ALSO present in server's name-list wins!
+    if server_kexinit.len() < 17 {
+        return (32, 32);
+    }
+    let mut p = 17usize;
+    let _kex = read_ssh_str(server_kexinit, &mut p);
+    let _hk = read_ssh_str(server_kexinit, &mut p);
+    let c2s_list = read_ssh_str(server_kexinit, &mut p).unwrap_or_default();
+    let s2c_list = read_ssh_str(server_kexinit, &mut p).unwrap_or_default();
+    let pick = |raw: &[u8]| -> usize {
+        let s = String::from_utf8_lossy(raw);
+        let items: Vec<&str> = s.split(',').map(str::trim).collect();
+        if items.contains(&"aes256-gcm@openssh.com") {
+            32
+        } else if items.contains(&"aes128-gcm@openssh.com") {
+            16
+        } else {
+            32
+        }
+    };
+    (pick(&c2s_list), pick(&s2c_list))
+}
+
 fn build_kexinit_payload() -> Vec<u8> {
-    let mut p = Vec::with_capacity(256);
+    let mut p = Vec::with_capacity(280);
     p.push(SSH_MSG_KEXINIT);
     let mut cookie = [0u8; 16];
     rand::thread_rng().fill(&mut cookie);
     p.extend_from_slice(&cookie);
     put_ssh_str(&mut p, b"curve25519-sha256,curve25519-sha256@libssh.org");
     put_ssh_str(&mut p, b"ssh-ed25519");
-    put_ssh_str(&mut p, b"aes256-gcm@openssh.com");
-    put_ssh_str(&mut p, b"aes256-gcm@openssh.com");
+    put_ssh_str(&mut p, b"aes256-gcm@openssh.com,aes128-gcm@openssh.com");
+    put_ssh_str(&mut p, b"aes256-gcm@openssh.com,aes128-gcm@openssh.com");
     put_ssh_str(&mut p, b"none");
     put_ssh_str(&mut p, b"none");
     put_ssh_str(&mut p, b"none");
@@ -385,25 +429,40 @@ pub async fn establish_ssh_direct_tcpip(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "expected SSH_MSG_NEWKEYS"));
     }
 
+    let (c2s_klen, s2c_klen) = negotiate_ssh_gcm_key_lengths(&i_s);
     let iv_c2s = ssh_derive_key(&k_mpint, &h_hash, b'A', &h_hash, 12);
     let iv_s2c = ssh_derive_key(&k_mpint, &h_hash, b'B', &h_hash, 12);
-    let key_c2s = ssh_derive_key(&k_mpint, &h_hash, b'C', &h_hash, 32);
-    let key_s2c = ssh_derive_key(&k_mpint, &h_hash, b'D', &h_hash, 32);
+    let key_c2s = ssh_derive_key(&k_mpint, &h_hash, b'C', &h_hash, c2s_klen);
+    let key_s2c = ssh_derive_key(&k_mpint, &h_hash, b'D', &h_hash, s2c_klen);
 
-    let mut tx_gcm = SshAes256GcmState::new(&key_c2s, &iv_c2s);
-    let mut rx_gcm = SshAes256GcmState::new(&key_s2c, &iv_s2c);
+    let mut tx_gcm = SshAes256GcmState::new_with_key_len(&key_c2s, &iv_c2s, c2s_klen);
+    let mut rx_gcm = SshAes256GcmState::new_with_key_len(&key_s2c, &iv_s2c, s2c_klen);
 
-    // 5. SERVICE_REQUEST("ssh-userauth")
+    // 5. SERVICE_REQUEST("ssh-userauth") — skip OpenSSH 8/9 post-NEWKEYS control packets (`EXT_INFO=7`, `IGNORE=2`, `DEBUG=4`, `GLOBAL_REQUEST=80`)
     let mut svc_req = vec![SSH_MSG_SERVICE_REQUEST];
     put_ssh_str(&mut svc_req, b"ssh-userauth");
     inner.write_all(&tx_gcm.seal_packet(&svc_req)?).await?;
     inner.flush().await?;
-    let svc_rep = read_encrypted_ssh_packet(&mut inner, &mut rx_gcm).await?;
-    if svc_rep.first() != Some(&SSH_MSG_SERVICE_ACCEPT) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SSH userauth service rejected"));
+    loop {
+        let pkt = read_encrypted_ssh_packet(&mut inner, &mut rx_gcm).await?;
+        match pkt.first().copied() {
+            Some(SSH_MSG_SERVICE_ACCEPT) => break,
+            Some(2 | 3 | 4 | 7) => continue,
+            Some(80) => {
+                let mut gp = 1usize;
+                if let Ok(_rname) = read_ssh_str(&pkt, &mut gp) {
+                    if pkt.get(gp).copied().unwrap_or(0) != 0 {
+                        inner.write_all(&tx_gcm.seal_packet(&[82])?).await?;
+                        inner.flush().await?;
+                    }
+                }
+                continue;
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SSH userauth service rejected")),
+        }
     }
 
-    // 6. USERAUTH_REQUEST (password)
+    // 6. USERAUTH_REQUEST (`password` primary + automatic RFC 4256 `keyboard-interactive` PAM fallback)
     let mut auth_req = vec![SSH_MSG_USERAUTH_REQUEST];
     put_ssh_str(&mut auth_req, username.as_bytes());
     put_ssh_str(&mut auth_req, b"ssh-connection");
@@ -414,11 +473,66 @@ pub async fn establish_ssh_direct_tcpip(
     inner.flush().await?;
     auth_req.zeroize();
 
+    let mut tried_kbdint = false;
     loop {
         let pkt = read_encrypted_ssh_packet(&mut inner, &mut rx_gcm).await?;
         match pkt.first().copied() {
             Some(SSH_MSG_USERAUTH_SUCCESS) => break,
-            Some(51) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SSH authentication failed")),
+            Some(51) => {
+                // SSH_MSG_USERAUTH_FAILURE: check if PAM `keyboard-interactive` is offered
+                let mut fp = 1usize;
+                let methods = read_ssh_str(&pkt, &mut fp)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                if !tried_kbdint && methods.split(',').any(|m| m.trim() == "keyboard-interactive") {
+                    tried_kbdint = true;
+                    let mut ki_req = vec![SSH_MSG_USERAUTH_REQUEST];
+                    put_ssh_str(&mut ki_req, username.as_bytes());
+                    put_ssh_str(&mut ki_req, b"ssh-connection");
+                    put_ssh_str(&mut ki_req, b"keyboard-interactive");
+                    put_ssh_str(&mut ki_req, b"");
+                    put_ssh_str(&mut ki_req, b"");
+                    inner.write_all(&tx_gcm.seal_packet(&ki_req)?).await?;
+                    inner.flush().await?;
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("SSH authentication failed (methods: {methods})"),
+                ));
+            }
+            Some(60) => {
+                // SSH_MSG_USERAUTH_INFO_REQUEST (RFC 4256): [60 | name | instruction | lang | num_prompts(u32) | prompts...]
+                let mut ip = 1usize;
+                let _ = read_ssh_str(&pkt, &mut ip);
+                let _ = read_ssh_str(&pkt, &mut ip);
+                let _ = read_ssh_str(&pkt, &mut ip);
+                let num_prompts = if ip + 4 <= pkt.len() {
+                    u32::from_be_bytes(pkt[ip..ip + 4].try_into().unwrap()) as usize
+                } else {
+                    0
+                };
+                if num_prompts > 16 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "too many SSH kbdint prompts"));
+                }
+                let mut resp = vec![61u8]; // SSH_MSG_USERAUTH_INFO_RESPONSE
+                resp.extend_from_slice(&(num_prompts as u32).to_be_bytes());
+                for _ in 0..num_prompts {
+                    put_ssh_str(&mut resp, password.as_bytes());
+                }
+                inner.write_all(&tx_gcm.seal_packet(&resp)?).await?;
+                inner.flush().await?;
+                resp.zeroize();
+            }
+            Some(80) => {
+                let mut gp = 1usize;
+                if let Ok(_rname) = read_ssh_str(&pkt, &mut gp) {
+                    if pkt.get(gp).copied().unwrap_or(0) != 0 {
+                        inner.write_all(&tx_gcm.seal_packet(&[82])?).await?;
+                        inner.flush().await?;
+                    }
+                }
+            }
             _ => continue,
         }
     }
@@ -436,12 +550,30 @@ pub async fn establish_ssh_direct_tcpip(
     inner.write_all(&tx_gcm.seal_packet(&ch_open)?).await?;
     inner.flush().await?;
 
-    let remote_channel = loop {
+    let (remote_channel, peer_max_pkt) = loop {
         let pkt = read_encrypted_ssh_packet(&mut inner, &mut rx_gcm).await?;
-        if pkt.first() == Some(&SSH_MSG_CHANNEL_OPEN_CONFIRMATION) && pkt.len() >= 17 {
-            break u32::from_be_bytes(pkt[5..9].try_into().unwrap());
-        } else if pkt.first() == Some(&92) {
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "SSH direct-tcpip channel open failed"));
+        match pkt.first().copied() {
+            Some(SSH_MSG_CHANNEL_OPEN_CONFIRMATION) if pkt.len() >= 17 => {
+                let r_chan = u32::from_be_bytes(pkt[5..9].try_into().unwrap());
+                let max_p = u32::from_be_bytes(pkt[13..17].try_into().unwrap()) as usize;
+                break (r_chan, max_p.clamp(1024, 32000));
+            }
+            Some(92) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "SSH direct-tcpip channel open failed (AllowTcpForwarding disabled or target unreachable)",
+                ));
+            }
+            Some(80) => {
+                let mut gp = 1usize;
+                if let Ok(_rname) = read_ssh_str(&pkt, &mut gp) {
+                    if pkt.get(gp).copied().unwrap_or(0) != 0 {
+                        inner.write_all(&tx_gcm.seal_packet(&[82])?).await?;
+                        inner.flush().await?;
+                    }
+                }
+            }
+            _ => continue,
         }
     };
 
@@ -450,6 +582,7 @@ pub async fn establish_ssh_direct_tcpip(
         tx_gcm,
         rx_gcm,
         remote_channel,
+        peer_max_pkt,
         rx_raw: Vec::with_capacity(16384),
         rx_plain: Vec::new(),
         rx_pos: 0,
@@ -479,6 +612,7 @@ pub struct SshChannelStream {
     tx_gcm: SshAes256GcmState,
     rx_gcm: SshAes256GcmState,
     remote_channel: u32,
+    peer_max_pkt: usize,
     rx_raw: Vec<u8>,
     rx_plain: Vec<u8>,
     rx_pos: usize,
@@ -521,6 +655,26 @@ impl SshChannelStream {
                 SSH_MSG_CHANNEL_EOF | SSH_MSG_CHANNEL_CLOSE => {
                     self.eof = true;
                     produced = true;
+                }
+                80 => {
+                    // SSH_MSG_GLOBAL_REQUEST (e.g. OpenSSH `keepalive@openssh.com` with `want_reply = 1`)
+                    let mut gp = 1usize;
+                    if read_ssh_str(&pkt, &mut gp).is_ok() && pkt.get(gp).copied().unwrap_or(0) != 0 {
+                        if let Ok(frame) = self.tx_gcm.seal_packet(&[82]) {
+                            self.tx_buf.extend_from_slice(&frame);
+                        }
+                    }
+                }
+                98 if pkt.len() >= 6 => {
+                    // SSH_MSG_CHANNEL_REQUEST with `want_reply = 1` -> reply SSH_MSG_CHANNEL_FAILURE (100)
+                    let mut cp = 5usize;
+                    if read_ssh_str(&pkt, &mut cp).is_ok() && pkt.get(cp).copied().unwrap_or(0) != 0 {
+                        let mut fail = vec![100u8];
+                        fail.extend_from_slice(&self.remote_channel.to_be_bytes());
+                        if let Ok(frame) = self.tx_gcm.seal_packet(&fail) {
+                            self.tx_buf.extend_from_slice(&frame);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -594,7 +748,7 @@ impl AsyncWrite for SshChannelStream {
         if src.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = src.len().min(32000);
+        let take = src.len().min(self.peer_max_pkt);
         let mut msg = Vec::with_capacity(9 + take);
         msg.push(SSH_MSG_CHANNEL_DATA);
         msg.extend_from_slice(&self.remote_channel.to_be_bytes());

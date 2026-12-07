@@ -11,6 +11,7 @@ pub struct MonitorState {
     pub conn_search: String,
     pub log_filter: String,
     pub log_only_errors: bool,
+    pub log_auto_scroll: bool,
     pub theme_search: String,
     pub demo_conns: bool,
 }
@@ -21,6 +22,7 @@ impl Default for MonitorState {
             conn_search: String::new(),
             log_filter: String::new(),
             log_only_errors: false,
+            log_auto_scroll: true,
             theme_search: String::new(),
             demo_conns: false,
         }
@@ -35,6 +37,7 @@ pub enum ConnectionsEvent {
 
 pub enum LogsEvent {
     None,
+    ClearLogs,
     ExportLogs(String),
 }
 
@@ -113,16 +116,16 @@ pub fn render_connections_page(
 
     let q = st.conn_search.trim().to_ascii_lowercase();
     SurfaceCard::panel(p).show(ui, |ui| {
-        let total_w = (ui.available_width() - 16.0_f32).max(520.0_f32);
-        let w_id = (total_w * 0.06_f32).max(44.0_f32);
-        let w_in = (total_w * 0.09_f32).max(62.0_f32);
-        let w_proc = (total_w * 0.14_f32).max(88.0_f32);
-        let w_rule = (total_w * 0.16_f32).max(96.0_f32);
-        let w_out = (total_w * 0.15_f32).max(92.0_f32);
-        let w_bytes = (total_w * 0.12_f32).max(78.0_f32);
-        let w_act = 66.0_f32;
-        let used = w_id + w_in + w_proc + w_rule + w_out + w_bytes + w_act + 56.0_f32;
-        let w_dst = (total_w - used).max(120.0_f32);
+        let avail_w = (ui.available_width() - 12.0_f32).max(410.0_f32);
+        let w_id = (avail_w * 0.07_f32).max(36.0_f32);
+        let w_in = (avail_w * 0.09_f32).max(48.0_f32);
+        let w_proc = (avail_w * 0.13_f32).max(60.0_f32);
+        let w_rule = (avail_w * 0.16_f32).max(68.0_f32);
+        let w_out = (avail_w * 0.15_f32).max(66.0_f32);
+        let w_bytes = (avail_w * 0.11_f32).max(58.0_f32);
+        let w_act = 54.0_f32;
+        let used = w_id + w_in + w_proc + w_rule + w_out + w_bytes + w_act + 54.0_f32;
+        let w_dst = (avail_w - used).max(72.0_f32);
 
         ui.horizontal(|ui| {
             ui.add_sized([w_id, 20.0], egui::Label::new(RichText::new("会话").size(11.3).strong().color(p.text_secondary)));
@@ -256,57 +259,94 @@ pub fn render_logs_page(
     let mut export_clicked = false;
     let mut copy_clicked = false;
 
-    page_header(ui, "内核日志", "", p, |ui| {
-        ui.add_space(4.0_f32);
-        if ui.add(primary_button("导出日志", p)).clicked() {
-            export_clicked = true;
-        }
-        if ui.add(soft_button("复制日志", p.accent, p.is_light)).clicked() {
-            copy_clicked = true;
-        }
-        if ui.add(soft_button("清空", p.text_secondary, p.is_light)).clicked() {
-            clear_clicked = true;
-        }
-        let err_btn = egui::Button::new(
-            RichText::new("仅看错误")
-                .size(11.8_f32)
-                .strong()
-                .color(if st.log_only_errors { Color32::WHITE } else { p.danger }),
-        )
-        .fill(if st.log_only_errors { p.danger } else { p.danger.gamma_multiply(0.14_f32) })
-        .rounding(Rounding::same(7.0_f32));
-        if ui.add(err_btn).clicked() {
-            st.log_only_errors = !st.log_only_errors;
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut st.log_filter)
-                .hint_text("筛选关键字...")
-                .desired_width(175.0_f32),
-        );
-    });
+    let total_shown_hdr = raw_total_count.max(cache.logs.len());
+    page_header(
+        ui,
+        &format!("内核日志 ({total_shown_hdr})"),
+        "",
+        p,
+        |ui| {
+            ui.add_space(4.0_f32);
+            if ui.add(primary_button("导出日志", p)).clicked() {
+                export_clicked = true;
+            }
+            if ui.add(soft_button("复制日志", p.accent, p.is_light)).clicked() {
+                copy_clicked = true;
+            }
+            if ui.add(soft_button("清空", p.text_secondary, p.is_light)).clicked() {
+                clear_clicked = true;
+            }
+            let auto_btn = egui::Button::new(
+                RichText::new(if st.log_auto_scroll { "跟随底部" } else { "已锁定滚动" })
+                    .size(11.5_f32)
+                    .strong()
+                    .color(if st.log_auto_scroll { p.accent } else { p.text_secondary }),
+            )
+            .fill(if st.log_auto_scroll {
+                p.accent.gamma_multiply(0.15_f32)
+            } else {
+                p.muted_panel
+            })
+            .rounding(Rounding::same(7.0_f32));
+            if ui.add(auto_btn).clicked() {
+                st.log_auto_scroll = !st.log_auto_scroll;
+            }
+            let err_btn = egui::Button::new(
+                RichText::new("仅看错误")
+                    .size(11.8_f32)
+                    .strong()
+                    .color(if st.log_only_errors { Color32::WHITE } else { p.danger }),
+            )
+            .fill(if st.log_only_errors { p.danger } else { p.danger.gamma_multiply(0.14_f32) })
+            .rounding(Rounding::same(7.0_f32));
+            if ui.add(err_btn).clicked() {
+                st.log_only_errors = !st.log_only_errors;
+            }
+            let filter_w = (ui.available_width() - 90.0_f32).clamp(88.0_f32, 165.0_f32);
+            ui.add(
+                egui::TextEdit::singleline(&mut st.log_filter)
+                    .hint_text("筛选节点 / 模块 / 关键字...")
+                    .desired_width(filter_w),
+            );
+        },
+    );
 
     if clear_clicked {
-        cache.cleared_log_count = raw_total_count;
-        cache.logs.clear();
+        st.log_only_errors = false;
+        st.log_auto_scroll = true;
+        st.log_filter.clear();
+        ev = LogsEvent::ClearLogs;
     }
 
-    let q = st.log_filter.trim().to_ascii_lowercase();
+    let q = st.log_filter.trim().to_lowercase();
+    let matches_query = |entry: &crate::state::ParsedLogEntry| -> bool {
+        if st.log_only_errors && entry.level != LogLevel::Error {
+            return false;
+        }
+        if q.is_empty() {
+            return true;
+        }
+        entry.message.to_lowercase().contains(&q)
+            || entry.category.to_lowercase().contains(&q)
+            || entry.time_hms.to_lowercase().contains(&q)
+    };
+
     if export_clicked || copy_clicked {
-        let mut buf = String::with_capacity(cache.logs.len() * 80 + 128);
+        let mut buf = String::with_capacity(cache.logs.len() * 96 + 128);
         buf.push_str("# Hajimi Desktop v0.9.4 Kernel Logs Export\n");
         for entry in &cache.logs {
-            if st.log_only_errors && entry.level != LogLevel::Error {
-                continue;
-            }
-            if !q.is_empty() && !entry.message.to_ascii_lowercase().contains(&q) {
+            if !matches_query(entry) {
                 continue;
             }
             let lvl = match entry.level {
                 LogLevel::Error => "ERROR",
-                LogLevel::Warn => "WARN ",
-                LogLevel::Info => "INFO ",
+                LogLevel::Warn => "WARN",
+                LogLevel::Info => "INFO",
             };
-            buf.push_str(&format!("[{}] [{}] {}\n", entry.time_hms, lvl.trim(), entry.message));
+            buf.push_str(&format!(
+                "[{}] [{}] [{}] {}\n",
+                entry.time_hms, lvl, entry.category, entry.message
+            ));
         }
         if copy_clicked {
             ui.ctx().copy_text(buf);
@@ -318,16 +358,15 @@ pub fn render_logs_page(
     ui.add_space(10.0_f32);
 
     SurfaceCard::panel(p).show(ui, |ui| {
+        // Epoch-keyed ScrollArea guarantees scroll offset resets cleanly to 0 on every `清空` click!
         egui::ScrollArea::vertical()
+            .id_salt(("hajimi_kernel_logs_scroll", cache.log_clear_epoch))
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            .stick_to_bottom(st.log_auto_scroll)
             .show(ui, |ui| {
                 let mut shown = 0usize;
                 for entry in &cache.logs {
-                    if st.log_only_errors && entry.level != LogLevel::Error {
-                        continue;
-                    }
-                    if !q.is_empty() && !entry.message.to_ascii_lowercase().contains(&q) {
+                    if !matches_query(entry) {
                         continue;
                     }
                     shown += 1;
@@ -346,13 +385,20 @@ pub fn render_logs_page(
                         .inner_margin(Margin::symmetric(8.0_f32, 4.0_f32))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&entry.time_hms).size(11.2_f32).monospace().color(p.text_muted));
+                                ui.label(RichText::new(&entry.time_hms).size(11.0_f32).monospace().color(p.text_muted));
                                 egui::Frame::none()
                                     .fill(lvl_col.gamma_multiply(0.16_f32))
                                     .rounding(Rounding::same(4.0_f32))
-                                    .inner_margin(Margin::symmetric(5.5_f32, 1.0_f32))
+                                    .inner_margin(Margin::symmetric(5.0_f32, 1.0_f32))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(lvl_txt).size(10.2_f32).monospace().strong().color(lvl_col));
+                                        ui.label(RichText::new(lvl_txt).size(10.0_f32).monospace().strong().color(lvl_col));
+                                    });
+                                egui::Frame::none()
+                                    .fill(p.upload.gamma_multiply(0.13_f32))
+                                    .rounding(Rounding::same(4.0_f32))
+                                    .inner_margin(Margin::symmetric(4.5_f32, 1.0_f32))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(&entry.category).size(9.8_f32).monospace().color(p.upload));
                                     });
                                 ui.add(
                                     egui::Label::new(
@@ -374,7 +420,12 @@ pub fn render_logs_page(
                 if shown == 0 {
                     ui.add_space(32.0_f32);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("暂无匹配的内核日志记录").size(13.0_f32).color(p.text_muted));
+                        let empty_hint = if cache.logs.is_empty() {
+                            "日志缓冲区已就绪，新的代理连接、测速与路由事件将实时显示"
+                        } else {
+                            "暂无匹配当前筛选条件的内核日志记录"
+                        };
+                        ui.label(RichText::new(empty_hint).size(13.0_f32).color(p.text_muted));
                     });
                     ui.add_space(32.0_f32);
                 }
@@ -402,35 +453,78 @@ pub fn render_diagnostics_page(
 
     ui.add_space(12.0_f32);
 
-    ui.columns(3, |cols| {
-        for (i, (title, ok, detail)) in [
-            ("虚拟网卡驱动", readiness.driver_ready, &readiness.driver_detail),
-            ("系统路由权限", readiness.privilege_ready, &readiness.privilege_detail),
-            ("物理出口防环路", readiness.egress_ready, &readiness.egress_detail),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            SurfaceCard::panel(p).show(&mut cols[i], |ui| {
-                ui.set_min_height(96.0_f32);
+    let diag_items = [
+        ("虚拟网卡驱动", readiness.driver_ready, &readiness.driver_detail),
+        ("系统路由权限", readiness.privilege_ready, &readiness.privilege_detail),
+        ("物理出口防环路", readiness.egress_ready, &readiness.egress_detail),
+    ];
+    if ui.available_width() < 560.0_f32 {
+        for (idx, (title, ok, detail)) in diag_items.into_iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(8.0_f32);
+            }
+            SurfaceCard::panel(p).show(ui, |ui| {
                 let col = if ok { p.success } else { p.warning };
                 ui.horizontal(|ui| {
                     let dot = ui.allocate_exact_size(Vec2::splat(9.0_f32), Sense::hover()).0;
                     ui.painter().circle_filled(dot.center(), 4.2_f32, col);
                     ui.label(RichText::new(title).size(13.5_f32).strong().color(p.text_primary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::none()
+                            .fill(col.gamma_multiply(0.14_f32))
+                            .rounding(Rounding::same(5.0_f32))
+                            .inner_margin(Margin::symmetric(6.5_f32, 1.5_f32))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(if ok { "已就绪" } else { "待配置" })
+                                        .size(10.8_f32)
+                                        .strong()
+                                        .color(col),
+                                );
+                            });
+                    });
                 });
-                ui.add_space(6.0_f32);
-                ui.label(
-                    RichText::new(if ok { "状态：已就绪" } else { "状态：待配置" })
-                        .size(12.0_f32)
-                        .strong()
-                        .color(col),
+                ui.add_space(5.0_f32);
+                ui.add(
+                    egui::Label::new(RichText::new(detail).size(11.6_f32).color(p.text_secondary))
+                        .truncate(),
                 );
-                ui.add_space(3.0_f32);
-                ui.label(RichText::new(detail).size(11.3_f32).color(p.text_secondary));
             });
         }
-    });
+    } else {
+        ui.columns(3, |cols| {
+            for (i, (title, ok, detail)) in diag_items.into_iter().enumerate() {
+                SurfaceCard::panel(p).show(&mut cols[i], |ui| {
+                    ui.set_min_height(64.0_f32);
+                    let col = if ok { p.success } else { p.warning };
+                    ui.horizontal(|ui| {
+                        let dot = ui.allocate_exact_size(Vec2::splat(9.0_f32), Sense::hover()).0;
+                        ui.painter().circle_filled(dot.center(), 4.2_f32, col);
+                        ui.label(RichText::new(title).size(13.5_f32).strong().color(p.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::Frame::none()
+                                .fill(col.gamma_multiply(0.14_f32))
+                                .rounding(Rounding::same(5.0_f32))
+                                .inner_margin(Margin::symmetric(6.5_f32, 1.5_f32))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(if ok { "已就绪" } else { "待配置" })
+                                            .size(10.8_f32)
+                                            .strong()
+                                            .color(col),
+                                    );
+                                });
+                        });
+                    });
+                    ui.add_space(8.0_f32);
+                    ui.add(
+                        egui::Label::new(RichText::new(detail).size(11.8_f32).color(p.text_secondary))
+                            .truncate(),
+                    );
+                });
+            }
+        });
+    }
 
     ui.add_space(12.0_f32);
 
@@ -446,15 +540,25 @@ pub fn render_diagnostics_page(
         for (k, v) in [
             ("物理出口地址", egress_ip.to_string()),
             ("网络切换纪元 (Epoch)", format!("#{epoch}")),
-            ("双栈 TUN 缓冲水位", "IPv4+IPv6 双栈 · 256 KiB 环形窗口 · 512 KiB 背压流控".to_string()),
+            ("双栈 TUN 缓冲", "IPv4 / IPv6 双栈 · 256 KiB 环形窗口".to_string()),
         ] {
             SurfaceCard::compact(p, true).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(k).size(12.2_f32).color(p.text_secondary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(v).size(11.8_f32).monospace().strong().color(p.accent));
+                if ui.available_width() < 520.0_f32 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{k}:")).size(12.0_f32).color(p.text_secondary));
+                        ui.label(RichText::new(v).size(11.6_f32).monospace().strong().color(p.accent));
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(k).size(12.2_f32).color(p.text_secondary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(v).size(11.8_f32).monospace().strong().color(p.accent))
+                                    .truncate(),
+                            );
+                        });
+                    });
+                }
             });
             ui.add_space(5.0_f32);
         }
@@ -495,31 +599,46 @@ pub fn render_themes_page(
 
     ui.add_space(12.0_f32);
 
-    let q = st.theme_search.trim().to_ascii_lowercase();
+    let q = st.theme_search.trim().to_lowercase();
+    let filtered: Vec<usize> = tm
+        .themes
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            q.is_empty()
+                || t.name.to_lowercase().contains(&q)
+                || t.english_name.to_lowercase().contains(&q)
+                || t.code.to_lowercase().contains(&q)
+                || t.category.to_lowercase().contains(&q)
+                || t.layout_style.to_lowercase().contains(&q)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
     let mut picked: Option<usize> = None;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let avail_w = ui.available_width();
-            let cols_n = if avail_w >= 880.0 { 3usize } else { 2usize };
-            let gap = 10.0_f32;
-            let card_w = ((avail_w - gap * ((cols_n - 1) as f32) - 4.0_f32) / (cols_n as f32)).max(210.0_f32);
+            // Reserve scrollbar gutter so right-hand cards never clip or overflow across L1/L2/L3 layouts
+            let total_w = (ui.available_width() - 12.0_f32).max(260.0_f32);
+            ui.set_max_width(total_w);
+            let cols_n = if total_w >= 920.0_f32 {
+                3usize
+            } else if total_w >= 540.0_f32 {
+                2usize
+            } else {
+                1usize
+            };
 
-            egui::Grid::new("hajimi_theme_studio_grid")
-                .spacing(Vec2::new(gap, gap))
-                .show(ui, |ui| {
-                    let mut shown = 0usize;
-                    for (idx, t) in tm.themes.iter().enumerate() {
-                        if !q.is_empty()
-                            && !t.name.to_ascii_lowercase().contains(&q)
-                            && !t.english_name.to_ascii_lowercase().contains(&q)
-                            && !t.code.to_ascii_lowercase().contains(&q)
-                            && !t.category.to_ascii_lowercase().contains(&q)
-                            && !t.layout_style.to_ascii_lowercase().contains(&q)
-                        {
-                            continue;
-                        }
+            for (row_idx, chunk) in filtered.chunks(cols_n).enumerate() {
+                if row_idx > 0 {
+                    ui.add_space(9.0_f32);
+                }
+                ui.columns(cols_n, |cols| {
+                    for (c_i, &idx) in chunk.iter().enumerate() {
+                        let col_ui = &mut cols[c_i];
+                        let t = &tm.themes[idx];
                         let is_active = idx == tm.active_idx;
                         let sw_bg = parse_hex_color(&t.panel_hex, Color32::from_rgb(19, 28, 46));
                         let sw_acc = parse_hex_color(&t.accent_hex, Color32::from_rgb(45, 212, 191));
@@ -527,61 +646,83 @@ pub fn render_themes_page(
                         let sw_ind = parse_hex_color(&t.indigo_accent_hex, Color32::from_rgb(129, 140, 248));
                         let sw_txt = parse_hex_color(&t.text_primary_hex, Color32::WHITE);
                         let sw_sub = parse_hex_color(&t.text_secondary_hex, Color32::GRAY);
-                        let sw_rad = t.card_corner_radius.clamp(6.0_f32, 18.0_f32);
+                        let sw_rad = t.card_corner_radius.clamp(6.0_f32, 16.0_f32);
+
+                        let col_w = col_ui.available_width().max(160.0_f32);
+                        col_ui.set_max_width(col_w);
+                        let inner_w = (col_w - 26.0_f32).max(120.0_f32);
 
                         let inner = egui::Frame::none()
                             .fill(sw_bg)
                             .rounding(Rounding::same(sw_rad))
                             .stroke(Stroke::new(
                                 if is_active { 2.0_f32 } else { 1.0_f32 },
-                                if is_active { sw_acc } else { sw_sub.gamma_multiply(0.28_f32) },
+                                if is_active { sw_acc } else { sw_sub.gamma_multiply(0.30_f32) },
                             ))
-                            .inner_margin(Margin::symmetric(13.0_f32, 11.0_f32))
-                            .show(ui, |ui| {
-                                ui.set_min_width(card_w - 28.0_f32);
-                                ui.set_max_width(card_w - 28.0_f32);
+                            .inner_margin(Margin::symmetric(12.0_f32, 10.0_f32))
+                            .show(col_ui, |ui| {
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
                                 ui.horizontal(|ui| {
+                                    ui.set_max_width(inner_w);
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
                                     for dot_c in [sw_acc, sw_up, sw_ind] {
-                                        let c_rect = ui.allocate_exact_size(Vec2::splat(10.0_f32), Sense::hover()).0;
-                                        ui.painter().circle_filled(c_rect.center(), 4.6_f32, dot_c);
+                                        let c_rect = ui.allocate_exact_size(Vec2::splat(9.5_f32), Sense::hover()).0;
+                                        ui.painter().circle_filled(c_rect.center(), 4.3_f32, dot_c);
                                     }
-                                    ui.label(RichText::new(&t.code).size(11.2_f32).monospace().strong().color(sw_acc));
+                                    ui.label(RichText::new(&t.code).size(11.0_f32).monospace().strong().color(sw_acc));
+                                    let title_txt = if t.english_name.is_empty() || t.name.contains(&t.english_name) {
+                                        t.name.clone()
+                                    } else {
+                                        format!("{} · {}", t.name, t.english_name)
+                                    };
                                     ui.add(
-                                        egui::Label::new(RichText::new(&t.name).size(12.8_f32).strong().color(sw_txt)).truncate(),
+                                        egui::Label::new(RichText::new(title_txt).size(12.3_f32).strong().color(sw_txt))
+                                            .truncate(),
                                     );
                                 });
-                                ui.add_space(4.0_f32);
+                                ui.add_space(5.0_f32);
                                 ui.horizontal(|ui| {
+                                    ui.set_max_width(inner_w);
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
                                     egui::Frame::none()
                                         .fill(sw_acc.gamma_multiply(0.15_f32))
                                         .rounding(Rounding::same(4.0_f32))
-                                        .inner_margin(Margin::symmetric(5.0_f32, 1.0_f32))
+                                        .inner_margin(Margin::symmetric(5.0_f32, 1.5_f32))
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new(&t.layout_style).size(9.6_f32).monospace().color(sw_acc));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&t.layout_style).size(9.5_f32).monospace().color(sw_acc),
+                                                )
+                                                .truncate(),
+                                            );
                                         });
                                     ui.add(
-                                        egui::Label::new(RichText::new(&t.category).size(10.8_f32).color(sw_sub)).truncate(),
+                                        egui::Label::new(RichText::new(&t.category).size(10.6_f32).color(sw_sub))
+                                            .truncate(),
                                     );
                                 });
                             });
 
-                        let r = ui.interact(
+                        let r = col_ui.interact(
                             inner.response.rect,
-                            ui.make_persistent_id(("theme_card", idx)),
+                            col_ui.make_persistent_id(("theme_card", idx)),
                             Sense::click(),
                         );
                         if r.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            col_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            col_ui.painter().rect_stroke(
+                                inner.response.rect,
+                                Rounding::same(sw_rad),
+                                Stroke::new(1.2_f32, sw_acc.gamma_multiply(0.55_f32)),
+                            );
                         }
                         if r.clicked() {
                             picked = Some(idx);
                         }
-                        shown += 1;
-                        if shown % cols_n == 0 {
-                            ui.end_row();
-                        }
                     }
                 });
+            }
         });
 
     if let Some(idx) = picked {

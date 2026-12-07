@@ -1,7 +1,7 @@
 //! Cross-Platform Native OS Integration (`v0.9.4`):
 //! - Native Open/Save File Dialogs (`GetOpenFileNameW` / `GetSaveFileNameW` on Windows, `osascript` on macOS, `zenity`/`kdialog` on Linux)
-//! - System HTTP/HTTPS Proxy Configuration (`HKCU\...\Internet Settings`, `networksetup`, `gsettings`)
-//! - Bundled WHQL `wintun.dll` Offline Extraction & UAC `ShellExecuteW("runas")` One-Click Elevation
+//! - System HTTP/HTTPS Proxy Configuration (`HKCU\...\Internet Settings`, `networksetup`, `gsettings`/`kwriteconfig`)
+//! - Bundled WHQL `wintun.dll` Offline Extraction & Three-Platform One-Click Elevation (`ShellExecuteW("runas")` / `pkexec` / `osascript`)
 
 use hajimi_core::RuntimeEngine;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,35 @@ use std::sync::Arc;
 use std::{env, fs};
 
 #[cfg(all(windows, feature = "embed-win-bundle"))]
-const EMBEDDED_DAEMON_EXE: &[u8] = include_bytes!("../../daemon/assets/windows/wintun.dll");
-#[cfg(all(windows, feature = "embed-win-bundle"))]
 const ACTUAL_DAEMON_EXE: &[u8] = include_bytes!(env!("HAJIMI_WIN_DAEMON_EXE"));
 
 #[cfg(windows)]
 const EMBEDDED_WINTUN_DLL: &[u8] = include_bytes!("../../daemon/assets/windows/wintun.dll");
+
+/// Platform-native primary shortcut modifier prefix:
+/// - macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`): `"⌘ "`
+/// - Windows & Linux: `"Ctrl+"`
+#[cfg(target_os = "macos")]
+pub const SHORTCUT_MOD_PREFIX: &str = "⌘ ";
+#[cfg(not(target_os = "macos"))]
+pub const SHORTCUT_MOD_PREFIX: &str = "Ctrl+";
+
+#[inline]
+pub fn shortcut_label(key: &str) -> String {
+    format!("{SHORTCUT_MOD_PREFIX}{key}")
+}
+
+#[inline]
+pub fn is_primary_shortcut_mod(m: &eframe::egui::Modifiers) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        m.mac_cmd || m.command
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        m.ctrl || m.command
+    }
+}
 
 pub fn app_data_dir() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
@@ -142,7 +165,6 @@ pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
         n_max_file_title: 0,
         lpstr_initial_dir: null(),
         lpstr_title: title_w.as_ptr(),
-        // OFN_OVERWRITEPROMPT (0x2) | OFN_PATHMUSTEXIST (0x800) | OFN_NOCHANGEDIR (0x8)
         flags: 0x0000_0002 | 0x0000_0800 | 0x0000_0008,
         n_file_offset: 0,
         n_file_extension: 0,
@@ -250,7 +272,6 @@ pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
                 return Some(PathBuf::from(s));
             }
         } else if out.status.code() == Some(1) {
-            // User explicitly cancelled zenity dialog
             return None;
         }
     }
@@ -269,7 +290,6 @@ pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
         }
     }
 
-    // Fallback when neither zenity nor kdialog is installed on Linux
     let dir = env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Downloads"))
         .filter(|d| d.exists())
@@ -302,9 +322,13 @@ pub fn extract_bundled_windows_binaries(data_dir: &Path) {
     }
     #[cfg(all(windows, feature = "embed-win-bundle"))]
     {
-        let _ = EMBEDDED_DAEMON_EXE;
         let daemon_dst = data_dir.join("hajimi-daemon.exe");
-        let _ = fs::write(&daemon_dst, ACTUAL_DAEMON_EXE);
+        let needs_daemon = fs::metadata(&daemon_dst)
+            .map(|m| m.len() != (ACTUAL_DAEMON_EXE.len() as u64))
+            .unwrap_or(true);
+        if needs_daemon {
+            let _ = fs::write(&daemon_dst, ACTUAL_DAEMON_EXE);
+        }
     }
     #[cfg(not(windows))]
     {
@@ -314,28 +338,87 @@ pub fn extract_bundled_windows_binaries(data_dir: &Path) {
 
 pub fn try_activate_tun(engine: &Arc<RuntimeEngine>, data_dir: &Path) -> Result<String, String> {
     #[cfg(windows)]
-    {
-        extract_bundled_windows_binaries(data_dir);
-        return engine.start_tun_native(data_dir);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = engine;
-        let _ = data_dir;
-        let sock = if cfg!(target_os = "macos") {
-            "/var/run/hajimi-helper.sock"
-        } else {
-            "/run/hajimi/helper.sock"
-        };
-        if !Path::new(sock).exists() {
-            return Err(format!("特权守护服务尚未运行 ({sock})，请点击下方按钮一键授权安装"));
-        }
-        Ok("已通过 Unix 特权守护服务激活 TUN 虚拟网卡".to_string())
-    }
+    extract_bundled_windows_binaries(data_dir);
+    engine.start_tun_native(data_dir)
 }
 
 pub fn deactivate_tun(engine: &Arc<RuntimeEngine>) {
     engine.stop_tun_native();
+}
+
+#[cfg(not(windows))]
+fn locate_unix_daemon_binary(data_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("hajimi-daemon"));
+        }
+    }
+    candidates.push(data_dir.join("hajimi-daemon"));
+    candidates.push(PathBuf::from("/usr/bin/hajimi-daemon"));
+    candidates.push(PathBuf::from("/usr/local/bin/hajimi-daemon"));
+    candidates.push(PathBuf::from("/usr/lib/hajimi-desktop/hajimi-daemon"));
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from("/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper"));
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(not(windows))]
+pub fn install_and_start_unix_service_blocking(data_dir: &Path) -> Result<(), String> {
+    let Some(daemon_bin) = locate_unix_daemon_binary(data_dir) else {
+        return Err("未找到同目录或系统路径下的 hajimi-daemon 守护程序".to_string());
+    };
+    let bin_str = daemon_bin.to_string_lossy().into_owned();
+
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = bin_str.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "do shell script \"\\\"{escaped}\\\" --install-service\" with administrator privileges"
+        );
+        let out = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("调用 macOS 管理员授权弹窗失败: {e}"))?;
+        if !out.status.success() {
+            let err_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err_s.is_empty() {
+                "已取消或未通过 macOS 管理员密码验证".to_string()
+            } else {
+                format!("macOS 特权助手安装未完成: {err_s}")
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("pkexec")
+            .args([&bin_str, "--install-service"])
+            .output()
+            .map_err(|e| format!("调用 Polkit pkexec 授权弹窗失败 ({e})，也可直接使用 sudo 运行程序"))?;
+        if !out.status.success() {
+            let err_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err_s.is_empty() {
+                "已取消或未通过 Polkit 管理员授权".to_string()
+            } else {
+                format!("守护服务安装失败: {err_s}")
+            });
+        }
+    }
+
+    let sock = if cfg!(target_os = "macos") {
+        "/var/run/hajimi-helper.sock"
+    } else {
+        "/run/hajimi/helper.sock"
+    };
+    for _ in 0..30 {
+        if Path::new(sock).exists() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 pub fn relaunch_self_elevated_for_tun(data_dir: &Path) -> bool {
@@ -371,7 +454,7 @@ pub fn relaunch_self_elevated_for_tun(data_dir: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        install_privilege_service_elevated(data_dir);
+        let _ = data_dir;
         false
     }
 }
@@ -467,21 +550,39 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
     let p_str = http_port.to_string();
     #[cfg(target_os = "macos")]
     {
+        let services: Vec<String> = std::process::Command::new("/usr/sbin/networksetup")
+            .arg("-listallnetworkservices")
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .skip(1)
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('*'))
+                    .map(String::from)
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["Wi-Fi".to_string()]);
+
         let state = if enabled { "on" } else { "off" };
-        if enabled {
-            let _ = std::process::Command::new("networksetup")
-                .args(["-setwebproxy", "Wi-Fi", "127.0.0.1", &p_str])
+        for svc in &services {
+            if enabled {
+                let _ = std::process::Command::new("/usr/sbin/networksetup")
+                    .args(["-setwebproxy", svc, "127.0.0.1", &p_str])
+                    .status();
+                let _ = std::process::Command::new("/usr/sbin/networksetup")
+                    .args(["-setsecurewebproxy", svc, "127.0.0.1", &p_str])
+                    .status();
+            }
+            let _ = std::process::Command::new("/usr/sbin/networksetup")
+                .args(["-setwebproxystate", svc, state])
                 .status();
-            let _ = std::process::Command::new("networksetup")
-                .args(["-setsecurewebproxy", "Wi-Fi", "127.0.0.1", &p_str])
+            let _ = std::process::Command::new("/usr/sbin/networksetup")
+                .args(["-setsecurewebproxystate", svc, state])
                 .status();
         }
-        let _ = std::process::Command::new("networksetup")
-            .args(["-setwebproxystate", "Wi-Fi", state])
-            .status();
-        let _ = std::process::Command::new("networksetup")
-            .args(["-setsecurewebproxystate", "Wi-Fi", state])
-            .status();
     }
     #[cfg(target_os = "linux")]
     {
@@ -489,12 +590,15 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
             let _ = std::process::Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "mode", "manual"])
                 .status();
-            let _ = std::process::Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"])
-                .status();
-            let _ = std::process::Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy.http", "port", &p_str])
-                .status();
+            for proto in ["http", "https"] {
+                let schema = format!("org.gnome.system.proxy.{proto}");
+                let _ = std::process::Command::new("gsettings")
+                    .args(["set", &schema, "host", "127.0.0.1"])
+                    .status();
+                let _ = std::process::Command::new("gsettings")
+                    .args(["set", &schema, "port", &p_str])
+                    .status();
+            }
         } else {
             let _ = std::process::Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "mode", "none"])
@@ -539,45 +643,43 @@ pub fn set_os_autostart(enabled: bool) {
 }
 
 #[cfg(not(windows))]
-pub fn set_os_autostart(_enabled: bool) {}
-
-#[cfg(windows)]
-#[allow(dead_code)]
-pub fn install_privilege_service_elevated(data_dir: &Path) {
-    use std::ffi::c_void;
-    use std::ptr::null_mut;
-
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> isize;
-    }
-    extract_bundled_windows_binaries(data_dir);
-    let daemon_exe = data_dir.join("hajimi-daemon.exe");
-    if daemon_exe.exists() {
-        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-        let op = wide("runas");
-        let file = wide(&daemon_exe.to_string_lossy());
-        let params = wide("--install-service");
-        let cwd = wide(&data_dir.to_string_lossy());
-        unsafe {
-            let _ = ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), params.as_ptr(), cwd.as_ptr(), 0);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn install_privilege_service_elevated(_data_dir: &Path) {
+pub fn set_os_autostart(enabled: bool) {
+    let Ok(exe) = env::current_exe() else { return };
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("pkexec")
-            .args(["/usr/lib/hajimi-desktop/hajimi-daemon", "--install-service"])
-            .spawn();
+        let cfg_home = env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
+            let h = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            format!("{h}/.config")
+        });
+        let desktop_file = PathBuf::from(cfg_home).join("autostart/hajimi-desktop.desktop");
+        if enabled {
+            if let Some(parent) = desktop_file.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let body = format!(
+                "[Desktop Entry]\nType=Application\nName=Hajimi Desktop\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+                exe.display()
+            );
+            let _ = fs::write(&desktop_file, body);
+        } else if desktop_file.exists() {
+            let _ = fs::remove_file(&desktop_file);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var("HOME").unwrap_or_else(|_| "/Users/Shared".to_string());
+        let plist_path = PathBuf::from(home).join("Library/LaunchAgents/com.yz9999.hajimi.desktop.plist");
+        if enabled {
+            if let Some(parent) = plist_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.yz9999.hajimi.desktop</string>\n  <key>ProgramArguments</key><array><string>{}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n",
+                exe.display()
+            );
+            let _ = fs::write(&plist_path, plist);
+        } else if plist_path.exists() {
+            let _ = fs::remove_file(&plist_path);
+        }
     }
 }

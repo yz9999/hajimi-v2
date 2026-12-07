@@ -62,6 +62,27 @@ pub fn is_dns_tun_active() -> bool {
     DNS_TUN_ACTIVE.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "macos")]
+fn bind_dns_socket_macos(sock: &Socket, is_ipv6: bool, is_loopback: bool) {
+    use std::os::fd::AsRawFd;
+    let idx = get_dns_windows_outbound_ifindex();
+    if idx == 0 || is_loopback {
+        return;
+    }
+    unsafe {
+        let raw = sock.as_raw_fd();
+        let idx_val: libc::c_uint = idx;
+        let (lvl, opt) = if !is_ipv6 { (0, 25) } else { (41, 125) };
+        let _ = libc::setsockopt(
+            raw,
+            lvl,
+            opt,
+            &idx_val as *const libc::c_uint as *const libc::c_void,
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        );
+    }
+}
+
 #[cfg(windows)]
 fn bind_dns_socket_windows(sock: &Socket, is_ipv6: bool, is_loopback: bool) {
     use std::os::windows::io::AsRawSocket;
@@ -112,7 +133,9 @@ fn bind_protected_dns_std_udp(is_ipv6: bool, is_loopback: bool) -> io::Result<st
     }
     #[cfg(windows)]
     bind_dns_socket_windows(&sock, is_ipv6, is_loopback);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    bind_dns_socket_macos(&sock, is_ipv6, is_loopback);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let _ = is_loopback;
     Ok(sock.into())
 }
@@ -127,20 +150,30 @@ async fn dial_protected_dns_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     if !is_loopback {
         let _ = sock.set_mark(DNS_LINUX_SO_MARK);
     }
-    #[cfg(windows)]
     if !is_loopback {
-        let bind_sa: SocketAddr = if addr.is_ipv6() {
-            "[::]:0".parse().unwrap()
-        } else if let Some(v4) = get_dns_windows_outbound_ipv4() {
-            SocketAddr::new(IpAddr::V4(v4), 0)
-        } else {
-            "0.0.0.0:0".parse().unwrap()
-        };
-        let _ = sock.bind(&bind_sa.into());
-        bind_dns_socket_windows(&sock, addr.is_ipv6(), false);
+        #[cfg(windows)]
+        {
+            let bind_sa: SocketAddr = if addr.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else if let Some(v4) = get_dns_windows_outbound_ipv4() {
+                SocketAddr::new(IpAddr::V4(v4), 0)
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let _ = sock.bind(&bind_sa.into());
+            bind_dns_socket_windows(&sock, addr.is_ipv6(), false);
+        }
+        #[cfg(not(windows))]
+        {
+            if !addr.is_ipv6() {
+                if let Some(v4) = get_dns_windows_outbound_ipv4() {
+                    let _ = sock.bind(&SocketAddr::new(IpAddr::V4(v4), 0).into());
+                }
+            }
+            #[cfg(target_os = "macos")]
+            bind_dns_socket_macos(&sock, addr.is_ipv6(), false);
+        }
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = is_loopback;
 
     match sock.connect(&addr.into()) {
         Ok(()) => {}

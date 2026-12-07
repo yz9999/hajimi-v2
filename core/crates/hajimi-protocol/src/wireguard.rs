@@ -1,13 +1,12 @@
 //! Pure-Rust WireGuard (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`) Multiplexed Dual-Stack Tunnel.
-//! Upgrades v0.8.0 single-stream WG to a production-grade shared peer engine:
-//! - Shared `WireGuardPeerHandle` pool per `(endpoint, static_key)` so concurrent TCP/UDP flows never
-//!   clobber the server's peer keypair with duplicate `Noise_IKpsk2` initiations
-//! - Full IPv4 + IPv6 (`self-ip` & `self-ip-v6`) target support via `smoltcp` dual-stack routes
-//! - Seamless 150s soft rekeying (`REKEY_AFTER_TIME_SECS = 150`) preventing 180s `REJECT_AFTER_TIME` drops
-//! - Native L3+L4 `WireGuardUdpSession` (`AsyncUdpSession`) for DNS/QUIC over WireGuard
-//! - `iface.poll_delay()` event-driven sleep (zero 15ms idle CPU wakeups)
+//! Production-grade shared peer engine powered 100% by standard `smoltcp` (`TcpSocket` + `UdpSocket`):
+//! - Per-peer Singleflight Handshake Lock (`WG_DIAL_LOCKS`) + Shared `WireGuardPeerHandle` pool so concurrent
+//!   TCP/UDP bursts never trigger server anti-flood drops or clobber peer keypairs
+//! - Strictly monotonic RFC-compliant 12-byte `TAI64N` (`nanos < 1_000_000_000`) preventing replay rejections on Windows
+//! - Full IPv4 + IPv6 (`self-ip` & `self-ip-v6`) TCP and UDP sockets via standard `smoltcp::iface::Interface`
+//! - Seamless 150s soft rekeying (`REKEY_AFTER_TIME_SECS = 150`) + 25s persistent keepalive (`Type-4` empty frame)
 
-use crate::carriers::{dial_protected_udp, BoxedByteStream};
+use crate::carriers::{dial_protected_udp_for_peer, BoxedByteStream};
 use crate::connector::ProxyTargetAddr;
 use crate::udp_relay::AsyncUdpSession;
 use base64::Engine;
@@ -20,18 +19,22 @@ use rand::Rng;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
+use smoltcp::socket::udp::{
+    PacketBuffer as UdpSocketBuffer, PacketMetadata as UdpPacketMetadata, Socket as SmolUdpSocket,
+    UdpMetadata,
+};
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 use zeroize::Zeroize;
@@ -41,6 +44,7 @@ const WG_IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 const WG_LABEL_MAC1: &[u8] = b"mac1----";
 const REKEY_AFTER_TIME_SECS: u64 = 150;
 const REJECT_AFTER_TIME_SECS: u64 = 180;
+const PERSISTENT_KEEPALIVE_SECS: u64 = 25;
 
 type HmacBlake2s = SimpleHmac<Blake2s256>;
 type Blake2sMac128 = Blake2sMac<blake2::digest::consts::U16>;
@@ -88,13 +92,65 @@ fn wg_nonce(counter: u64) -> [u8; 12] {
     n
 }
 
+/// Strictly monotonic TAI64N generator: packs `(unix_secs << 30) | subsec_nanos` into `AtomicU64`
+/// so consecutive handshakes within the same Windows 15.6ms/100ns clock tick NEVER produce equal timestamps.
+static LAST_TAI64N_PACKED: AtomicU64 = AtomicU64::new(0);
+
 fn tai64n_now() -> [u8; 12] {
     let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let tai_secs = 0x4000_0000_0000_000au64.wrapping_add(d.as_secs());
+    let raw_secs = d.as_secs() & 0x0000_0003_ffff_ffff;
+    // WireGuard whitepaper §5.1 / Linux kernel `timestamp_init` masks lower bits to ~10ms/1us granularity or raw ns;
+    // keep valid `0..999_999_999` range while strictly advancing by >= 1024ns per initiation.
+    let raw_ns = d.subsec_nanos().min(999_999_999) as u64;
+    let candidate = (raw_secs << 30) | raw_ns;
+
+    let chosen = loop {
+        let prev = LAST_TAI64N_PACKED.load(Ordering::Acquire);
+        let next = if candidate > prev {
+            candidate
+        } else {
+            let prev_s = prev >> 30;
+            let prev_ns = prev & 0x3fff_ffff;
+            if prev_ns + 1024 < 1_000_000_000 {
+                (prev_s << 30) | (prev_ns + 1024)
+            } else {
+                ((prev_s + 1) << 30) | ((prev_ns + 1024) - 1_000_000_000)
+            }
+        };
+        if LAST_TAI64N_PACKED
+            .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break next;
+        }
+    };
+
+    let final_secs = (d.as_secs() & !0x0000_0003_ffff_ffff) | (chosen >> 30);
+    let final_ns = (chosen & 0x3fff_ffff) as u32;
+    let tai_secs = 0x4000_0000_0000_000au64.wrapping_add(final_secs);
     let mut out = [0u8; 12];
     out[0..8].copy_from_slice(&tai_secs.to_be_bytes());
-    out[8..12].copy_from_slice(&d.subsec_nanos().to_be_bytes());
+    out[8..12].copy_from_slice(&final_ns.to_be_bytes());
     out
+}
+
+pub fn parse_wg_reserved_opt(raw: Option<&str>) -> [u8; 3] {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return [0, 0, 0];
+    };
+    let clean = s.trim_matches(['[', ']']);
+    let parts: Vec<&str> = clean.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() == 3 {
+        if let (Ok(a), Ok(b), Ok(c)) = (parts[0].parse::<u8>(), parts[1].parse::<u8>(), parts[2].parse::<u8>()) {
+            return [a, b, c];
+        }
+    }
+    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(clean) {
+        if decoded.len() == 3 {
+            return [decoded[0], decoded[1], decoded[2]];
+        }
+    }
+    [0, 0, 0]
 }
 
 /// RFC 6479 2048-bit Anti-Replay Sliding Window
@@ -173,6 +229,7 @@ pub struct WireGuardSession {
     send_counter: u64,
     replay: ReplayWindow2048,
     established_at: Instant,
+    last_tx_at: Instant,
 }
 
 impl WireGuardSession {
@@ -193,7 +250,7 @@ impl WireGuardSession {
         }
 
         let mut psk = [0u8; 32];
-        if let Some(p_str) = psk_b64.filter(|s| !s.is_empty()) {
+        if let Some(p_str) = psk_b64.filter(|s| !s.trim().is_empty()) {
             let p_vec = base64::engine::general_purpose::STANDARD
                 .decode(p_str.trim())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("WG psk: {e}")))?;
@@ -306,6 +363,7 @@ impl WireGuardSession {
             .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "WG Type 2 AEAD auth failed"))?;
 
         let (send_key, recv_key, _) = wg_hkdf(&ck, &[]);
+        let now = Instant::now();
         Ok(Self {
             client_idx: state.client_idx,
             server_idx: srv_idx,
@@ -314,7 +372,8 @@ impl WireGuardSession {
             recv_cipher: ChaCha20Poly1305::new_from_slice(&recv_key).unwrap(),
             send_counter: 0,
             replay: ReplayWindow2048::new(),
-            established_at: Instant::now(),
+            established_at: now,
+            last_tx_at: now,
         })
     }
 
@@ -322,11 +381,15 @@ impl WireGuardSession {
         self.established_at.elapsed().as_secs() >= REKEY_AFTER_TIME_SECS
     }
 
+    pub fn needs_keepalive(&self) -> bool {
+        self.last_tx_at.elapsed().as_secs() >= PERSISTENT_KEEPALIVE_SECS
+    }
+
     pub fn encapsulate_l3(&mut self, l3_ip: &[u8]) -> io::Result<Vec<u8>> {
         if self.established_at.elapsed().as_secs() >= REJECT_AFTER_TIME_SECS {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "WG REJECT_AFTER_TIME (180s)"));
         }
-        let pad_len = (16 - (l3_ip.len() % 16)) % 16;
+        let pad_len = if l3_ip.is_empty() { 0 } else { (16 - (l3_ip.len() % 16)) % 16 };
         let mut body = Vec::with_capacity(l3_ip.len() + pad_len + 16);
         body.extend_from_slice(l3_ip);
         body.resize(l3_ip.len() + pad_len, 0);
@@ -336,6 +399,7 @@ impl WireGuardSession {
         self.send_cipher
             .encrypt_in_place(Nonce::from_slice(&wg_nonce(counter)), b"", &mut body)
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "WG Type 4 seal failed"))?;
+        self.last_tx_at = Instant::now();
 
         let mut pkt = Vec::with_capacity(16 + body.len());
         pkt.push(4);
@@ -384,6 +448,7 @@ impl WireGuardSession {
     }
 }
 
+#[derive(Clone)]
 pub struct WgInitiationState {
     pub client_idx: u32,
     pub reserved: [u8; 3],
@@ -448,8 +513,10 @@ enum WgPeerCmd {
         local_port: u16,
         tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     },
-    SendRawL3 {
-        l3_pkt: Vec<u8>,
+    SendUdp {
+        local_port: u16,
+        dst_sa: SocketAddr,
+        payload: Vec<u8>,
     },
     UnregisterUdp {
         local_port: u16,
@@ -461,18 +528,49 @@ struct ManagedWgTcpFlow {
     handle: SocketHandle,
     pending_tx: VecDeque<u8>,
     rx_to_app: Option<mpsc::Sender<Vec<u8>>>,
+    pending_open: Option<(
+        oneshot::Sender<io::Result<(u64, mpsc::Receiver<Vec<u8>>)>>,
+        mpsc::Receiver<Vec<u8>>,
+        Instant,
+    )>,
     closing: bool,
+}
+
+struct ManagedWgUdpFlow {
+    handle_v4: SocketHandle,
+    handle_v6: SocketHandle,
+    rx_to_app: mpsc::Sender<(Vec<u8>, SocketAddr)>,
 }
 
 pub struct WireGuardPeerHandle {
     cmd_tx: mpsc::Sender<WgPeerCmd>,
-    self_ipv4: Ipv4Addr,
-    self_ipv6: Ipv6Addr,
     alive: Arc<AtomicBool>,
 }
 
 type WgPoolKey = (SocketAddr, [u8; 32], [u8; 32]);
+type WgKeypairId = ([u8; 32], [u8; 32]);
 static WG_TUNNEL_POOL: OnceLock<AsyncMutex<HashMap<WgPoolKey, Arc<WireGuardPeerHandle>>>> = OnceLock::new();
+static WG_DIAL_LOCKS: OnceLock<parking_lot::Mutex<HashMap<WgKeypairId, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+static WG_LAST_HANDSHAKE_AT: OnceLock<parking_lot::Mutex<HashMap<WgKeypairId, Instant>>> = OnceLock::new();
+
+fn get_peer_dial_lock(kp: &WgKeypairId) -> Arc<AsyncMutex<()>> {
+    let map = WG_DIAL_LOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut g = map.lock();
+    if g.len() > 64 {
+        g.retain(|_, arc| Arc::strong_count(arc) > 1);
+    }
+    g.entry(*kp).or_insert_with(|| Arc::new(AsyncMutex::new(()))).clone()
+}
+
+#[allow(dead_code)]
+async fn evict_wg_peer_handle(key: &WgPoolKey) {
+    if let Some(pool) = WG_TUNNEL_POOL.get() {
+        if let Some(old) = pool.lock().await.remove(key) {
+            old.alive.store(false, Ordering::SeqCst);
+            let _ = old.cmd_tx.try_send(WgPeerCmd::Shutdown);
+        }
+    }
+}
 
 pub async fn shutdown_wireguard_pools() {
     if let Some(pool) = WG_TUNNEL_POOL.get() {
@@ -481,6 +579,31 @@ pub async fn shutdown_wireguard_pools() {
             let _ = h.cmd_tx.try_send(WgPeerCmd::Shutdown);
         }
     }
+}
+
+fn ip_to_smol(ip: IpAddr) -> IpAddress {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            IpAddress::v4(o[0], o[1], o[2], o[3])
+        }
+        IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from_bytes(&v6.octets())),
+    }
+}
+
+fn smol_ep_to_std(ep: IpEndpoint) -> SocketAddr {
+    let ip = match ep.addr {
+        IpAddress::Ipv4(v4) => {
+            let o = v4.as_bytes();
+            IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3]))
+        }
+        IpAddress::Ipv6(v6) => {
+            let mut o = [0u8; 16];
+            o.copy_from_slice(v6.as_bytes());
+            IpAddr::V6(Ipv6Addr::from(o))
+        }
+    };
+    SocketAddr::new(ip, ep.port)
 }
 
 /// Performs a live WireGuard Type 1 -> Type 2 handshake probe and returns the measured RTT in ms.
@@ -492,11 +615,12 @@ pub async fn probe_wireguard_handshake_rtt(
     fwmark: Option<u32>,
 ) -> io::Result<u32> {
     let start = Instant::now();
-    let handle = get_or_dial_wg_peer(
+    let handle = get_or_dial_wg_peer_ext(
         endpoint_sa,
         client_priv_b64,
         server_pub_b64,
         psk_b64,
+        [0, 0, 0],
         Ipv4Addr::new(10, 66, 66, 2),
         None,
         1420,
@@ -509,47 +633,268 @@ pub async fn probe_wireguard_handshake_rtt(
     Ok((start.elapsed().as_millis() as u32).max(1))
 }
 
+static WG_REACHABLE_ENDPOINT_CACHE: OnceLock<parking_lot::Mutex<HashMap<WgKeypairId, (SocketAddr, Instant)>>> =
+    OnceLock::new();
+
+pub fn parse_wg_fallback_endpoints_opt(raw: Option<&str>) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    if let Some(s) = raw {
+        for part in s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Ok(sa) = p.parse::<SocketAddr>() {
+                if !out.contains(&sa) {
+                    out.push(sa);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn get_or_dial_wg_peer(
+async fn get_or_dial_wg_peer_ext(
     endpoint_sa: SocketAddr,
     client_priv_b64: &str,
     server_pub_b64: &str,
     psk_b64: Option<&str>,
+    reserved: [u8; 3],
     self_ipv4: Ipv4Addr,
     self_ipv6: Option<Ipv6Addr>,
     mtu: usize,
     fwmark: Option<u32>,
 ) -> io::Result<Arc<WireGuardPeerHandle>> {
-    let key: WgPoolKey = (
+    get_or_dial_wg_peer_with_fallbacks(
         endpoint_sa,
-        blake2s_hash(&[client_priv_b64.trim().as_bytes()]),
-        blake2s_hash(&[server_pub_b64.trim().as_bytes()]),
-    );
-    let pool = WG_TUNNEL_POOL.get_or_init(|| AsyncMutex::new(HashMap::new()));
+        &[],
+        client_priv_b64,
+        server_pub_b64,
+        psk_b64,
+        reserved,
+        self_ipv4,
+        self_ipv6,
+        mtu,
+        fwmark,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get_or_dial_wg_peer_with_fallbacks(
+    endpoint_sa: SocketAddr,
+    fallback_endpoints: &[SocketAddr],
+    client_priv_b64: &str,
+    server_pub_b64: &str,
+    psk_b64: Option<&str>,
+    reserved: [u8; 3],
+    self_ipv4: Ipv4Addr,
+    self_ipv6: Option<Ipv6Addr>,
+    mtu: usize,
+    fwmark: Option<u32>,
+) -> io::Result<Arc<WireGuardPeerHandle>> {
+    let c_hash = blake2s_hash(&[client_priv_b64.trim().as_bytes()]);
+    let s_hash = blake2s_hash(&[server_pub_b64.trim().as_bytes()]);
+    let kp_id: WgKeypairId = (c_hash, s_hash);
+
+    // Build ordered candidate endpoints:
+    // 1) Previously verified reachable endpoint for this `(client_priv, server_pub)` peer (if in `endpoint_sa` or `fallback_endpoints`)
+    // 2) Configured `endpoint_sa`
+    // 3) Dual-stack sibling / fallback endpoints (e.g. IPv6 `[2406:da18:...]:51820` when ISP drops IPv4 `:51820` UDP!)
+    let mut candidate_eps: Vec<SocketAddr> = Vec::with_capacity(1 + fallback_endpoints.len());
+    if let Some(&(cached_ep, ts)) = WG_REACHABLE_ENDPOINT_CACHE
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock()
+        .get(&kp_id)
     {
-        let mut guard = pool.lock().await;
-        if let Some(existing) = guard.get(&key) {
-            if existing.alive.load(Ordering::Relaxed) {
-                return Ok(existing.clone());
-            }
-            guard.remove(&key);
+        if ts.elapsed() < Duration::from_secs(300)
+            && (cached_ep == endpoint_sa || fallback_endpoints.contains(&cached_ep))
+        {
+            candidate_eps.push(cached_ep);
+        }
+    }
+    if !candidate_eps.contains(&endpoint_sa) {
+        candidate_eps.push(endpoint_sa);
+    }
+    for &fb in fallback_endpoints {
+        if !candidate_eps.contains(&fb) {
+            candidate_eps.push(fb);
         }
     }
 
-    let udp = Arc::new(dial_protected_udp(endpoint_sa.is_ipv6(), fwmark)?);
-    udp.connect(endpoint_sa).await?;
+    let pool = WG_TUNNEL_POOL.get_or_init(|| AsyncMutex::new(HashMap::new()));
+    {
+        let mut guard = pool.lock().await;
+        for &ep in &candidate_eps {
+            let k: WgPoolKey = (ep, c_hash, s_hash);
+            if let Some(existing) = guard.get(&k) {
+                if existing.alive.load(Ordering::Relaxed) {
+                    return Ok(existing.clone());
+                }
+                guard.remove(&k);
+            }
+        }
+    }
 
-    let (init_state, init_pkt) = WireGuardSession::initiate_handshake(client_priv_b64, server_pub_b64, psk_b64, [0, 0, 0])?;
-    udp.send(&init_pkt).await?;
+    // Per-keypair Singleflight across BOTH IPv4 and IPv6 endpoints of the same WireGuard server:
+    // prevents dual-stack nodes sharing `(client_priv, server_pub)` from clobbering each other's Noise session!
+    let dial_mutex = get_peer_dial_lock(&kp_id);
+    let _singleflight_guard = dial_mutex.lock().await;
 
-    let mut resp_buf = [0u8; 256];
-    let n = tokio::time::timeout(Duration::from_secs(5), udp.recv(&mut resp_buf))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WireGuard handshake timed out"))??;
-    let initial_wg = WireGuardSession::complete_handshake(init_state, &resp_buf[..n])?;
+    {
+        let mut guard = pool.lock().await;
+        for &ep in &candidate_eps {
+            let k: WgPoolKey = (ep, c_hash, s_hash);
+            if let Some(existing) = guard.get(&k) {
+                if existing.alive.load(Ordering::Relaxed) {
+                    return Ok(existing.clone());
+                }
+                guard.remove(&k);
+            }
+        }
+        let superseded: Vec<WgPoolKey> = guard
+            .keys()
+            .filter(|&&(_, c_h, s_h)| c_h == c_hash && s_h == s_hash)
+            .copied()
+            .collect();
+        for sk in superseded {
+            if let Some(old_h) = guard.remove(&sk) {
+                old_h.alive.store(false, Ordering::SeqCst);
+                let _ = old_h.cmd_tx.try_send(WgPeerCmd::Shutdown);
+            }
+        }
+    }
+
+    let s_pub_raw = base64::engine::general_purpose::STANDARD
+        .decode(server_pub_b64.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("WG public-key: {e}")))?;
+    if s_pub_raw.len() != 32 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "WG public-key must be 32 bytes"));
+    }
+    let cookie_key = blake2s_hash(&[b"cookie--", &s_pub_raw]);
+    let s_mac1_key = blake2s_hash(&[WG_LABEL_MAC1, &s_pub_raw]);
+
+    let has_multi_ep = candidate_eps.len() > 1;
+    let mut chosen_udp_and_wg: Option<(SocketAddr, Arc<tokio::net::UdpSocket>, WireGuardSession)> = None;
+
+    for (ep_idx, &cand_ep) in candidate_eps.iter().enumerate() {
+        // Respect Linux kernel WireGuard's per-peer handshake flood protection (`MAX_INITIATIONS_PER_SECOND = 2` -> 520ms)
+        // when re-sending to a live endpoint; Note that an ISP-blackholed Type-1 packet NEVER reached the server!
+        if ep_idx == 0 {
+            let wait_gap = {
+                let map = WG_LAST_HANDSHAKE_AT.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+                map.lock()
+                    .get(&kp_id)
+                    .and_then(|last| Duration::from_millis(520).checked_sub(last.elapsed()))
+            };
+            if let Some(rem) = wait_gap {
+                tokio::time::sleep(rem).await;
+            }
+        }
+
+        let udp = match dial_protected_udp_for_peer(cand_ep, fwmark) {
+            Ok(u) => Arc::new(u),
+            Err(_) if ep_idx + 1 < candidate_eps.len() => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = udp.connect(cand_ep).await {
+            if ep_idx + 1 < candidate_eps.len() {
+                continue;
+            }
+            return Err(e);
+        }
+
+        let mut resp_buf = [0u8; 512];
+        let mut learned_cookie: Option<[u8; 16]> = None;
+        let max_attempts = if has_multi_ep && ep_idx + 1 < candidate_eps.len() { 1 } else { 3 };
+
+        for attempt in 0..max_attempts {
+            let (init_state, mut init_pkt) =
+                WireGuardSession::initiate_handshake(client_priv_b64, server_pub_b64, psk_b64, reserved)?;
+            let mac1 = blake2s_mac16(&s_mac1_key, &init_pkt[..116]);
+            init_pkt[116..132].copy_from_slice(&mac1);
+            if let Some(ref c16) = learned_cookie {
+                let mac2 = blake2s_mac16(c16, &init_pkt[..132]);
+                init_pkt[132..148].copy_from_slice(&mac2);
+            }
+
+            if udp.send(&init_pkt).await.is_err() {
+                break;
+            }
+            let wait_ms = if has_multi_ep && ep_idx + 1 < candidate_eps.len() {
+                850
+            } else {
+                match attempt {
+                    0 => 1050,
+                    1 => 1400,
+                    _ => 1800,
+                }
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            while let Ok(recv_res) = tokio::time::timeout_at(deadline, udp.recv(&mut resp_buf)).await {
+                let Ok(n) = recv_res else { break };
+                if n >= 64 && resp_buf[0] == 3 {
+                    let recv_idx = u32::from_le_bytes(resp_buf[4..8].try_into().unwrap());
+                    if recv_idx == init_state.client_idx {
+                        use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+                        let mut enc_cookie = resp_buf[32..64].to_vec();
+                        let mac1_aad = &init_pkt[116..132];
+                        if XChaCha20Poly1305::new_from_slice(&cookie_key)
+                            .unwrap()
+                            .decrypt_in_place(XNonce::from_slice(&resp_buf[8..32]), mac1_aad, &mut enc_cookie)
+                            .is_ok()
+                            && enc_cookie.len() == 16
+                        {
+                            let mut c16 = [0u8; 16];
+                            c16.copy_from_slice(&enc_cookie);
+                            learned_cookie = Some(c16);
+                            let mac2 = blake2s_mac16(&c16, &init_pkt[..132]);
+                            init_pkt[132..148].copy_from_slice(&mac2);
+                            let _ = udp.send(&init_pkt).await;
+                        }
+                    }
+                    continue;
+                }
+                if n >= 92 && resp_buf[0] == 2 {
+                    if let Ok(sess) = WireGuardSession::complete_handshake(init_state.clone(), &resp_buf[..n]) {
+                        chosen_udp_and_wg = Some((cand_ep, udp.clone(), sess));
+                        break;
+                    }
+                }
+            }
+            if chosen_udp_and_wg.is_some() {
+                break;
+            }
+        }
+        if chosen_udp_and_wg.is_some() {
+            break;
+        }
+    }
+
+    let Some((active_ep, udp, mut initial_wg)) = chosen_udp_and_wg else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "WireGuard handshake timed out (no Type-2 response after 3 attempts)",
+        ));
+    };
+    let key: WgPoolKey = (active_ep, c_hash, s_hash);
+    WG_REACHABLE_ENDPOINT_CACHE
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock()
+        .insert(kp_id, (active_ep, Instant::now()));
+    WG_LAST_HANDSHAKE_AT
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock()
+        .insert(kp_id, Instant::now());
+
+    // Per WireGuard §5.4: initiator confirms the session keypair immediately by sending an empty Type-4 keepalive
+    if let Ok(confirm_pkt) = initial_wg.encapsulate_l3(&[]) {
+        let _ = udp.send(&confirm_pkt).await;
+    }
 
     let v6_addr = self_ipv6.unwrap_or_else(|| Ipv6Addr::new(0xfd00, 0x6861, 0x6a69, 0x66, 0, 0, 0, 2));
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WgPeerCmd>(512);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WgPeerCmd>(1024);
     let alive = Arc::new(AtomicBool::new(true));
     let alive_bg = alive.clone();
 
@@ -562,48 +907,62 @@ async fn get_or_dial_wg_peer(
         let mut prev_wg: Option<WireGuardSession> = None;
         let mut pending_rekey: Option<(Instant, WgInitiationState)> = None;
 
+        // Account for outer IPv4/IPv6 (20..40B) + UDP (8B) + WireGuard Type-4 header+AEAD tag (32B) = 80B overhead
+        let inner_mtu = mtu.saturating_sub(80).clamp(576, 1360);
         let mut phy = WgSmolPhy {
-            rx: VecDeque::new(),
-            tx: VecDeque::new(),
-            mtu: mtu.clamp(576, 1500),
+            rx: VecDeque::with_capacity(256),
+            tx: VecDeque::with_capacity(256),
+            mtu: inner_mtu,
         };
         let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut phy, SmolInstant::from_millis(0));
+        let self_v4_wire = {
+            let o = self_ipv4.octets();
+            Ipv4Address::new(o[0], o[1], o[2], o[3])
+        };
+        let self_v6_wire = Ipv6Address::from_bytes(&v6_addr.octets());
+        let self_smol_v4 = IpAddress::Ipv4(self_v4_wire);
+        let self_smol_v6 = IpAddress::Ipv6(self_v6_wire);
+        // Critical `smoltcp 0.11` L3 point-to-point (`Medium::Ip`) routing requirement:
+        // Prefix length MUST be `/0` (or cover the default gateway) so `iface.routes().lookup()` finds an on-link
+        // `IpCidr` containing `via_router` instead of returning `ConnectError::Unaddressable`!
         iface.update_ip_addrs(|addrs| {
-            let v4o = self_ipv4.octets();
-            let _ = addrs.push(IpCidr::new(IpAddress::v4(v4o[0], v4o[1], v4o[2], v4o[3]), 32));
-            let v6o = v6_addr.octets();
-            let _ = addrs.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from_bytes(&v6o)), 128));
+            let _ = addrs.push(IpCidr::new(self_smol_v4, 0));
+            let _ = addrs.push(IpCidr::new(self_smol_v6, 0));
         });
-        let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 0, 0, 1));
-        let _ = iface
-            .routes_mut()
-            .add_default_ipv6_route(Ipv6Address::new(0xfd00, 0x6861, 0x6a69, 0x66, 0, 0, 0, 1));
+        let _ = iface.routes_mut().add_default_ipv4_route(self_v4_wire);
+        let _ = iface.routes_mut().add_default_ipv6_route(self_v6_wire);
 
-        let mut sockets = SocketSet::new(vec![]);
+        let mut sockets = SocketSet::new(Vec::with_capacity(128));
         let mut tcp_flows: HashMap<u64, ManagedWgTcpFlow> = HashMap::new();
-        let mut udp_ports: HashMap<u16, mpsc::Sender<(Vec<u8>, SocketAddr)>> = HashMap::new();
+        let mut udp_flows: HashMap<u16, ManagedWgUdpFlow> = HashMap::new();
         let mut next_sid: u64 = 1;
         let mut next_ephemeral: u16 = rand::thread_rng().gen_range(32768..60000);
         let boot = Instant::now();
         let mut ubuf = vec![0u8; 65536];
+        let mut scratch = [0u8; 32768];
 
         loop {
-            // 1. Trigger soft rekey at 150s so long-lived flows never hit 180s REJECT_AFTER_TIME
             if cur_wg.needs_rekey() {
                 let rekey_stale = pending_rekey
                     .as_ref()
                     .map(|(t, _)| t.elapsed() > Duration::from_secs(5))
                     .unwrap_or(true);
                 if rekey_stale {
-                    if let Ok((st, pkt)) = WireGuardSession::initiate_handshake(
+                    if let Ok((st, mut pkt)) = WireGuardSession::initiate_handshake(
                         &priv_owned,
                         &pub_owned,
                         psk_owned.as_deref(),
                         cur_wg.reserved,
                     ) {
+                        let mac1 = blake2s_mac16(&s_mac1_key, &pkt[..116]);
+                        pkt[116..132].copy_from_slice(&mac1);
                         let _ = udp.send(&pkt).await;
                         pending_rekey = Some((Instant::now(), st));
                     }
+                }
+            } else if (!tcp_flows.is_empty() || !udp_flows.is_empty()) && cur_wg.needs_keepalive() {
+                if let Ok(ka_pkt) = cur_wg.encapsulate_l3(&[]) {
+                    let _ = udp.send(&ka_pkt).await;
                 }
             }
 
@@ -611,10 +970,69 @@ async fn get_or_dial_wg_peer(
             let now_smol = SmolInstant::from_millis(now_ms);
             let _ = iface.poll(now_smol, &mut phy, &mut sockets);
 
+            // Drain standard `smoltcp` UDP sockets (`ManagedWgUdpFlow`)
+            let mut dead_udp_ports = Vec::new();
+            for (&lport, uflow) in udp_flows.iter_mut() {
+                if uflow.rx_to_app.is_closed() {
+                    dead_udp_ports.push(lport);
+                    continue;
+                }
+                for h in [uflow.handle_v4, uflow.handle_v6] {
+                    let usock = sockets.get_mut::<SmolUdpSocket>(h);
+                    while usock.can_recv() {
+                        if let Ok((payload, meta)) = usock.recv() {
+                            let _ = uflow.rx_to_app.try_send((payload.to_vec(), smol_ep_to_std(meta.endpoint)));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            for lp in dead_udp_ports {
+                if let Some(uf) = udp_flows.remove(&lp) {
+                    sockets.remove(uf.handle_v4);
+                    sockets.remove(uf.handle_v6);
+                }
+            }
+
+            // Drain standard `smoltcp` TCP sockets (`ManagedWgTcpFlow`)
             let mut dead_streams = Vec::new();
-            let mut scratch = [0u8; 16384];
             for (&sid, flow) in tcp_flows.iter_mut() {
                 let s = sockets.get_mut::<TcpSocket>(flow.handle);
+                if flow.pending_open.is_some() {
+                    if s.may_send() {
+                        if let Some((reply, rx_rx, _)) = flow.pending_open.take() {
+                            let _ = reply.send(Ok((sid, rx_rx)));
+                        }
+                    } else if matches!(
+                        s.state(),
+                        smoltcp::socket::tcp::State::Closed | smoltcp::socket::tcp::State::TimeWait
+                    ) {
+                        if let Some((reply, _, _)) = flow.pending_open.take() {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "WireGuard inner TCP connection refused/reset",
+                            )));
+                        }
+                        dead_streams.push(sid);
+                        continue;
+                    } else if flow
+                        .pending_open
+                        .as_ref()
+                        .map(|(_, _, started)| started.elapsed() >= Duration::from_millis(4800))
+                        .unwrap_or(false)
+                    {
+                        if let Some((reply, _, _)) = flow.pending_open.take() {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "WireGuard inner TCP SYN timed out",
+                            )));
+                        }
+                        s.abort();
+                        dead_streams.push(sid);
+                        continue;
+                    }
+                }
                 while !flow.pending_tx.is_empty() && s.can_send() {
                     let slice = flow.pending_tx.make_contiguous();
                     if let Ok(sent) = s.send_slice(slice) {
@@ -640,7 +1058,6 @@ async fn get_or_dial_wg_peer(
                         break;
                     }
                     if tx_chan.capacity() == 0 {
-                        // Backpressure: leave unread bytes in smoltcp's 512 KiB receive window!
                         break;
                     }
                     match s.recv_slice(&mut scratch) {
@@ -650,8 +1067,6 @@ async fn get_or_dial_wg_peer(
                         _ => break,
                     }
                 }
-                // Crucial: when remote sends FIN (`CloseWait` / `LastAck` / `Closed`) and all rx bytes are drained,
-                // drop `rx_to_app` immediately so `WgTcpAdapter::poll_read` receives clean EOF (`Ok(0)`)!
                 if !s.can_recv()
                     && !s.may_recv()
                     && !matches!(
@@ -686,14 +1101,14 @@ async fn get_or_dial_wg_peer(
 
             let any_rx_blocked = tcp_flows.values().any(|f| sockets.get::<TcpSocket>(f.handle).can_recv());
             let sleep_dur = if any_rx_blocked {
-                Duration::from_millis(2)
-            } else if tcp_flows.is_empty() && udp_ports.is_empty() && pending_rekey.is_none() {
+                Duration::from_millis(1)
+            } else if tcp_flows.is_empty() && udp_flows.is_empty() && pending_rekey.is_none() {
                 Duration::from_secs(10)
             } else {
                 iface
                     .poll_delay(now_smol, &sockets)
-                    .map(|d| Duration::from_millis(d.total_millis().clamp(1, 2000)))
-                    .unwrap_or_else(|| Duration::from_millis(250))
+                    .map(|d| Duration::from_millis(d.total_millis().clamp(1, 1000)))
+                    .unwrap_or_else(|| Duration::from_millis(200))
             };
             if sleep_dur.is_zero() && !phy.rx.is_empty() {
                 tokio::task::yield_now().await;
@@ -708,7 +1123,10 @@ async fn get_or_dial_wg_peer(
                         let pkt = &ubuf[..rn];
                         if pkt.len() >= 92 && pkt[0] == 2 {
                             if let Some((_, st)) = pending_rekey.take() {
-                                if let Ok(new_sess) = WireGuardSession::complete_handshake(st, pkt) {
+                                if let Ok(mut new_sess) = WireGuardSession::complete_handshake(st, pkt) {
+                                    if let Ok(confirm) = new_sess.encapsulate_l3(&[]) {
+                                        let _ = udp.send(&confirm).await;
+                                    }
                                     prev_wg = Some(std::mem::replace(&mut cur_wg, new_sess));
                                 }
                             }
@@ -718,19 +1136,11 @@ async fn get_or_dial_wg_peer(
                                 _ => prev_wg.as_mut().and_then(|old| old.decapsulate_l3(pkt).ok().flatten()),
                             };
                             if let Some(l3) = decap {
-                                if let Some((dst_port, remote_sa, payload)) = parse_inbound_l3_udp(&l3) {
-                                    if let Some(tx) = udp_ports.get(&dst_port) {
-                                        let _ = tx.try_send((payload, remote_sa));
-                                    } else {
-                                        phy.rx.push_back(l3);
-                                    }
-                                } else {
-                                    phy.rx.push_back(l3);
-                                }
+                                phy.rx.push_back(l3);
                             }
                         }
                         batch_cnt += 1;
-                        if batch_cnt >= 32 {
+                        if batch_cnt >= 64 {
                             break;
                         }
                         match udp.try_recv(&mut ubuf) {
@@ -740,73 +1150,118 @@ async fn get_or_dial_wg_peer(
                     }
                 }
                 maybe_cmd = cmd_rx.recv() => {
-                    let Some(cmd) = maybe_cmd else { break };
-                    match cmd {
-                        WgPeerCmd::OpenTcp { target_ip, target_port, reply } => {
-                            if tcp_flows.len() >= 256 {
-                                let _ = reply.send(Err(io::Error::new(io::ErrorKind::Other, "WG mux flow limit reached")));
-                                continue;
-                            }
-                            let mut tcp_sock = TcpSocket::new(
-                                TcpSocketBuffer::new(vec![0u8; 524_288]),
-                                TcpSocketBuffer::new(vec![0u8; 524_288]),
-                            );
-                            tcp_sock.set_nagle_enabled(false);
-                            let handle = sockets.add(tcp_sock);
-                            next_ephemeral = if next_ephemeral >= 60999 { 32768 } else { next_ephemeral + 1 };
-                            let remote_ep = match target_ip {
-                                IpAddr::V4(v4) => {
-                                    let o = v4.octets();
-                                    (IpAddress::v4(o[0], o[1], o[2], o[3]), target_port)
-                                }
-                                IpAddr::V6(v6) => {
-                                    let o = v6.octets();
-                                    (IpAddress::Ipv6(Ipv6Address::from_bytes(&o)), target_port)
-                                }
-                            };
-                            let connect_res = sockets
-                                .get_mut::<TcpSocket>(handle)
-                                .connect(iface.context(), remote_ep, next_ephemeral);
-                            if let Err(e) = connect_res {
-                                sockets.remove(handle);
-                                let _ = reply.send(Err(io::Error::new(io::ErrorKind::InvalidInput, format!("WG smoltcp connect: {e}"))));
-                                continue;
-                            }
-                            let sid = next_sid;
-                            next_sid += 1;
-                            let (rx_tx, rx_rx) = mpsc::channel(256);
-                            tcp_flows.insert(sid, ManagedWgTcpFlow {
-                                handle,
-                                pending_tx: VecDeque::new(),
-                                rx_to_app: Some(rx_tx),
-                                closing: false,
-                            });
-                            let _ = reply.send(Ok((sid, rx_rx)));
-                        }
-                        WgPeerCmd::TcpWrite { stream_id, data } => {
-                            if let Some(f) = tcp_flows.get_mut(&stream_id) {
-                                if f.pending_tx.len() < 2 * 1024 * 1024 {
-                                    f.pending_tx.extend(data);
+                    let Some(first_cmd) = maybe_cmd else { break };
+                    let mut cur_cmd = first_cmd;
+                    let mut shutdown_now = false;
+                    let mut processed = 0usize;
+                    loop {
+                        match cur_cmd {
+                            WgPeerCmd::OpenTcp { target_ip, target_port, reply } => {
+                                if tcp_flows.len() >= 512 {
+                                    let _ = reply.send(Err(io::Error::new(io::ErrorKind::Other, "WG mux flow limit reached")));
+                                } else {
+                                    let mut tcp_sock = TcpSocket::new(
+                                        TcpSocketBuffer::new(vec![0u8; 524_288]),
+                                        TcpSocketBuffer::new(vec![0u8; 524_288]),
+                                    );
+                                    tcp_sock.set_nagle_enabled(false);
+                                    tcp_sock.set_ack_delay(None);
+                                    let handle = sockets.add(tcp_sock);
+                                    for _ in 0..64 {
+                                        next_ephemeral = if next_ephemeral >= 60999 { 32768 } else { next_ephemeral + 1 };
+                                        let used = tcp_flows.values().any(|f| {
+                                            sockets.get::<TcpSocket>(f.handle).local_endpoint().map(|ep| ep.port) == Some(next_ephemeral)
+                                        });
+                                        if !used {
+                                            break;
+                                        }
+                                    }
+                                    let remote_ep = (ip_to_smol(target_ip), target_port);
+                                    let connect_res = sockets
+                                        .get_mut::<TcpSocket>(handle)
+                                        .connect(iface.context(), remote_ep, next_ephemeral);
+                                    if let Err(e) = connect_res {
+                                        sockets.remove(handle);
+                                        let _ = reply.send(Err(io::Error::new(io::ErrorKind::InvalidInput, format!("WG smoltcp connect: {e}"))));
+                                    } else {
+                                        let sid = next_sid;
+                                        next_sid += 1;
+                                        let (rx_tx, rx_rx) = mpsc::channel(256);
+                                        tcp_flows.insert(sid, ManagedWgTcpFlow {
+                                            handle,
+                                            pending_tx: VecDeque::new(),
+                                            rx_to_app: Some(rx_tx),
+                                            pending_open: Some((reply, rx_rx, Instant::now())),
+                                            closing: false,
+                                        });
+                                    }
                                 }
                             }
-                        }
-                        WgPeerCmd::TcpClose { stream_id } => {
-                            if let Some(f) = tcp_flows.get_mut(&stream_id) {
-                                f.closing = true;
+                            WgPeerCmd::TcpWrite { stream_id, data } => {
+                                if let Some(f) = tcp_flows.get_mut(&stream_id) {
+                                    if f.pending_tx.len() < 4 * 1024 * 1024 {
+                                        f.pending_tx.extend(data);
+                                    }
+                                }
+                            }
+                            WgPeerCmd::TcpClose { stream_id } => {
+                                if let Some(f) = tcp_flows.get_mut(&stream_id) {
+                                    f.closing = true;
+                                }
+                            }
+                            WgPeerCmd::RegisterUdp { local_port, tx } => {
+                                if let Some(old) = udp_flows.remove(&local_port) {
+                                    sockets.remove(old.handle_v4);
+                                    sockets.remove(old.handle_v6);
+                                }
+                                let mut s4 = SmolUdpSocket::new(
+                                    UdpSocketBuffer::new(vec![UdpPacketMetadata::EMPTY; 64], vec![0u8; 131_072]),
+                                    UdpSocketBuffer::new(vec![UdpPacketMetadata::EMPTY; 64], vec![0u8; 131_072]),
+                                );
+                                let _ = s4.bind(IpListenEndpoint { addr: Some(self_smol_v4), port: local_port });
+                                let mut s6 = SmolUdpSocket::new(
+                                    UdpSocketBuffer::new(vec![UdpPacketMetadata::EMPTY; 64], vec![0u8; 131_072]),
+                                    UdpSocketBuffer::new(vec![UdpPacketMetadata::EMPTY; 64], vec![0u8; 131_072]),
+                                );
+                                let _ = s6.bind(IpListenEndpoint { addr: Some(self_smol_v6), port: local_port });
+                                let handle_v4 = sockets.add(s4);
+                                let handle_v6 = sockets.add(s6);
+                                udp_flows.insert(local_port, ManagedWgUdpFlow {
+                                    handle_v4,
+                                    handle_v6,
+                                    rx_to_app: tx,
+                                });
+                            }
+                            WgPeerCmd::SendUdp { local_port, dst_sa, payload } => {
+                                if let Some(uf) = udp_flows.get(&local_port) {
+                                    let h = if dst_sa.is_ipv6() { uf.handle_v6 } else { uf.handle_v4 };
+                                    let usock = sockets.get_mut::<SmolUdpSocket>(h);
+                                    let meta = UdpMetadata::from(IpEndpoint::new(ip_to_smol(dst_sa.ip()), dst_sa.port()));
+                                    let _ = usock.send_slice(&payload, meta);
+                                }
+                            }
+                            WgPeerCmd::UnregisterUdp { local_port } => {
+                                if let Some(uf) = udp_flows.remove(&local_port) {
+                                    sockets.remove(uf.handle_v4);
+                                    sockets.remove(uf.handle_v6);
+                                }
+                            }
+                            WgPeerCmd::Shutdown => {
+                                shutdown_now = true;
+                                break;
                             }
                         }
-                        WgPeerCmd::RegisterUdp { local_port, tx } => {
-                            udp_ports.insert(local_port, tx);
+                        processed += 1;
+                        if processed >= 64 {
+                            break;
                         }
-                        WgPeerCmd::SendRawL3 { l3_pkt } => {
-                            if let Ok(wg_pkt) = cur_wg.encapsulate_l3(&l3_pkt) {
-                                let _ = udp.send(&wg_pkt).await;
-                            }
+                        match cmd_rx.try_recv() {
+                            Ok(next_cmd) => cur_cmd = next_cmd,
+                            Err(_) => break,
                         }
-                        WgPeerCmd::UnregisterUdp { local_port } => {
-                            udp_ports.remove(&local_port);
-                        }
-                        WgPeerCmd::Shutdown => break,
+                    }
+                    if shutdown_now {
+                        break;
                     }
                 }
                 _ = tokio::time::sleep(sleep_dur) => {}
@@ -815,12 +1270,7 @@ async fn get_or_dial_wg_peer(
         alive_bg.store(false, Ordering::SeqCst);
     });
 
-    let handle = Arc::new(WireGuardPeerHandle {
-        cmd_tx,
-        self_ipv4,
-        self_ipv6: v6_addr,
-        alive,
-    });
+    let handle = Arc::new(WireGuardPeerHandle { cmd_tx, alive });
     {
         let mut guard = pool.lock().await;
         if guard.len() > 32 {
@@ -829,6 +1279,415 @@ async fn get_or_dial_wg_peer(
         guard.insert(key, handle.clone());
     }
     Ok(handle)
+}
+
+pub(crate) fn build_minimal_wg_dns_a_query(tx_id: u16, domain: &str) -> io::Result<Vec<u8>> {
+    let norm = domain.trim().trim_end_matches('.');
+    if norm.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty WG DNS domain"));
+    }
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    for label in norm.split('.') {
+        let lb = label.as_bytes();
+        if lb.is_empty() || lb.len() > 63 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS label"));
+        }
+        pkt.push(lb.len() as u8);
+        pkt.extend_from_slice(lb);
+    }
+    pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    Ok(pkt)
+}
+
+fn skip_dns_wire_name(wire: &[u8], mut pos: usize) -> Option<usize> {
+    let mut jumps = 0usize;
+    loop {
+        let b = *wire.get(pos)?;
+        if b == 0 {
+            return Some(pos + 1);
+        }
+        if (b & 0xc0) == 0xc0 {
+            if pos + 1 >= wire.len() {
+                return None;
+            }
+            return Some(pos + 2);
+        }
+        let len = (b & 0x3f) as usize;
+        pos += 1 + len;
+        jumps += 1;
+        if pos > wire.len() || jumps > 64 {
+            return None;
+        }
+    }
+}
+
+pub(crate) fn parse_first_ipv4_from_dns_reply(wire: &[u8], expected_tx_id: u16) -> Option<Ipv4Addr> {
+    if wire.len() < 12 || u16::from_be_bytes([wire[0], wire[1]]) != expected_tx_id {
+        return None;
+    }
+    let qd = u16::from_be_bytes([wire[4], wire[5]]) as usize;
+    let an = u16::from_be_bytes([wire[6], wire[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        pos = skip_dns_wire_name(wire, pos)?;
+        pos += 4;
+        if pos > wire.len() {
+            return None;
+        }
+    }
+    for _ in 0..an {
+        pos = skip_dns_wire_name(wire, pos)?;
+        if pos + 10 > wire.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([wire[pos], wire[pos + 1]]);
+        let rclass = u16::from_be_bytes([wire[pos + 2], wire[pos + 3]]);
+        let rdlen = u16::from_be_bytes([wire[pos + 8], wire[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > wire.len() {
+            return None;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Some(Ipv4Addr::new(wire[pos], wire[pos + 1], wire[pos + 2], wire[pos + 3]));
+        }
+        pos += rdlen;
+    }
+    None
+}
+
+static WG_IN_TUNNEL_DNS_CACHE: OnceLock<parking_lot::Mutex<HashMap<String, (Ipv4Addr, Instant)>>> = OnceLock::new();
+
+pub fn parse_wg_dns_servers_opt(raw: Option<&str>) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Some(s) = raw {
+        for part in s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let p = part.trim();
+            if let Ok(v4) = p.parse::<Ipv4Addr>() {
+                if !out.contains(&v4) {
+                    out.push(v4);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
+async fn resolve_domain_inside_wg_peer(peer: &Arc<WireGuardPeerHandle>, domain: &str) -> io::Result<IpAddr> {
+    resolve_domain_inside_wg_peer_with_dns(peer, domain, &[]).await
+}
+
+async fn resolve_domain_inside_wg_peer_with_dns(
+    peer: &Arc<WireGuardPeerHandle>,
+    domain: &str,
+    extra_dns: &[Ipv4Addr],
+) -> io::Result<IpAddr> {
+    if let Ok(ip) = domain.trim().trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let cache = WG_IN_TUNNEL_DNS_CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    if let Some(&(ip, ts)) = cache.lock().get(&key) {
+        if ts.elapsed() < Duration::from_secs(300) {
+            return Ok(IpAddr::V4(ip));
+        }
+    }
+
+    let tx_id: u16 = rand::thread_rng().gen::<u16>().max(1);
+    let query_wire = build_minimal_wg_dns_a_query(tx_id, &key)?;
+
+    let mut resolvers: Vec<Ipv4Addr> = Vec::with_capacity(6);
+    for &custom_ip in extra_dns {
+        if !resolvers.contains(&custom_ip) {
+            resolvers.push(custom_ip);
+        }
+    }
+    for std_ip in [
+        Ipv4Addr::new(1, 1, 1, 1),
+        Ipv4Addr::new(8, 8, 8, 8),
+        Ipv4Addr::new(223, 5, 5, 5),
+        Ipv4Addr::new(9, 9, 9, 9),
+    ] {
+        if !resolvers.contains(&std_ip) {
+            resolvers.push(std_ip);
+        }
+    }
+
+    // 1. Primary: in-tunnel UDP DNS via standard `smoltcp::socket::udp::Socket`
+    let local_port: u16 = rand::thread_rng().gen_range(49152..65000);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut resolved = None;
+    if peer.cmd_tx.send(WgPeerCmd::RegisterUdp { local_port, tx }).await.is_ok() {
+        for resolver_ip in resolvers {
+            let _ = peer
+                .cmd_tx
+                .send(WgPeerCmd::SendUdp {
+                    local_port,
+                    dst_sa: SocketAddr::new(IpAddr::V4(resolver_ip), 53),
+                    payload: query_wire.clone(),
+                })
+                .await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(950);
+        while let Ok(Some((payload, _))) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if let Some(v4) = parse_first_ipv4_from_dns_reply(&payload, tx_id) {
+                resolved = Some(v4);
+                break;
+            }
+        }
+        let _ = peer.cmd_tx.send(WgPeerCmd::UnregisterUdp { local_port }).await;
+    }
+
+    // 2. Fallback: in-tunnel RFC 1035 TCP DNS (`1.1.1.1:53`) in case WG server firewall filters UDP:53
+    if resolved.is_none() {
+        let tcp_dns_fut = async {
+            let (rep_tx, rep_rx) = oneshot::channel();
+            peer.cmd_tx
+                .send(WgPeerCmd::OpenTcp {
+                    target_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    target_port: 53,
+                    reply: rep_tx,
+                })
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WG peer closed"))?;
+            let (sid, net_rx) = rep_rx
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WG TCP DNS cancelled"))??;
+            let mut tcp_s = WgTcpAdapter {
+                stream_id: sid,
+                rx: net_rx,
+                cmd_tx: peer.cmd_tx.clone(),
+                stash: Vec::new(),
+                pos: 0,
+                closed: false,
+            };
+            let mut framed = Vec::with_capacity(2 + query_wire.len());
+            framed.extend_from_slice(&(query_wire.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&query_wire);
+            tcp_s.write_all(&framed).await?;
+            tcp_s.flush().await?;
+            let mut lb = [0u8; 2];
+            tcp_s.read_exact(&mut lb).await?;
+            let rlen = u16::from_be_bytes(lb) as usize;
+            if !(12..=4096).contains(&rlen) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad WG TCP DNS len"));
+            }
+            let mut resp = vec![0u8; rlen];
+            tcp_s.read_exact(&mut resp).await?;
+            let _ = tcp_s.shutdown().await;
+            parse_first_ipv4_from_dns_reply(&resp, tx_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "empty WG TCP DNS reply"))
+        };
+        if let Ok(Ok(v4)) = tokio::time::timeout(Duration::from_millis(1600), tcp_dns_fut).await {
+            resolved = Some(v4);
+        }
+    }
+
+    if let Some(v4) = resolved {
+        let mut g = cache.lock();
+        if g.len() >= 1024 {
+            g.clear();
+        }
+        g.insert(key, (v4, Instant::now()));
+        Ok(IpAddr::V4(v4))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("WireGuard in-tunnel DNS resolution timed out for {domain}"),
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn establish_wireguard_target_stream_dual(
+    endpoint_sa: SocketAddr,
+    client_priv_b64: &str,
+    server_pub_b64: &str,
+    psk_b64: Option<&str>,
+    self_ipv4: Ipv4Addr,
+    self_ipv6: Option<Ipv6Addr>,
+    mtu: usize,
+    target: &ProxyTargetAddr,
+    fwmark: Option<u32>,
+) -> io::Result<BoxedByteStream> {
+    establish_wireguard_target_stream_ext(
+        endpoint_sa,
+        client_priv_b64,
+        server_pub_b64,
+        psk_b64,
+        [0, 0, 0],
+        self_ipv4,
+        self_ipv6,
+        mtu,
+        target,
+        fwmark,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn establish_wireguard_target_stream_ext(
+    endpoint_sa: SocketAddr,
+    client_priv_b64: &str,
+    server_pub_b64: &str,
+    psk_b64: Option<&str>,
+    reserved: [u8; 3],
+    self_ipv4: Ipv4Addr,
+    self_ipv6: Option<Ipv6Addr>,
+    mtu: usize,
+    target: &ProxyTargetAddr,
+    fwmark: Option<u32>,
+) -> io::Result<BoxedByteStream> {
+    establish_wireguard_target_stream_with_dns(
+        endpoint_sa,
+        client_priv_b64,
+        server_pub_b64,
+        psk_b64,
+        reserved,
+        self_ipv4,
+        self_ipv6,
+        mtu,
+        &[],
+        target,
+        fwmark,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn establish_wireguard_target_stream_with_dns(
+    endpoint_sa: SocketAddr,
+    client_priv_b64: &str,
+    server_pub_b64: &str,
+    psk_b64: Option<&str>,
+    reserved: [u8; 3],
+    self_ipv4: Ipv4Addr,
+    self_ipv6: Option<Ipv6Addr>,
+    mtu: usize,
+    custom_dns: &[Ipv4Addr],
+    target: &ProxyTargetAddr,
+    fwmark: Option<u32>,
+) -> io::Result<BoxedByteStream> {
+    establish_wireguard_target_stream_with_dns_and_fallbacks(
+        endpoint_sa,
+        &[],
+        client_priv_b64,
+        server_pub_b64,
+        psk_b64,
+        reserved,
+        self_ipv4,
+        self_ipv6,
+        mtu,
+        custom_dns,
+        target,
+        fwmark,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn establish_wireguard_target_stream_with_dns_and_fallbacks(
+    endpoint_sa: SocketAddr,
+    fallback_endpoints: &[SocketAddr],
+    client_priv_b64: &str,
+    server_pub_b64: &str,
+    psk_b64: Option<&str>,
+    reserved: [u8; 3],
+    self_ipv4: Ipv4Addr,
+    self_ipv6: Option<Ipv6Addr>,
+    mtu: usize,
+    custom_dns: &[Ipv4Addr],
+    target: &ProxyTargetAddr,
+    fwmark: Option<u32>,
+) -> io::Result<BoxedByteStream> {
+    let c_h = blake2s_hash(&[client_priv_b64.trim().as_bytes()]);
+    let s_h = blake2s_hash(&[server_pub_b64.trim().as_bytes()]);
+    let was_cached = WG_TUNNEL_POOL
+        .get()
+        .map(|m| {
+            m.try_lock()
+                .map(|g| g.keys().any(|&(_, ch, sh)| ch == c_h && sh == s_h))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    let mut peer = get_or_dial_wg_peer_with_fallbacks(
+        endpoint_sa,
+        fallback_endpoints,
+        client_priv_b64,
+        server_pub_b64,
+        psk_b64,
+        reserved,
+        self_ipv4,
+        self_ipv6,
+        mtu,
+        fwmark,
+    )
+    .await?;
+
+    let target_ip = match target {
+        ProxyTargetAddr::Ip(sa) => sa.ip(),
+        ProxyTargetAddr::Domain(dom, _) => match resolve_domain_inside_wg_peer_with_dns(&peer, dom, custom_dns).await {
+            Ok(ip) => ip,
+            Err(e) if was_cached => {
+                if let Some(pool) = WG_TUNNEL_POOL.get() {
+                    let mut g = pool.lock().await;
+                    let stale: Vec<WgPoolKey> = g
+                        .keys()
+                        .filter(|&&(_, ch, sh)| ch == c_h && sh == s_h)
+                        .copied()
+                        .collect();
+                    for sk in stale {
+                        if let Some(old_h) = g.remove(&sk) {
+                            old_h.alive.store(false, Ordering::SeqCst);
+                            let _ = old_h.cmd_tx.try_send(WgPeerCmd::Shutdown);
+                        }
+                    }
+                }
+                peer = get_or_dial_wg_peer_with_fallbacks(
+                    endpoint_sa,
+                    fallback_endpoints,
+                    client_priv_b64,
+                    server_pub_b64,
+                    psk_b64,
+                    reserved,
+                    self_ipv4,
+                    self_ipv6,
+                    mtu,
+                    fwmark,
+                )
+                .await?;
+                resolve_domain_inside_wg_peer_with_dns(&peer, dom, custom_dns).await.map_err(|_| e)?
+            }
+            Err(e) => return Err(e),
+        },
+    };
+
+    let (tx, rx) = oneshot::channel();
+    peer.cmd_tx
+        .send(WgPeerCmd::OpenTcp {
+            target_ip,
+            target_port: target.port(),
+            reply: tx,
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WG peer actor closed"))?;
+    let (stream_id, net_rx) = rx
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WG open stream cancelled"))??;
+
+    Ok(Box::new(WgTcpAdapter {
+        stream_id,
+        rx: net_rx,
+        cmd_tx: peer.cmd_tx.clone(),
+        stash: Vec::new(),
+        pos: 0,
+        closed: false,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -871,11 +1730,12 @@ pub async fn establish_wireguard_tcp_stream_dual(
     target_port: u16,
     fwmark: Option<u32>,
 ) -> io::Result<BoxedByteStream> {
-    let peer = get_or_dial_wg_peer(
+    let peer = get_or_dial_wg_peer_ext(
         endpoint_sa,
         client_priv_b64,
         server_pub_b64,
         psk_b64,
+        [0, 0, 0],
         self_ipv4,
         self_ipv6,
         mtu,
@@ -959,7 +1819,7 @@ impl AsyncWrite for WgTcpAdapter {
         if src.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = src.len().min(32768);
+        let take = src.len().min(65536);
         match self.cmd_tx.try_send(WgPeerCmd::TcpWrite {
             stream_id: self.stream_id,
             data: src[..take].to_vec(),
@@ -988,138 +1848,11 @@ impl AsyncWrite for WgTcpAdapter {
     }
 }
 
-fn internet_checksum(chunks: &[&[u8]]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut odd_byte: Option<u8> = None;
-    for chunk in chunks {
-        let mut s = *chunk;
-        if let Some(prev) = odd_byte.take() {
-            if let Some((&first, rest)) = s.split_first() {
-                sum += u16::from_be_bytes([prev, first]) as u32;
-                s = rest;
-            } else {
-                odd_byte = Some(prev);
-                continue;
-            }
-        }
-        let mut iter = s.chunks_exact(2);
-        for pair in &mut iter {
-            sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
-        }
-        if let Some(&rem) = iter.remainder().first() {
-            odd_byte = Some(rem);
-        }
-    }
-    if let Some(last) = odd_byte {
-        sum += u16::from_be_bytes([last, 0]) as u32;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let res = !(sum as u16);
-    if res == 0 { 0xffff } else { res }
-}
-
-fn build_outbound_l3_udp(src_ip: IpAddr, src_port: u16, dst_ip: IpAddr, dst_port: u16, payload: &[u8]) -> Option<Vec<u8>> {
-    let udp_len = (8 + payload.len()) as u16;
-    match (src_ip, dst_ip) {
-        (IpAddr::V4(s4), IpAddr::V4(d4)) => {
-            let total_len = (20 + 8 + payload.len()) as u16;
-            let mut pkt = vec![0u8; total_len as usize];
-            pkt[0] = 0x45;
-            pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
-            pkt[6] = 0x40;
-            pkt[8] = 64;
-            pkt[9] = 17; // UDP
-            pkt[12..16].copy_from_slice(&s4.octets());
-            pkt[16..20].copy_from_slice(&d4.octets());
-            let ip_csum = internet_checksum(&[&pkt[..20]]);
-            pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-
-            pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
-            pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
-            pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
-            pkt[28..].copy_from_slice(payload);
-
-            let mut pseudo = [0u8; 12];
-            pseudo[0..4].copy_from_slice(&s4.octets());
-            pseudo[4..8].copy_from_slice(&d4.octets());
-            pseudo[9] = 17;
-            pseudo[10..12].copy_from_slice(&udp_len.to_be_bytes());
-            let u_csum = internet_checksum(&[&pseudo, &pkt[20..]]);
-            pkt[26..28].copy_from_slice(&u_csum.to_be_bytes());
-            Some(pkt)
-        }
-        (IpAddr::V6(s6), IpAddr::V6(d6)) => {
-            let mut pkt = vec![0u8; 40 + 8 + payload.len()];
-            pkt[0] = 0x60;
-            pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
-            pkt[6] = 17; // Next Header = UDP
-            pkt[7] = 64;
-            pkt[8..24].copy_from_slice(&s6.octets());
-            pkt[24..40].copy_from_slice(&d6.octets());
-
-            pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
-            pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
-            pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
-            pkt[48..].copy_from_slice(payload);
-
-            let mut pseudo = [0u8; 40];
-            pseudo[0..16].copy_from_slice(&s6.octets());
-            pseudo[16..32].copy_from_slice(&d6.octets());
-            pseudo[32..36].copy_from_slice(&(udp_len as u32).to_be_bytes());
-            pseudo[39] = 17;
-            let u_csum = internet_checksum(&[&pseudo, &pkt[40..]]);
-            pkt[46..48].copy_from_slice(&u_csum.to_be_bytes());
-            Some(pkt)
-        }
-        _ => None,
-    }
-}
-
-fn parse_inbound_l3_udp(l3: &[u8]) -> Option<(u16, SocketAddr, Vec<u8>)> {
-    if l3.len() < 28 {
-        return None;
-    }
-    let ver = l3[0] >> 4;
-    if ver == 4 {
-        let ihl = ((l3[0] & 0x0f) as usize) * 4;
-        if l3[9] != 17 || l3.len() < ihl + 8 {
-            return None;
-        }
-        let src_ip = Ipv4Addr::new(l3[12], l3[13], l3[14], l3[15]);
-        let u = &l3[ihl..];
-        let src_port = u16::from_be_bytes([u[0], u[1]]);
-        let dst_port = u16::from_be_bytes([u[2], u[3]]);
-        let ulen = u16::from_be_bytes([u[4], u[5]]) as usize;
-        if ulen < 8 || u.len() < ulen {
-            return None;
-        }
-        Some((dst_port, SocketAddr::new(IpAddr::V4(src_ip), src_port), u[8..ulen].to_vec()))
-    } else if ver == 6 && l3.len() >= 48 && l3[6] == 17 {
-        let mut s_oct = [0u8; 16];
-        s_oct.copy_from_slice(&l3[8..24]);
-        let u = &l3[40..];
-        let src_port = u16::from_be_bytes([u[0], u[1]]);
-        let dst_port = u16::from_be_bytes([u[2], u[3]]);
-        let ulen = u16::from_be_bytes([u[4], u[5]]) as usize;
-        if ulen < 8 || u.len() < ulen {
-            return None;
-        }
-        Some((
-            dst_port,
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::from(s_oct)), src_port),
-            u[8..ulen].to_vec(),
-        ))
-    } else {
-        None
-    }
-}
-
-/// Native WireGuard L3+L4 UDP Tunnel Session (`AsyncUdpSession`).
+/// Native WireGuard UDP Tunnel Session (`AsyncUdpSession`) backed by standard `smoltcp::socket::udp::Socket`.
 pub struct WireGuardUdpSession {
     peer: Arc<WireGuardPeerHandle>,
     local_port: u16,
+    custom_dns: Vec<Ipv4Addr>,
     rx: AsyncMutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
 }
 
@@ -1143,11 +1876,67 @@ impl WireGuardUdpSession {
         mtu: usize,
         fwmark: Option<u32>,
     ) -> io::Result<Self> {
-        let peer = get_or_dial_wg_peer(
+        Self::establish_ext(
             endpoint_sa,
             client_priv_b64,
             server_pub_b64,
             psk_b64,
+            [0, 0, 0],
+            self_ipv4,
+            self_ipv6,
+            mtu,
+            fwmark,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn establish_ext(
+        endpoint_sa: SocketAddr,
+        client_priv_b64: &str,
+        server_pub_b64: &str,
+        psk_b64: Option<&str>,
+        reserved: [u8; 3],
+        self_ipv4: Ipv4Addr,
+        self_ipv6: Option<Ipv6Addr>,
+        mtu: usize,
+        fwmark: Option<u32>,
+    ) -> io::Result<Self> {
+        Self::establish_with_fallbacks(
+            endpoint_sa,
+            &[],
+            client_priv_b64,
+            server_pub_b64,
+            psk_b64,
+            reserved,
+            self_ipv4,
+            self_ipv6,
+            mtu,
+            fwmark,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn establish_with_fallbacks(
+        endpoint_sa: SocketAddr,
+        fallback_endpoints: &[SocketAddr],
+        client_priv_b64: &str,
+        server_pub_b64: &str,
+        psk_b64: Option<&str>,
+        reserved: [u8; 3],
+        self_ipv4: Ipv4Addr,
+        self_ipv6: Option<Ipv6Addr>,
+        mtu: usize,
+        fwmark: Option<u32>,
+    ) -> io::Result<Self> {
+        let peer = get_or_dial_wg_peer_with_fallbacks(
+            endpoint_sa,
+            fallback_endpoints,
+            client_priv_b64,
+            server_pub_b64,
+            psk_b64,
+            reserved,
             self_ipv4,
             self_ipv6,
             mtu,
@@ -1163,8 +1952,14 @@ impl WireGuardUdpSession {
         Ok(Self {
             peer,
             local_port,
+            custom_dns: Vec::new(),
             rx: AsyncMutex::new(rx),
         })
+    }
+
+    pub fn with_custom_dns(mut self, custom_dns: Vec<Ipv4Addr>) -> Self {
+        self.custom_dns = custom_dns;
+        self
     }
 }
 
@@ -1178,23 +1973,17 @@ impl AsyncUdpSession for WireGuardUdpSession {
             let dst_sa = match target {
                 ProxyTargetAddr::Ip(sa) => *sa,
                 ProxyTargetAddr::Domain(d, p) => {
-                    tokio::net::lookup_host((d.as_str(), *p))
-                        .await?
-                        .next()
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "WG UDP target unresolved"))?
+                    let ip = resolve_domain_inside_wg_peer_with_dns(&self.peer, d, &self.custom_dns).await?;
+                    SocketAddr::new(ip, *p)
                 }
-            };
-            let src_ip = if dst_sa.is_ipv6() {
-                IpAddr::V6(self.peer.self_ipv6)
-            } else {
-                IpAddr::V4(self.peer.self_ipv4)
-            };
-            let Some(l3_pkt) = build_outbound_l3_udp(src_ip, self.local_port, dst_sa.ip(), dst_sa.port(), payload) else {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "WG UDP IP family mismatch"));
             };
             self.peer
                 .cmd_tx
-                .send(WgPeerCmd::SendRawL3 { l3_pkt })
+                .send(WgPeerCmd::SendUdp {
+                    local_port: self.local_port,
+                    dst_sa,
+                    payload: payload.to_vec(),
+                })
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "WG peer closed"))
         })
@@ -1219,7 +2008,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_wireguard_noise_ikpsk2_and_l3_udp_roundtrip() {
+    fn test_wireguard_noise_ikpsk2_monotonic_tai64n_and_smoltcp_udp() {
         let c_sec = X25519Secret::from([0x11; 32]);
         let s_sec = X25519Secret::from([0x22; 32]);
         let s_pub = X25519Public::from(&s_sec);
@@ -1229,18 +2018,218 @@ mod tests {
         let (_st, pkt) = WireGuardSession::initiate_handshake(&c_b64, &s_b64, None, [1, 2, 3]).unwrap();
         assert_eq!(pkt.len(), 148);
         assert_eq!(pkt[0], 1);
+        assert_eq!(&pkt[1..4], &[1, 2, 3]);
 
-        let l3 = build_outbound_l3_udp(
-            IpAddr::V4(Ipv4Addr::new(10, 66, 66, 2)),
-            51234,
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-            53,
-            b"DNS_QUERY",
+        // Verify strictly increasing TAI64N across rapid-fire calls
+        let mut prev = tai64n_now();
+        for _ in 0..50 {
+            let cur = tai64n_now();
+            assert!(cur > prev, "TAI64N must strictly increase");
+            let ns = u32::from_be_bytes([cur[8], cur[9], cur[10], cur[11]]);
+            assert!(ns < 1_000_000_000);
+            prev = cur;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wireguard_full_tunnel_slash0_route_syn_ack_tcp_and_udp_roundtrip() {
+        let c_sec = X25519Secret::from([0x21; 32]);
+        let c_pub = X25519Public::from(&c_sec);
+        let s_sec = X25519Secret::from([0x42; 32]);
+        let s_pub = X25519Public::from(&s_sec);
+        let psk = [0x77u8; 32];
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let c_priv_b64 = b64.encode(c_sec.to_bytes());
+        let s_pub_b64 = b64.encode(s_pub.as_bytes());
+        let psk_b64 = b64.encode(psk);
+
+        let srv_udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_sa = srv_udp.local_addr().unwrap();
+        let srv_udp_task = srv_udp.clone();
+
+        tokio::spawn(async move {
+            let mut phy = WgSmolPhy {
+                rx: VecDeque::new(),
+                tx: VecDeque::new(),
+                mtu: 1340,
+            };
+            let mut iface = Interface::new(IfaceConfig::new(HardwareAddress::Ip), &mut phy, SmolInstant::from_millis(0));
+            // Bind `/0` so any destination routed through the WG tunnel (`203.0.113.88:80`) is accepted on-link!
+            iface.update_ip_addrs(|a| {
+                let _ = a.push(IpCidr::new(IpAddress::v4(203, 0, 113, 88), 0));
+            });
+            let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(203, 0, 113, 88));
+            let mut sockets = SocketSet::new(vec![]);
+            let mut ts = TcpSocket::new(
+                TcpSocketBuffer::new(vec![0u8; 65536]),
+                TcpSocketBuffer::new(vec![0u8; 65536]),
+            );
+            ts.listen(80).unwrap();
+            let tcp_h = sockets.add(ts);
+
+            let mut us = SmolUdpSocket::new(
+                UdpSocketBuffer::new(vec![UdpPacketMetadata::EMPTY; 16], vec![0u8; 16384]),
+                UdpSocketBuffer::new(vec![UdpPacketMetadata::EMPTY; 16], vec![0u8; 16384]),
+            );
+            us.bind(IpListenEndpoint { addr: None, port: 53535 }).unwrap();
+            let udp_h = sockets.add(us);
+
+            let boot = Instant::now();
+            let mut rx_cipher: Option<ChaCha20Poly1305> = None;
+            let mut tx_cipher: Option<ChaCha20Poly1305> = None;
+            let mut cli_idx: u32 = 0;
+            let srv_idx: u32 = 0x99887766;
+            let mut srv_tx_ctr: u64 = 0;
+            let mut buf = [0u8; 4096];
+
+            while let Ok((n, peer)) = srv_udp_task.recv_from(&mut buf).await {
+                if n == 148 && buf[0] == 1 {
+                    cli_idx = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    let mut c_eph_arr = [0u8; 32];
+                    c_eph_arr.copy_from_slice(&buf[8..40]);
+                    let c_eph = X25519Public::from(c_eph_arr);
+
+                    let mut ck = blake2s_hash(&[WG_CONSTRUCTION]);
+                    let id_hash = blake2s_hash(&[&ck, WG_IDENTIFIER]);
+                    let mut h = blake2s_hash(&[&id_hash, s_pub.as_bytes()]);
+                    ck = wg_hkdf(&ck, c_eph.as_bytes()).0;
+                    h = blake2s_hash(&[&h, c_eph.as_bytes()]);
+
+                    let es = s_sec.diffie_hellman(&c_eph);
+                    let (ck2, k1, _) = wg_hkdf(&ck, es.as_bytes());
+                    ck = ck2;
+                    let mut dec_static = buf[40..88].to_vec();
+                    ChaCha20Poly1305::new_from_slice(&k1).unwrap()
+                        .decrypt_in_place(Nonce::from_slice(&wg_nonce(0)), &h, &mut dec_static).unwrap();
+                    assert_eq!(&dec_static[..], c_pub.as_bytes());
+                    h = blake2s_hash(&[&h, &buf[40..88]]);
+
+                    let ss = s_sec.diffie_hellman(&c_pub);
+                    let (ck3, k2, _) = wg_hkdf(&ck, ss.as_bytes());
+                    ck = ck3;
+                    let mut dec_ts = buf[88..116].to_vec();
+                    ChaCha20Poly1305::new_from_slice(&k2).unwrap()
+                        .decrypt_in_place(Nonce::from_slice(&wg_nonce(0)), &h, &mut dec_ts).unwrap();
+                    h = blake2s_hash(&[&h, &buf[88..116]]);
+
+                    let s_eph_sec = X25519Secret::from([0x66; 32]);
+                    let s_eph_pub = X25519Public::from(&s_eph_sec);
+                    ck = wg_hkdf(&ck, s_eph_pub.as_bytes()).0;
+                    h = blake2s_hash(&[&h, s_eph_pub.as_bytes()]);
+                    ck = wg_hkdf(&ck, s_eph_sec.diffie_hellman(&c_eph).as_bytes()).0;
+                    ck = wg_hkdf(&ck, s_eph_sec.diffie_hellman(&c_pub).as_bytes()).0;
+                    let (ck_psk, tau, k_empty) = wg_hkdf(&ck, &psk);
+                    ck = ck_psk;
+                    h = blake2s_hash(&[&h, &tau]);
+
+                    let mut empty_ct = Vec::new();
+                    ChaCha20Poly1305::new_from_slice(&k_empty).unwrap()
+                        .encrypt_in_place(Nonce::from_slice(&wg_nonce(0)), &h, &mut empty_ct).unwrap();
+
+                    let (k_c2s, k_s2c, _) = wg_hkdf(&ck, &[]);
+                    rx_cipher = Some(ChaCha20Poly1305::new_from_slice(&k_c2s).unwrap());
+                    tx_cipher = Some(ChaCha20Poly1305::new_from_slice(&k_s2c).unwrap());
+                    srv_tx_ctr = 0;
+
+                    let mut resp = [0u8; 92];
+                    resp[0] = 2;
+                    resp[4..8].copy_from_slice(&srv_idx.to_le_bytes());
+                    resp[8..12].copy_from_slice(&cli_idx.to_le_bytes());
+                    resp[12..44].copy_from_slice(s_eph_pub.as_bytes());
+                    resp[44..60].copy_from_slice(&empty_ct);
+                    let mac1_k = blake2s_hash(&[WG_LABEL_MAC1, c_pub.as_bytes()]);
+                    let mac1 = blake2s_mac16(&mac1_k, &resp[..60]);
+                    resp[60..76].copy_from_slice(&mac1);
+                    srv_udp_task.send_to(&resp, peer).await.unwrap();
+                } else if n >= 32 && buf[0] == 4 {
+                    if let Some(ref rc) = rx_cipher {
+                        let ctr = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                        let mut ct = buf[16..n].to_vec();
+                        if rc.decrypt_in_place(Nonce::from_slice(&wg_nonce(ctr)), b"", &mut ct).is_ok() && ct.len() >= 20 {
+                            let ihl_tot = u16::from_be_bytes([ct[2], ct[3]]) as usize;
+                            if ihl_tot <= ct.len() {
+                                phy.rx.push_back(ct[..ihl_tot].to_vec());
+                            }
+                        }
+                    }
+                }
+
+                let now_smol = SmolInstant::from_millis(boot.elapsed().as_millis() as i64);
+                let _ = iface.poll(now_smol, &mut phy, &mut sockets);
+                {
+                    let s = sockets.get_mut::<TcpSocket>(tcp_h);
+                    if s.can_recv() {
+                        let mut rtmp = [0u8; 1024];
+                        let rn = s.recv_slice(&mut rtmp).unwrap_or(0);
+                        if rn > 0 && s.can_send() {
+                            let _ = s.send_slice(b"HTTP/1.1 204 No Content\r\nX-WG: ALIVE\r\n\r\n");
+                            s.close();
+                        }
+                    }
+                }
+                {
+                    let u = sockets.get_mut::<SmolUdpSocket>(udp_h);
+                    if let Ok((upay, meta)) = u.recv() {
+                        let mut urep = b"WG_UDP_ACK:".to_vec();
+                        urep.extend_from_slice(upay);
+                        let _ = u.send_slice(&urep, meta);
+                    }
+                }
+                let _ = iface.poll(now_smol, &mut phy, &mut sockets);
+                if let Some(ref tc) = tx_cipher {
+                    while let Some(mut plain) = phy.tx.pop_front() {
+                        let pad = (16 - (plain.len() % 16)) % 16;
+                        plain.resize(plain.len() + pad, 0);
+                        tc.encrypt_in_place(Nonce::from_slice(&wg_nonce(srv_tx_ctr)), b"", &mut plain).unwrap();
+                        let mut pkt = Vec::with_capacity(16 + plain.len());
+                        pkt.push(4);
+                        pkt.extend_from_slice(&[0, 0, 0]);
+                        pkt.extend_from_slice(&cli_idx.to_le_bytes());
+                        pkt.extend_from_slice(&srv_tx_ctr.to_le_bytes());
+                        pkt.extend_from_slice(&plain);
+                        srv_tx_ctr += 1;
+                        let _ = srv_udp_task.send_to(&pkt, peer).await;
+                    }
+                }
+            }
+        });
+
+        // Dial public IP `203.0.113.88:80` from `self_ipv4 = 10.66.66.2` (`mtu = 1420`) —
+        // proves `/0` CIDR + default route + SYN-ACK `pending_open` + inner TCP & UDP all succeed!
+        let mut s = establish_wireguard_tcp_stream(
+            srv_sa,
+            &c_priv_b64,
+            &s_pub_b64,
+            Some(&psk_b64),
+            Ipv4Addr::new(10, 66, 66, 2),
+            1420,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 88)),
+            80,
+            None,
         )
+        .await
+        .expect("WireGuard inner TCP dial to external IP 203.0.113.88:80 must succeed");
+        s.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: 203.0.113.88\r\n\r\n").await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).contains("204 No Content"));
+
+        let wg_u = WireGuardUdpSession::establish(
+            srv_sa,
+            &c_priv_b64,
+            &s_pub_b64,
+            Some(&psk_b64),
+            Ipv4Addr::new(10, 66, 66, 2),
+            None,
+            1420,
+            None,
+        )
+        .await
         .unwrap();
-        let (dport, rsa, body) = parse_inbound_l3_udp(&l3).unwrap();
-        assert_eq!(dport, 53);
-        assert_eq!(rsa, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 66, 66, 2)), 51234));
-        assert_eq!(body, b"DNS_QUERY");
+        wg_u.send_to(b"PING53", &ProxyTargetAddr::Ip("203.0.113.88:53535".parse().unwrap())).await.unwrap();
+        let (udata, _) = tokio::time::timeout(Duration::from_secs(2), wg_u.recv_from()).await.unwrap().unwrap();
+        assert_eq!(udata, b"WG_UDP_ACK:PING53");
     }
 }
+

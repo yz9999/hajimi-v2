@@ -13,6 +13,9 @@ pub struct RulesDnsState {
     pub new_rule_kind: String,
     pub new_rule_pattern: String,
     pub new_rule_policy: String,
+    pub ruleset_updating: Arc<AtomicBool>,
+    pub geoip_updating: Arc<AtomicBool>,
+    pub rules_feedback: Arc<Mutex<Option<(bool, String)>>>,
 
     pub dns_fake_ip_enabled: bool,
     pub dns_ipv6_enabled: bool,
@@ -31,9 +34,12 @@ impl Default for RulesDnsState {
             new_rule_kind: "DOMAIN-SUFFIX".to_string(),
             new_rule_pattern: "openai.com".to_string(),
             new_rule_policy: "Proxy".to_string(),
+            ruleset_updating: Arc::new(AtomicBool::new(false)),
+            geoip_updating: Arc::new(AtomicBool::new(false)),
+            rules_feedback: Arc::new(Mutex::new(None)),
             dns_fake_ip_enabled: true,
             dns_ipv6_enabled: false,
-            dns_encrypted_text: "https://dns.alidns.com/dns-query\nhttps://cloudflare-dns.com/dns-query\nquic://dns.adguard-dns.com:853".to_string(),
+            dns_encrypted_text: "https://dns.alidns.com/dns-query\nhttps://doh.pub/dns-query\nhttps://cloudflare-dns.com/dns-query".to_string(),
             dns_direct_text: "223.5.5.5\n119.29.29.29\n1.1.1.1".to_string(),
             dns_test_domain: "www.cloudflare.com".to_string(),
             dns_testing: Arc::new(AtomicBool::new(false)),
@@ -47,6 +53,7 @@ pub enum RulesEvent {
     AddRule,
     DeleteRule(usize),
     RefreshRuleSets,
+    RefreshGeoIp,
 }
 
 pub enum DnsEvent {
@@ -64,21 +71,95 @@ pub fn render_rules_page(
     st: &mut RulesDnsState,
 ) -> RulesEvent {
     let mut ev = RulesEvent::None;
+    let rs_busy = st.ruleset_updating.load(Ordering::Relaxed);
+    let geo_busy = st.geoip_updating.load(Ordering::Relaxed);
+    let any_busy = rs_busy || geo_busy;
 
     page_header(
         ui,
         "智能分流规则引擎",
-        &format!(
-            "严格保持 First-Match 顺序的分块前缀树 + CN/LAN/Telegram GeoIP 库 · 共 {} 条热生效规则",
-            st.cached_rules.len()
-        ),
+        &format!("共 {} 条规则 · 按序优先匹配", st.cached_rules.len()),
         p,
         |ui| {
-            if ui.add(soft_button("热更新远程 RULE-SET", p.accent, p.is_light)).clicked() {
+            let rs_lbl = if rs_busy { "更新中..." } else { "规则更新" };
+            if ui
+                .add_enabled(!any_busy, soft_button(rs_lbl, p.accent, p.is_light))
+                .on_hover_text("同步配置文件引用的远程 RULE-SET 规则集并热重载")
+                .clicked()
+            {
                 ev = RulesEvent::RefreshRuleSets;
+            }
+            ui.add_space(6.0_f32);
+            let geo_lbl = if geo_busy { "更新中..." } else { "GeoIP更新" };
+            if ui
+                .add_enabled(!any_busy, soft_button(geo_lbl, p.upload, p.is_light))
+                .on_hover_text("在线下载最新 Country.mmdb 本地 IP 库（支持直连/代理自动回退）并即时热生效")
+                .clicked()
+            {
+                ev = RulesEvent::RefreshGeoIp;
             }
         },
     );
+
+    // Clear visual feedback strip for `规则更新` and `GeoIP更新`
+    if any_busy {
+        ui.add_space(8.0_f32);
+        let active_col = if geo_busy { p.upload } else { p.accent };
+        let status_txt = if geo_busy {
+            "正在下载最新 Country.mmdb 本地 IP 库（支持直连与代理自动回退）..."
+        } else {
+            "正在并发同步远程 RULE-SET 规则源并重编译分流树..."
+        };
+        egui::Frame::none()
+            .fill(active_col.gamma_multiply(0.12_f32))
+            .rounding(Rounding::same(p.inner_rounding))
+            .stroke(Stroke::new(1.0_f32, active_col.gamma_multiply(0.45_f32)))
+            .inner_margin(Margin::symmetric(12.0_f32, 7.5_f32))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(status_txt).size(12.0_f32).strong().color(active_col));
+                });
+            });
+    } else {
+        let fb_opt = st.rules_feedback.lock().ok().and_then(|g| g.clone());
+        if let Some((ok, msg)) = fb_opt {
+            ui.add_space(8.0_f32);
+            let col = if ok { p.success } else { p.danger };
+            let mut dismiss = false;
+            egui::Frame::none()
+                .fill(col.gamma_multiply(0.12_f32))
+                .rounding(Rounding::same(p.inner_rounding))
+                .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.45_f32)))
+                .inner_margin(Margin::symmetric(12.0_f32, 7.0_f32))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("✕").clicked() {
+                                dismiss = true;
+                            }
+                            let rw = (ui.available_width() - 6.0_f32).max(100.0_f32);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(rw, 19.0_f32),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(rw);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&msg).size(12.0_f32).strong().color(col))
+                                            .truncate(),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                });
+            if dismiss {
+                if let Ok(mut g) = st.rules_feedback.lock() {
+                    *g = None;
+                }
+            }
+        }
+    }
 
     if cache.outbound_mode != "rule" {
         ui.add_space(8.0_f32);
@@ -91,11 +172,11 @@ pub fn render_rules_page(
             .show(ui, |ui| {
                 let note = if cache.outbound_mode == "global" {
                     format!(
-                        "提示：当前处于【全局代理】模式，内核已自动跳过下方所有分流与 REJECT 阻断规则，公网流量统一走 [{}]。",
+                        "提示：当前处于【全局代理】模式，公网流量统一走 [{}]。",
                         cache.global_outbound
                     )
                 } else {
-                    "提示：当前处于【全局直连】模式，所有连接均经本地物理网卡直连透传。".to_string()
+                    "提示：当前处于【全局直连】模式，所有连接均经物理网卡直连透传。".to_string()
                 };
                 ui.label(RichText::new(note).size(12.0_f32).color(p.text_primary));
             });
@@ -105,15 +186,18 @@ pub fn render_rules_page(
 
     // Quick Add-Rule Composer + Search Bar
     SurfaceCard::compact(p, false).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0_f32, 6.0_f32);
             egui::ComboBox::from_id_salt("rule_kind_combo")
                 .selected_text(&st.new_rule_kind)
-                .width(136.0_f32)
+                .width(132.0_f32)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for k in [
                         "DOMAIN-SUFFIX",
                         "DOMAIN",
                         "DOMAIN-KEYWORD",
+                        "GEOSITE",
                         "IP-CIDR",
                         "GEOIP",
                         "PROCESS-NAME",
@@ -124,12 +208,13 @@ pub fn render_rules_page(
                 });
             ui.add(
                 egui::TextEdit::singleline(&mut st.new_rule_pattern)
-                    .hint_text("匹配内容 (如 google.com / chrome.exe)")
-                    .desired_width(190.0_f32),
+                    .hint_text("匹配内容 (如 google.com)")
+                    .desired_width(165.0_f32),
             );
             egui::ComboBox::from_id_salt("rule_policy_combo")
                 .selected_text(&st.new_rule_policy)
-                .width(120.0_f32)
+                .width(114.0_f32)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for pol in ["Proxy", "DIRECT", "REJECT"] {
                         ui.selectable_value(&mut st.new_rule_policy, pol.to_string(), pol);
@@ -144,13 +229,12 @@ pub fn render_rules_page(
                 ev = RulesEvent::AddRule;
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.rule_search)
-                        .hint_text("过滤规则关键字...")
-                        .desired_width(175.0_f32),
-                );
-            });
+            let search_w = (ui.available_width() - 4.0_f32).clamp(130.0_f32, 200.0_f32);
+            ui.add(
+                egui::TextEdit::singleline(&mut st.rule_search)
+                    .hint_text("过滤规则关键字...")
+                    .desired_width(search_w),
+            );
         });
     });
 
@@ -159,12 +243,12 @@ pub fn render_rules_page(
     // Rules Table
     let q = st.rule_search.trim().to_ascii_lowercase();
     SurfaceCard::panel(p).show(ui, |ui| {
-        let total_w = ui.available_width();
-        let w_idx = 54.0_f32;
-        let w_kind = 148.0_f32;
-        let w_pol = 132.0_f32;
-        let w_act = 62.0_f32;
-        let w_pat = (total_w - w_idx - w_kind - w_pol - w_act - 42.0_f32).max(150.0_f32);
+        let total_w = (ui.available_width() - 8.0_f32).max(400.0_f32);
+        let w_idx = 46.0_f32;
+        let w_kind = (total_w * 0.24_f32).clamp(104.0_f32, 148.0_f32);
+        let w_pol = (total_w * 0.20_f32).clamp(84.0_f32, 132.0_f32);
+        let w_act = 56.0_f32;
+        let w_pat = (total_w - w_idx - w_kind - w_pol - w_act - 38.0_f32).max(96.0_f32);
 
         ui.horizontal(|ui| {
             ui.add_sized([w_idx, 20.0], egui::Label::new(RichText::new("序号").size(11.5).strong().color(p.text_secondary)));
@@ -261,7 +345,7 @@ pub fn render_dns_page(
             page_header(
                 ui,
                 "加密 DNS 与防环路解析引擎",
-                "内置 DoH (HTTP/2 多路复用连接池)、DoQ (QUIC RFC 9250)、DoT (TLS 1.3 会话票据)、Fake-IP 双栈防溢出与物理出口直绑",
+                "DoH / DoQ / DoT 加密解析 · Fake-IP 防污染",
                 p,
                 |ui| {
                     if ui.add(soft_button("清空 DNS 缓存", p.upload, p.is_light)).clicked() {
@@ -275,9 +359,10 @@ pub fn render_dns_page(
 
             ui.add_space(12.0_f32);
 
+            let narrow_dns = ui.available_width() < 580.0_f32;
             SurfaceCard::panel(p).show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    cols[0].horizontal(|ui| {
+                if narrow_dns {
+                    ui.horizontal(|ui| {
                         let mut f = st.dns_fake_ip_enabled;
                         if pill_switch(ui, "dns_sw_fakeip", &mut f, p) {
                             st.dns_fake_ip_enabled = f;
@@ -287,8 +372,8 @@ pub fn render_dns_page(
                             ui.label(RichText::new("仅对 QTYPE=A 秒回合成 IP，具备池满自动环绕淘汰与防污染保护").size(11.3_f32).color(p.text_secondary));
                         });
                     });
-
-                    cols[1].horizontal(|ui| {
+                    ui.add_space(8.0_f32);
+                    ui.horizontal(|ui| {
                         let mut v6 = st.dns_ipv6_enabled;
                         if pill_switch(ui, "dns_sw_ipv6", &mut v6, p) {
                             st.dns_ipv6_enabled = v6;
@@ -298,10 +383,35 @@ pub fn render_dns_page(
                             ui.label(RichText::new("开启后同时查询 A 与 AAAA 记录，自动错峰竞速连接").size(11.3_f32).color(p.text_secondary));
                         });
                     });
-                });
+                } else {
+                    ui.columns(2, |cols| {
+                        cols[0].horizontal(|ui| {
+                            let mut f = st.dns_fake_ip_enabled;
+                            if pill_switch(ui, "dns_sw_fakeip", &mut f, p) {
+                                st.dns_fake_ip_enabled = f;
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Fake-IP 增强模式 (198.18.0.0/15)").size(13.2_f32).strong().color(p.text_primary));
+                                ui.label(RichText::new("仅对 QTYPE=A 秒回合成 IP，具备池满自动环绕淘汰与防污染保护").size(11.3_f32).color(p.text_secondary));
+                            });
+                        });
+
+                        cols[1].horizontal(|ui| {
+                            let mut v6 = st.dns_ipv6_enabled;
+                            if pill_switch(ui, "dns_sw_ipv6", &mut v6, p) {
+                                st.dns_ipv6_enabled = v6;
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("双栈 AAAA 解析 (Happy Eyeballs v2)").size(13.2_f32).strong().color(p.text_primary));
+                                ui.label(RichText::new("开启后同时查询 A 与 AAAA 记录，自动错峰竞速连接").size(11.3_f32).color(p.text_secondary));
+                            });
+                        });
+                    });
+                }
 
                 ui.add_space(10.0_f32);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0_f32, 6.0_f32);
                     ui.label(RichText::new("一键推荐预设:").size(12.0_f32).color(p.text_secondary));
                     if ui.add(soft_button("国内外高速混合 (推荐)", p.accent, p.is_light)).clicked() {
                         ev = DnsEvent::ApplyPreset("hybrid");
@@ -317,41 +427,68 @@ pub fn render_dns_page(
 
             ui.add_space(12.0_f32);
 
-            ui.columns(2, |cols| {
-                SurfaceCard::panel(p).show(&mut cols[0], |ui| {
+            if narrow_dns {
+                SurfaceCard::panel(p).show(ui, |ui| {
                     ui.label(RichText::new("加密 DNS 上游服务器 (每行一个)").size(13.8_f32).strong().color(p.text_primary));
                     ui.label(RichText::new("支持 https:// (DoH H2 复用)、quic:// (DoQ)、tls:// (DoT)").size(11.3_f32).color(p.text_secondary));
                     ui.add_space(6.0_f32);
                     ui.add(
                         egui::TextEdit::multiline(&mut st.dns_encrypted_text)
-                            .desired_rows(6)
+                            .desired_rows(5)
                             .desired_width(ui.available_width())
                             .font(egui::TextStyle::Monospace),
                     );
                 });
-
-                SurfaceCard::panel(p).show(&mut cols[1], |ui| {
+                ui.add_space(10.0_f32);
+                SurfaceCard::panel(p).show(ui, |ui| {
                     ui.label(RichText::new("基础 Bootstrap UDP/TCP DNS (每行一个)").size(13.8_f32).strong().color(p.text_primary));
                     ui.label(RichText::new("绑定物理网卡出口，专用于解析代理节点自身域名与防环路保底").size(11.3_f32).color(p.text_secondary));
                     ui.add_space(6.0_f32);
                     ui.add(
                         egui::TextEdit::multiline(&mut st.dns_direct_text)
-                            .desired_rows(6)
+                            .desired_rows(5)
                             .desired_width(ui.available_width())
                             .font(egui::TextStyle::Monospace),
                     );
                 });
-            });
+            } else {
+                ui.columns(2, |cols| {
+                    SurfaceCard::panel(p).show(&mut cols[0], |ui| {
+                        ui.label(RichText::new("加密 DNS 上游服务器 (每行一个)").size(13.8_f32).strong().color(p.text_primary));
+                        ui.label(RichText::new("支持 https:// (DoH H2 复用)、quic:// (DoQ)、tls:// (DoT)").size(11.3_f32).color(p.text_secondary));
+                        ui.add_space(6.0_f32);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut st.dns_encrypted_text)
+                                .desired_rows(6)
+                                .desired_width(ui.available_width())
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
+
+                    SurfaceCard::panel(p).show(&mut cols[1], |ui| {
+                        ui.label(RichText::new("基础 Bootstrap UDP/TCP DNS (每行一个)").size(13.8_f32).strong().color(p.text_primary));
+                        ui.label(RichText::new("绑定物理网卡出口，专用于解析代理节点自身域名与防环路保底").size(11.3_f32).color(p.text_secondary));
+                        ui.add_space(6.0_f32);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut st.dns_direct_text)
+                                .desired_rows(6)
+                                .desired_width(ui.available_width())
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
+                });
+            }
 
             ui.add_space(12.0_f32);
 
             SurfaceCard::panel(p).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 6.0_f32);
                     ui.label(RichText::new("实时 DNS 解析探测:").size(13.2_f32).strong().color(p.text_primary));
                     ui.add(
                         egui::TextEdit::singleline(&mut st.dns_test_domain)
                             .hint_text("输入测试域名，例如 www.google.com")
-                            .desired_width(240.0_f32),
+                            .desired_width(210.0_f32),
                     );
                     let btn_txt = if is_testing { "解析中..." } else { "立即测试解析" };
                     if ui.add_enabled(!is_testing, primary_button(btn_txt, p)).clicked() {
@@ -360,7 +497,6 @@ pub fn render_dns_page(
 
                     if let Ok(guard) = st.dns_test_result.lock() {
                         if let Some((ok, ref msg)) = *guard {
-                            ui.add_space(8.0_f32);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(msg)

@@ -1,13 +1,14 @@
 //! 19-Protocol Node Matrix with Per-Protocol Isolated Config Modal & Share-Link Import (`v0.9.4`).
 
 use crate::components::widgets::{
-    latency_badge_compact, page_header, pill_switch, primary_button, protocol_badge_compact,
-    security_badge_compact, signal_bars_compact, soft_button, SurfaceCard,
+    latency_badge_compact, modal_window_frame, page_header, pill_switch, primary_button,
+    protocol_badge_compact, render_modal_backdrop, security_badge_compact, signal_bars_compact,
+    soft_button, SurfaceCard,
 };
 use crate::state::{short_protocol_badge, NodeSecurityTier, UiRuntimeCache};
 use crate::theme::Palette;
 use eframe::egui::{
-    self, Align, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
 };
 
 pub const ALL_PROTOCOLS: &[(&str, &str, u16)] = &[
@@ -15,20 +16,20 @@ pub const ALL_PROTOCOLS: &[(&str, &str, u16)] = &[
     ("vmess", "VMess (AEAD / WS / gRPC)", 443),
     ("trojan", "Trojan (TLS / WS / gRPC)", 443),
     ("hysteria2", "Hysteria 2 (QUIC / Salamander)", 443),
-    ("tuic", "TUIC v5 (QUIC / 0-RTT)", 443),
+    ("tuic", "TUIC v4 / v5 (QUIC / 0-RTT)", 443),
     ("mieru", "Mieru (TCP / UDP 抗探测)", 20011),
     ("sudoku", "Sudoku (ASCII / Entropy / UoT)", 20012),
     ("qveil", "QVeil (ML-KEM-768 抗量子双态)", 31403),
     ("ss", "Shadowsocks (AEAD)", 8388),
     ("ss2022", "Shadowsocks 2022 (BLAKE3)", 8388),
     ("anytls", "AnyTLS (TLS 填充多路复用)", 443),
-    ("snell", "Snell v4 (Argon2id AEAD)", 20003),
+    ("snell", "Snell v1–v6 (Argon2id / AEAD)", 20003),
     ("trusttunnel", "TrustTunnel (HTTP/2 MASQUE)", 443),
     ("wireguard", "WireGuard (Noise_IKpsk2 双栈)", 51820),
     ("hysteria", "Hysteria v1 (QUIC)", 20009),
     ("ssr", "ShadowsocksR (协议/混淆)", 20020),
     ("ssh", "SSH v2 隧道", 22),
-    ("socks5", "SOCKS5 (含 TLS / UDP)", 1080),
+    ("socks5", "SOCKS 5 / 4a / 4 代理", 1080),
     ("http", "HTTP / HTTPS 代理", 443),
 ];
 
@@ -83,6 +84,7 @@ pub struct NodeConfigForm {
     pub ws_host: String,
     pub grpc_service: String,
     pub vless_flow: String,
+    pub client_fingerprint: String,
 
     // TLS / REALITY
     pub security_mode: String, // "tls" | "reality" | "none"
@@ -110,11 +112,13 @@ pub struct NodeConfigForm {
     pub hy_ports: String,
     pub hy1_protocol: String,
 
-    // TUIC v5 dedicated
+    // TUIC v4 / v5 dedicated
+    pub tuic_version: String,
     pub tuic_cc: String,
     pub tuic_udp_mode: String,
     pub tuic_reduce_rtt: bool,
     pub tuic_disable_sni: bool,
+    pub socks_version: String,
 
     // Mieru dedicated
     pub mieru_transport: String,
@@ -136,8 +140,12 @@ pub struct NodeConfigForm {
 
     // Snell / SSR dedicated
     pub snell_version: String,
+    pub snell_reuse: bool,
+    pub snell_v6_mode: String,
+    pub snell_udp_port: String,
     pub obfs_mode: String,
     pub obfs_host: String,
+    pub obfs_uri: String,
     pub ssr_protocol: String,
     pub ssr_protocol_param: String,
     pub ssr_obfs: String,
@@ -175,6 +183,7 @@ impl Default for NodeConfigForm {
             ws_host: String::new(),
             grpc_service: "grpc".to_string(),
             vless_flow: "xtls-rprx-vision".to_string(),
+            client_fingerprint: String::new(),
             security_mode: "reality".to_string(),
             tls_enabled: true,
             sni: String::new(),
@@ -195,10 +204,12 @@ impl Default for NodeConfigForm {
             down_mbps: "500".to_string(),
             hy_ports: String::new(),
             hy1_protocol: "udp".to_string(),
+            tuic_version: "5".to_string(),
             tuic_cc: "bbr".to_string(),
             tuic_udp_mode: "native".to_string(),
             tuic_reduce_rtt: true,
             tuic_disable_sni: false,
+            socks_version: "5".to_string(),
             mieru_transport: "TCP".to_string(),
             mieru_multiplexing: "MULTIPLEXING_LOW".to_string(),
             mieru_mtu: "1400".to_string(),
@@ -211,11 +222,15 @@ impl Default for NodeConfigForm {
             sudoku_pad_max: "15".to_string(),
             sudoku_http_mask: true,
             sudoku_mask_mode: "legacy".to_string(),
-            sudoku_mask_host: "example.com".to_string(),
+            sudoku_mask_host: String::new(),
             sudoku_mask_path: String::new(),
             snell_version: "4".to_string(),
+            snell_reuse: true,
+            snell_v6_mode: "default".to_string(),
+            snell_udp_port: String::new(),
             obfs_mode: "none".to_string(),
             obfs_host: String::new(),
+            obfs_uri: "/".to_string(),
             ssr_protocol: "origin".to_string(),
             ssr_protocol_param: String::new(),
             ssr_obfs: "plain".to_string(),
@@ -260,6 +275,277 @@ impl NodeConfigForm {
         }
     }
 
+    pub fn from_node_spec(spec: &hajimi_core::hajimi_protocol::quic_mux::OutboundNodeSpec) -> Self {
+        use hajimi_core::hajimi_protocol::quic_mux::OutboundProtocolKind;
+
+        let mut f = Self::default();
+        let proto = match spec.kind {
+            OutboundProtocolKind::QVeil => "qveil",
+            OutboundProtocolKind::Hysteria => "hysteria",
+            OutboundProtocolKind::Hysteria2 => "hysteria2",
+            OutboundProtocolKind::TuicV5 => "tuic",
+            OutboundProtocolKind::TrustTunnelMasque => "trusttunnel",
+            OutboundProtocolKind::VlessRealityVision => "vless",
+            OutboundProtocolKind::Trojan => "trojan",
+            OutboundProtocolKind::VmessAead => "vmess",
+            OutboundProtocolKind::Shadowsocks2022 => "ss2022",
+            OutboundProtocolKind::ShadowsocksAead => "ss",
+            OutboundProtocolKind::ShadowsocksR => "ssr",
+            OutboundProtocolKind::Socks5Out => "socks5",
+            OutboundProtocolKind::HttpOut => "http",
+            OutboundProtocolKind::WireGuard => "wireguard",
+            OutboundProtocolKind::SshV2 => "ssh",
+            OutboundProtocolKind::SnellV5 => "snell",
+            OutboundProtocolKind::AnyTls => "anytls",
+            OutboundProtocolKind::Sudoku => "sudoku",
+            OutboundProtocolKind::Mieru => "mieru",
+            OutboundProtocolKind::Direct | OutboundProtocolKind::Reject => "vless",
+        };
+        f.apply_protocol_defaults(proto);
+        f.editing_original_name = Some(spec.name.clone());
+        f.name = spec.name.clone();
+        f.server = spec.server.clone();
+        f.port = spec.port.to_string();
+
+        f.uuid = spec.uuid.clone().unwrap_or_default();
+        f.username = spec.username.clone().unwrap_or_default();
+        f.password = spec
+            .credential
+            .clone()
+            .or_else(|| spec.opt("psk").map(str::to_string))
+            .or_else(|| spec.opt("auth-str").map(str::to_string))
+            .unwrap_or_default();
+        if let Some(ref c) = spec.cipher {
+            if !c.is_empty() {
+                f.cipher = c.clone();
+            }
+        }
+        if let Some(aid) = spec.opt("alterId") {
+            f.alter_id = aid.to_string();
+        }
+
+        f.tls_enabled = spec.tls;
+        f.skip_cert_verify = spec.skip_cert_verify;
+        f.sni = spec.sni.clone().unwrap_or_default();
+        f.alpn = spec.opt("alpn").unwrap_or("").to_string();
+        f.udp_enabled = spec.flag("udp-relay", true);
+
+        f.network = spec.opt("network").unwrap_or("tcp").to_ascii_lowercase();
+        if f.network == "grpc" {
+            let raw_svc = spec
+                .opt("grpc-service-name")
+                .or_else(|| spec.opt("path"))
+                .unwrap_or("grpc");
+            f.grpc_service = raw_svc
+                .trim_start_matches('/')
+                .trim_end_matches("/Tun")
+                .to_string();
+        } else {
+            if let Some(p) = spec.ws_path.as_deref().or_else(|| spec.opt("path")) {
+                f.ws_path = p.to_string();
+            }
+            f.ws_host = spec.opt("ws-host").unwrap_or("").to_string();
+        }
+
+        f.vless_flow = spec.opt("flow").unwrap_or("none").to_string();
+        f.client_fingerprint = spec.opt("client-fingerprint").unwrap_or("").to_string();
+        f.reality_pubkey = spec
+            .opt("reality-public-key")
+            .or_else(|| if proto == "vless" { spec.opt("public-key") } else { None })
+            .unwrap_or("")
+            .to_string();
+        f.reality_short_id = spec
+            .opt("short-id")
+            .or_else(|| spec.opt("sid"))
+            .unwrap_or("")
+            .to_string();
+        f.security_mode = if !f.reality_pubkey.is_empty() {
+            "reality".to_string()
+        } else if spec.tls {
+            "tls".to_string()
+        } else {
+            "none".to_string()
+        };
+
+        // QVeil
+        if proto == "qveil" {
+            f.qveil_pubkey = spec
+                .opt("public-key")
+                .or_else(|| spec.opt("pubkey"))
+                .or(spec.credential.as_deref())
+                .unwrap_or("")
+                .to_string();
+            if let Some(sid) = spec.opt("short-id").or_else(|| spec.opt("sid")) {
+                f.qveil_sid = sid.to_string();
+            }
+            if let Some(m) = spec.opt("mode").or_else(|| spec.opt("transport-mode")) {
+                f.qveil_mode = m.to_string();
+            }
+            if let Some(h) = spec.opt("hop-ports").or_else(|| spec.opt("hop")) {
+                f.qveil_hop = h.to_string();
+            }
+            if let Some(hi) = spec.opt("hop-interval").or_else(|| spec.opt("hop_int")) {
+                f.qveil_hop_int = hi.to_string();
+            }
+            if let Some(fec) = spec.opt("fec") {
+                f.qveil_fec = fec.to_string();
+            }
+        }
+
+        // Hysteria2 / Hysteria v1
+        let obfs_raw = spec.opt("obfs").unwrap_or("");
+        f.hy2_obfs_enabled = obfs_raw.eq_ignore_ascii_case("salamander");
+        f.hy2_obfs_password = spec
+            .opt("obfs-password")
+            .unwrap_or(if proto == "hysteria" { obfs_raw } else { "" })
+            .to_string();
+        if let Some(up) = spec.opt("up") {
+            f.up_mbps = up.to_string();
+        }
+        if let Some(dn) = spec.opt("down") {
+            f.down_mbps = dn.to_string();
+        }
+        if let Some(ports) = spec.opt("ports").or_else(|| spec.opt("hop-ports")) {
+            f.hy_ports = ports.to_string();
+        }
+        if let Some(pr) = spec.opt("protocol") {
+            f.hy1_protocol = pr.to_string();
+        }
+
+        // TUIC v4 / v5 & SOCKS version
+        if let Some(tv) = spec.opt("version") {
+            f.tuic_version = tv.trim_start_matches(['v', 'V']).to_string();
+        } else if proto == "tuic" && f.uuid.is_empty() && spec.opt("token").is_some() {
+            f.tuic_version = "4".to_string();
+            f.password = spec.opt("token").unwrap_or("").to_string();
+        }
+        if let Some(sv) = spec.opt("socks-version").or_else(|| if proto == "socks5" { spec.opt("version") } else { None }) {
+            f.socks_version = sv.to_string();
+        }
+        if let Some(cc) = spec.opt("congestion-controller") {
+            f.tuic_cc = cc.to_string();
+        }
+        if let Some(um) = spec.opt("udp-relay-mode") {
+            f.tuic_udp_mode = um.to_string();
+        }
+        f.tuic_reduce_rtt = spec.flag("reduce-rtt", false);
+        f.tuic_disable_sni = spec.flag("disable-sni", false);
+
+        // Mieru
+        if let Some(tr) = spec.opt("transport") {
+            f.mieru_transport = tr.to_ascii_uppercase();
+        } else if f.network.eq_ignore_ascii_case("udp") {
+            f.mieru_transport = "UDP".to_string();
+        }
+        if let Some(mx) = spec.opt("multiplexing") {
+            f.mieru_multiplexing = mx.to_string();
+        }
+        if let Some(mtu) = spec.opt("mtu") {
+            f.mieru_mtu = mtu.to_string();
+            f.wg_mtu = mtu.to_string();
+        }
+
+        // Sudoku
+        if proto == "sudoku" {
+            f.sudoku_key = spec
+                .opt("key")
+                .or(spec.credential.as_deref())
+                .unwrap_or("")
+                .to_string();
+            if let Some(ae) = spec.opt("aead-method") {
+                f.sudoku_aead = ae.to_string();
+            }
+            if let Some(tt) = spec.opt("table-type") {
+                f.sudoku_table_type = tt.to_string();
+            }
+            f.sudoku_custom_table = spec.opt("custom-table").unwrap_or("").to_string();
+            f.sudoku_pure_downlink = spec.flag("enable-pure-downlink", true);
+            if let Some(pmin) = spec.opt("padding-min") {
+                f.sudoku_pad_min = pmin.to_string();
+            }
+            if let Some(pmax) = spec.opt("padding-max") {
+                f.sudoku_pad_max = pmax.to_string();
+            }
+            let disable_mask = spec.flag("disable-http-mask", false);
+            f.sudoku_http_mask = if disable_mask {
+                false
+            } else {
+                spec.flag("http-mask", true)
+            };
+            if let Some(mm) = spec.opt("http-mask-mode") {
+                f.sudoku_mask_mode = mm.to_string();
+            }
+            f.sudoku_mask_host = spec.opt("http-mask-host").unwrap_or("").to_string();
+            f.sudoku_mask_path = spec.opt("http-mask-path-root").unwrap_or("").to_string();
+        }
+
+        // Snell & SSR
+        if let Some(ver) = spec.opt("version") {
+            f.snell_version = ver.trim_start_matches(['v', 'V']).to_string();
+        }
+        f.snell_reuse = spec.flag("reuse", false);
+        if proto == "snell" {
+            if let Some(m6) = spec.opt("mode") {
+                f.snell_v6_mode = m6.to_string();
+            }
+            if let Some(up_p) = spec.opt("udp-port") {
+                f.snell_udp_port = up_p.to_string();
+            }
+            if let Some(ou) = spec.opt("obfs-uri") {
+                f.obfs_uri = ou.to_string();
+            }
+        }
+        if !obfs_raw.is_empty() {
+            f.obfs_mode = obfs_raw.to_string();
+            f.ssr_obfs = obfs_raw.to_string();
+        }
+        if let Some(oh) = spec.opt("obfs-host") {
+            f.obfs_host = oh.to_string();
+        }
+        if let Some(pr) = spec.opt("protocol") {
+            f.ssr_protocol = pr.to_string();
+        }
+        if let Some(pp) = spec.opt("protocol-param") {
+            f.ssr_protocol_param = pp.to_string();
+        }
+        if let Some(op) = spec.opt("obfs-param") {
+            f.ssr_obfs_param = op.to_string();
+        }
+
+        // WireGuard & SSH
+        f.wg_private_key = spec
+            .opt("private-key")
+            .or_else(|| if proto == "wireguard" { spec.credential.as_deref() } else { None })
+            .unwrap_or("")
+            .to_string();
+        f.wg_peer_pubkey = spec
+            .opt("peer-public-key")
+            .or_else(|| spec.opt("public-key"))
+            .unwrap_or("")
+            .to_string();
+        f.wg_preshared_key = spec
+            .opt("pre-shared-key")
+            .or_else(|| spec.opt("preshared-key"))
+            .unwrap_or("")
+            .to_string();
+        if let Some(ip) = spec.opt("self-ip").or_else(|| spec.opt("ip")) {
+            f.wg_ip = ip.to_string();
+        }
+        f.wg_ipv6 = spec
+            .opt("self-ip-v6")
+            .or_else(|| spec.opt("ipv6"))
+            .unwrap_or("")
+            .to_string();
+        if proto == "ssh" {
+            f.ssh_private_key = spec.opt("private-key").unwrap_or("").to_string();
+            f.ssh_use_privkey = !f.ssh_private_key.is_empty();
+            f.ssh_host_key = spec.opt("host-key").unwrap_or("").to_string();
+        }
+
+        f
+    }
+
+    #[allow(dead_code)]
     pub fn from_node_json(v: &serde_json::Value) -> Self {
         let mut f = Self::default();
         let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -582,6 +868,9 @@ impl NodeConfigForm {
                 if !self.vless_flow.trim().is_empty() && self.vless_flow != "none" {
                     y.push_str(&format!("    flow: {}\n", yaml_q(&self.vless_flow)));
                 }
+                if !self.client_fingerprint.trim().is_empty() {
+                    y.push_str(&format!("    client-fingerprint: {}\n", yaml_q(&self.client_fingerprint)));
+                }
                 append_carrier(&mut y, &self.network, &self.ws_path, &self.ws_host, &self.grpc_service);
                 match self.security_mode.as_str() {
                     "reality" => {
@@ -686,11 +975,19 @@ impl NodeConfigForm {
                 y.push_str(&format!("    skip-cert-verify: {}\n", self.skip_cert_verify));
             }
             "tuic" => {
-                if self.uuid.trim().is_empty() {
-                    return Err("请填写 TUIC v5 UUID".to_string());
+                if self.tuic_version == "4" {
+                    if self.password.trim().is_empty() {
+                        return Err("请填写 TUIC v4 Token".to_string());
+                    }
+                    y.push_str("    version: 4\n");
+                    y.push_str(&format!("    token: {}\n", yaml_q(&self.password)));
+                } else {
+                    if self.uuid.trim().is_empty() {
+                        return Err("请填写 TUIC v5 UUID".to_string());
+                    }
+                    y.push_str(&format!("    uuid: {}\n", yaml_q(&self.uuid)));
+                    y.push_str(&format!("    password: {}\n", yaml_q(&self.password)));
                 }
-                y.push_str(&format!("    uuid: {}\n", yaml_q(&self.uuid)));
-                y.push_str(&format!("    password: {}\n", yaml_q(&self.password)));
                 y.push_str(&format!("    congestion-controller: {}\n", yaml_q(&self.tuic_cc)));
                 y.push_str(&format!("    udp-relay-mode: {}\n", yaml_q(&self.tuic_udp_mode)));
                 y.push_str(&format!("    reduce-rtt: {}\n", self.tuic_reduce_rtt));
@@ -735,15 +1032,15 @@ impl NodeConfigForm {
                 }
                 y.push_str(&format!("    http-mask: {}\n", self.sudoku_http_mask));
                 if self.sudoku_http_mask {
-                    y.push_str("    http-mask-options:\n");
-                    y.push_str(&format!("      mode: {}\n", yaml_q(&self.sudoku_mask_mode)));
+                    y.push_str(&format!("    http-mask-mode: {}\n", yaml_q(&self.sudoku_mask_mode)));
                     if !self.sudoku_mask_host.trim().is_empty() {
-                        y.push_str(&format!("      host: {}\n", yaml_q(&self.sudoku_mask_host)));
+                        y.push_str(&format!("    http-mask-host: {}\n", yaml_q(&self.sudoku_mask_host)));
                     }
                     if !self.sudoku_mask_path.trim().is_empty() {
-                        y.push_str(&format!("      path-root: {}\n", yaml_q(&self.sudoku_mask_path)));
+                        y.push_str(&format!("    http-mask-path-root: {}\n", yaml_q(&self.sudoku_mask_path)));
                     }
                 }
+                y.push_str(&format!("    udp: {}\n", self.udp_enabled));
             }
             "ss" | "ss2022" => {
                 if self.password.trim().is_empty() {
@@ -782,17 +1079,40 @@ impl NodeConfigForm {
                 append_alpn(&mut y, &self.alpn);
             }
             "snell" => {
-                if self.password.trim().is_empty() {
+                let psk_t = self.password.trim();
+                if psk_t.is_empty() {
                     return Err("请填写 Snell 预共享密钥 (PSK)".to_string());
                 }
-                y.push_str(&format!("    psk: {}\n", yaml_q(&self.password)));
-                y.push_str(&format!("    version: {}\n", self.snell_version.trim().parse::<u8>().unwrap_or(4)));
+                let ver_n = self.snell_version.trim().parse::<u8>().unwrap_or(4).clamp(1, 6);
+                if ver_n == 6 && self.snell_v6_mode != "unsafe-raw" && !(12..=255).contains(&psk_t.len()) {
+                    return Err("Snell v6 (非 unsafe-raw 模式) 要求 PSK 长度在 12~255 字节之间".to_string());
+                }
+                y.push_str(&format!("    psk: {}\n", yaml_q(psk_t)));
+                y.push_str(&format!("    version: {ver_n}\n"));
                 y.push_str(&format!("    udp: {}\n", self.udp_enabled));
-                if self.obfs_mode != "none" && !self.obfs_mode.trim().is_empty() {
+                if ver_n >= 4 {
+                    y.push_str(&format!("    reuse: {}\n", self.snell_reuse));
+                }
+                if let Ok(uport) = self.snell_udp_port.trim().parse::<u16>() {
+                    if uport > 0 {
+                        y.push_str(&format!("    udp-port: {uport}\n"));
+                    }
+                }
+                if ver_n == 6 {
+                    y.push_str(&format!("    mode: {}\n", yaml_q(&self.snell_v6_mode)));
+                } else if self.obfs_mode != "none" && !self.obfs_mode.trim().is_empty() {
+                    let eff_obfs = if ver_n >= 4 && self.obfs_mode == "tls" {
+                        "http"
+                    } else {
+                        self.obfs_mode.as_str()
+                    };
                     y.push_str("    obfs-opts:\n");
-                    y.push_str(&format!("      mode: {}\n", yaml_q(&self.obfs_mode)));
+                    y.push_str(&format!("      mode: {}\n", yaml_q(eff_obfs)));
                     if !self.obfs_host.trim().is_empty() {
                         y.push_str(&format!("      host: {}\n", yaml_q(&self.obfs_host)));
+                    }
+                    if eff_obfs == "http" && !self.obfs_uri.trim().is_empty() && self.obfs_uri.trim() != "/" {
+                        y.push_str(&format!("      uri: {}\n", yaml_q(&self.obfs_uri)));
                     }
                 }
             }
@@ -805,6 +1125,7 @@ impl NodeConfigForm {
                     y.push_str(&format!("    sni: {}\n", yaml_q(&self.sni)));
                 }
                 append_alpn(&mut y, &self.alpn);
+                y.push_str(&format!("    udp: {}\n", self.udp_enabled));
             }
             "wireguard" => {
                 if self.wg_private_key.trim().is_empty() || self.wg_peer_pubkey.trim().is_empty() {
@@ -838,10 +1159,22 @@ impl NodeConfigForm {
                     y.push_str(&format!("    password: {}\n", yaml_q(&self.password)));
                 }
                 if !self.ssh_host_key.trim().is_empty() {
-                    y.push_str(&format!("    host-key: [{}]\n", yaml_q(&self.ssh_host_key)));
+                    let hks: Vec<String> = self
+                        .ssh_host_key
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(yaml_q)
+                        .collect();
+                    if !hks.is_empty() {
+                        y.push_str(&format!("    host-key: [{}]\n", hks.join(", ")));
+                    }
                 }
             }
             "socks5" => {
+                if self.socks_version == "4" || self.socks_version == "4a" {
+                    y.push_str(&format!("    socks-version: {}\n", yaml_q(&self.socks_version)));
+                }
                 if !self.username.trim().is_empty() {
                     y.push_str(&format!("    username: {}\n", yaml_q(&self.username)));
                 }
@@ -887,17 +1220,232 @@ impl NodeConfigForm {
     }
 }
 
+pub const POLICY_GROUP_TYPES: &[(&str, &str)] = &[
+    ("select", "手动选择 (select)"),
+    ("url-test", "自动测速 (url-test)"),
+    ("fallback", "故障转移 (fallback)"),
+    ("load-balance", "负载均衡 (load-balance)"),
+    ("smart", "智能优选 (Smart)"),
+];
+
+pub fn short_group_type_tag(gtype: &str) -> Option<&'static str> {
+    match gtype.trim().to_ascii_lowercase().as_str() {
+        "url-test" | "urltest" => Some("测速"),
+        "fallback" => Some("容灾"),
+        "load-balance" | "loadbalance" => Some("均衡"),
+        "smart" | "ucb1" => Some("Smart"),
+        _ => None,
+    }
+}
+
+/// Rule-mode Policy Group editor form state (modeled on `PolicyGroupEditorController.swift`).
+#[derive(Clone)]
+pub struct PolicyGroupForm {
+    pub editing_original_name: Option<String>,
+    pub name: String,
+    pub group_type: String,
+    pub members: Vec<String>,
+    pub candidate_filter: String,
+    pub test_url: String,
+    pub interval_secs: String,
+    pub timeout_ms: String,
+    pub tolerance_ms: String,
+    pub include_all_proxies: bool,
+    pub extra_options_text: String,
+}
+
+impl Default for PolicyGroupForm {
+    fn default() -> Self {
+        Self {
+            editing_original_name: None,
+            name: String::new(),
+            group_type: "select".to_string(),
+            members: vec!["DIRECT".to_string()],
+            candidate_filter: String::new(),
+            test_url: "http://www.gstatic.com/generate_204".to_string(),
+            interval_secs: "300".to_string(),
+            timeout_ms: "5000".to_string(),
+            tolerance_ms: "50".to_string(),
+            include_all_proxies: false,
+            extra_options_text: String::new(),
+        }
+    }
+}
+
+impl PolicyGroupForm {
+    pub fn from_group_spec(
+        spec: &hajimi_core::config::PolicyGroupSpec,
+        is_copy: bool,
+        override_name: Option<String>,
+    ) -> Self {
+        let norm_type = match spec.group_type.trim().to_ascii_lowercase().as_str() {
+            "url-test" | "urltest" => "url-test",
+            "fallback" => "fallback",
+            "load-balance" | "loadbalance" => "load-balance",
+            "smart" | "ucb1" => "smart",
+            _ => "select",
+        };
+        let include_all = spec
+            .extra_params
+            .get("include-all-proxies")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+            .unwrap_or(false);
+        let mut extra_lines = Vec::new();
+        for (k, v) in &spec.extra_params {
+            if k != "include-all-proxies" {
+                extra_lines.push(format!("{k}={v}"));
+            }
+        }
+        Self {
+            editing_original_name: if is_copy { None } else { Some(spec.name.clone()) },
+            name: override_name.unwrap_or_else(|| spec.name.clone()),
+            group_type: norm_type.to_string(),
+            members: if spec.members.is_empty() {
+                vec!["DIRECT".to_string()]
+            } else {
+                spec.members.clone()
+            },
+            candidate_filter: String::new(),
+            test_url: spec
+                .test_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_string()),
+            interval_secs: spec.interval_secs.unwrap_or(300).to_string(),
+            timeout_ms: spec.timeout_ms.unwrap_or(5000).to_string(),
+            tolerance_ms: spec.tolerance_ms.unwrap_or(50).to_string(),
+            include_all_proxies: include_all,
+            extra_options_text: extra_lines.join("\n"),
+        }
+    }
+
+    pub fn to_group_spec(&self) -> Result<hajimi_core::config::PolicyGroupSpec, String> {
+        let clean_name = self.name.trim();
+        if clean_name.is_empty() {
+            return Err("请填写策略组名称".to_string());
+        }
+        if clean_name.contains('=')
+            || clean_name.contains('#')
+            || clean_name.contains('\n')
+            || clean_name.contains('\r')
+            || (clean_name.starts_with('[') && clean_name.ends_with(']'))
+        {
+            return Err("策略组名称不能包含 =、#、换行，且不能以 [...] 包裹".to_string());
+        }
+        if clean_name.eq_ignore_ascii_case("DIRECT")
+            || clean_name.eq_ignore_ascii_case("REJECT")
+            || clean_name.eq_ignore_ascii_case("GLOBAL")
+        {
+            return Err(format!("'{}' 为系统内置保留策略，请更换策略组名称", clean_name));
+        }
+
+        let mut extra_params = std::collections::BTreeMap::new();
+        for (line_idx, raw_line) in self.extra_options_text.lines().enumerate() {
+            let l = raw_line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let Some((k_raw, v_raw)) = l.split_once('=') else {
+                return Err(format!("附加选项第 {} 行缺少 '='（格式应为 key=value）", line_idx + 1));
+            };
+            let k = k_raw.trim().to_ascii_lowercase();
+            let v = v_raw.trim().to_string();
+            if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+                return Err(format!("附加选项键名 '{k_raw}' 无效"));
+            }
+            if extra_params.contains_key(&k) {
+                return Err(format!("附加选项 '{k}' 重复定义"));
+            }
+            extra_params.insert(k, v);
+        }
+        if self.include_all_proxies {
+            extra_params.insert("include-all-proxies".to_string(), "true".to_string());
+        } else {
+            extra_params.remove("include-all-proxies");
+        }
+
+        if self.members.is_empty() && !self.include_all_proxies {
+            return Err("请至少添加一个策略成员（或勾选「包含全部节点」）".to_string());
+        }
+
+        let is_auto = self.group_type != "select";
+        let test_url = if !self.test_url.trim().is_empty() && is_auto {
+            Some(self.test_url.trim().to_string())
+        } else if !self.test_url.trim().is_empty()
+            && self.test_url.trim() != "http://www.gstatic.com/generate_204"
+        {
+            Some(self.test_url.trim().to_string())
+        } else {
+            None
+        };
+
+        let parse_opt_u32 = |raw: &str, label: &str| -> Result<Option<u32>, String> {
+            let t = raw.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            let n = t
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("{label} 必须为正整数"))?;
+            Ok(Some(n))
+        };
+
+        let interval_secs = if is_auto {
+            parse_opt_u32(&self.interval_secs, "测速间隔(秒)")?
+        } else {
+            None
+        };
+        let timeout_ms = if is_auto {
+            parse_opt_u32(&self.timeout_ms, "超时时间(ms)")?
+        } else {
+            None
+        };
+        let tolerance_ms = if is_auto {
+            let t = self.tolerance_ms.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(
+                    t.parse::<u32>()
+                        .map_err(|_| "容差(ms) 必须为非负整数".to_string())?,
+                )
+            }
+        } else {
+            None
+        };
+
+        Ok(hajimi_core::config::PolicyGroupSpec {
+            name: clean_name.to_string(),
+            group_type: self.group_type.clone(),
+            members: self.members.clone(),
+            test_url,
+            interval_secs,
+            timeout_ms,
+            tolerance_ms,
+            extra_params,
+        })
+    }
+}
+
 pub struct ProxiesPageState {
     pub active_group: String,
     pub search_query: String,
     pub hide_ipv6_nodes: bool,
-    pub sort_mode: NodeSortMode,
+    pub global_sort_mode: NodeSortMode,
+    pub rule_sort_mode: NodeSortMode,
     pub only_security_warnings: bool,
 
     // Popup Node Configuration Modal
     pub show_node_modal: bool,
     pub form: NodeConfigForm,
     pub modal_err: Option<String>,
+
+    // Popup Policy Group Configuration Modal (Rule mode)
+    pub show_group_modal: bool,
+    pub group_form: PolicyGroupForm,
+    pub group_modal_err: Option<String>,
 
     // Popup Share-Link Import Modal
     pub show_share_modal: bool,
@@ -911,11 +1459,15 @@ impl Default for ProxiesPageState {
             active_group: "Proxy".to_string(),
             search_query: String::new(),
             hide_ipv6_nodes: false,
-            sort_mode: NodeSortMode::DualStackPair,
+            global_sort_mode: NodeSortMode::OriginalOrder,
+            rule_sort_mode: NodeSortMode::OriginalOrder,
             only_security_warnings: false,
             show_node_modal: false,
             form: NodeConfigForm::default(),
             modal_err: None,
+            show_group_modal: false,
+            group_form: PolicyGroupForm::default(),
+            group_modal_err: None,
             show_share_modal: false,
             share_links_input: String::new(),
             share_modal_err: None,
@@ -935,6 +1487,18 @@ pub enum ProxiesEvent {
         snippet: String,
     },
     DeleteNode(String),
+    OpenNewGroupModal,
+    OpenEditGroupModal(String),
+    DuplicateGroupModal(String),
+    SaveGroupModal {
+        original_name: Option<String>,
+        spec: hajimi_core::config::PolicyGroupSpec,
+    },
+    DeleteGroup(String),
+    RemoveMemberFromGroup {
+        group: String,
+        member: String,
+    },
     ImportShareLinks(String),
 }
 
@@ -995,31 +1559,30 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
         return;
     }
 
-    let screen = ctx.screen_rect();
-    let backdrop = egui::LayerId::new(egui::Order::Middle, egui::Id::new("hajimi_node_cfg_backdrop"));
-    ctx.layer_painter(backdrop)
-        .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(150));
+    let backdrop_clicked = render_modal_backdrop(ctx, "hajimi_node_cfg_backdrop", p);
 
     let is_edit = st.form.editing_original_name.is_some();
     let modal_title = if is_edit { "编辑节点配置" } else { "新建出站节点" };
-    let mut should_close = false;
+    let mut should_close = backdrop_clicked;
     let mut should_save = false;
+    let mut should_delete_node = false;
 
+    let scr = ctx.screen_rect();
+    let modal_w = (scr.width() - 48.0_f32).clamp(440.0_f32, 520.0_f32);
+    let modal_h = (scr.height() - 56.0_f32).clamp(360.0_f32, 460.0_f32);
     egui::Window::new(modal_title)
         .id(egui::Id::new("hajimi_node_cfg_modal_win"))
+        .order(egui::Order::Middle)
         .collapsible(false)
         .resizable(false)
         .title_bar(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(530.0_f32, 470.0_f32))
-        .frame(
-            egui::Frame::none()
-                .fill(p.panel)
-                .rounding(Rounding::same(p.rounding))
-                .stroke(Stroke::new(1.3_f32, p.accent.gamma_multiply(0.55_f32)))
-                .inner_margin(Margin::symmetric(20.0_f32, 16.0_f32)),
-        )
+        .fixed_size(Vec2::new(modal_w, modal_h))
+        .frame(modal_window_frame(p, 20.0_f32, 16.0_f32))
         .show(ctx, |ui| {
+            ui.visuals_mut().extreme_bg_color = if p.is_light { p.elevated } else { p.panel };
+            ui.visuals_mut().widgets.inactive.bg_fill = if p.is_light { p.elevated } else { p.panel };
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(modal_title).size(16.5_f32).strong().color(p.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1033,7 +1596,7 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
 
             egui::ScrollArea::vertical()
                 .id_salt("node_cfg_modal_scroll")
-                .max_height(355.0_f32)
+                .max_height((modal_h - 112.0_f32).max(220.0_f32))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0_f32;
 
@@ -1200,7 +1763,7 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                                     .selected_text(&f.cipher)
                                     .width(190.0_f32)
                                     .show_ui(ui, |ui| {
-                                        for c in ["auto", "aes-128-gcm", "chacha20-poly1305", "none"] {
+                                        for c in ["auto", "aes-128-gcm", "chacha20-poly1305", "aes-128-cfb", "none"] {
                                             ui.selectable_value(&mut f.cipher, c.to_string(), c);
                                         }
                                     });
@@ -1299,12 +1862,22 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                             });
                         }
                         "tuic" => {
-                            form_row(ui, "UUID", p, |ui| {
-                                ui.add(egui::TextEdit::singleline(&mut f.uuid).desired_width(340.0_f32));
+                            form_row(ui, "协议版本", p, |ui| {
+                                ui.radio_value(&mut f.tuic_version, "5".to_string(), "TUIC v5 (UUID + Password)");
+                                ui.radio_value(&mut f.tuic_version, "4".to_string(), "TUIC v4 (Token)");
                             });
-                            form_row(ui, "密码 (Password)", p, |ui| {
-                                ui.add(egui::TextEdit::singleline(&mut f.password).desired_width(340.0_f32));
-                            });
+                            if f.tuic_version == "4" {
+                                form_row(ui, "认证 Token", p, |ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut f.password).desired_width(340.0_f32));
+                                });
+                            } else {
+                                form_row(ui, "UUID", p, |ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut f.uuid).desired_width(340.0_f32));
+                                });
+                                form_row(ui, "密码 (Password)", p, |ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut f.password).desired_width(340.0_f32));
+                                });
+                            }
                             form_row(ui, "拥塞与 UDP 模式", p, |ui| {
                                 egui::ComboBox::from_id_salt("tuic_cc")
                                     .selected_text(format!("拥塞: {}", f.tuic_cc))
@@ -1417,7 +1990,7 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                                         .selected_text(&f.sudoku_mask_mode)
                                         .width(95.0_f32)
                                         .show_ui(ui, |ui| {
-                                            for m in ["legacy", "stream", "poll", "auto"] {
+                                            for m in ["auto", "ws", "legacy", "stream", "poll"] {
                                                 ui.selectable_value(&mut f.sudoku_mask_mode, m.to_string(), m);
                                             }
                                         });
@@ -1435,7 +2008,18 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                                     .selected_text(&f.cipher)
                                     .width(230.0_f32)
                                     .show_ui(ui, |ui| {
-                                        for c in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+                                        for c in [
+                                            "aes-128-gcm",
+                                            "aes-256-gcm",
+                                            "chacha20-ietf-poly1305",
+                                            "xchacha20-ietf-poly1305",
+                                            "aes-128-cfb",
+                                            "aes-256-cfb",
+                                            "aes-128-ctr",
+                                            "aes-256-ctr",
+                                            "chacha20-ietf",
+                                            "rc4-md5",
+                                        ] {
                                             ui.selectable_value(&mut f.cipher, c.to_string(), c);
                                         }
                                     });
@@ -1484,7 +2068,7 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                                     .selected_text(&f.ssr_protocol)
                                     .width(155.0_f32)
                                     .show_ui(ui, |ui| {
-                                        for pr in ["origin", "auth_aes128_md5", "auth_aes128_sha1"] {
+                                        for pr in ["origin", "auth_sha1_v4", "auth_aes128_md5", "auth_aes128_sha1"] {
                                             ui.selectable_value(&mut f.ssr_protocol, pr.to_string(), pr);
                                         }
                                     });
@@ -1499,7 +2083,7 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                                     .selected_text(&f.ssr_obfs)
                                     .width(155.0_f32)
                                     .show_ui(ui, |ui| {
-                                        for ob in ["plain", "tls1.2_ticket_auth", "http_simple"] {
+                                        for ob in ["plain", "tls1.2_ticket_auth", "http_simple", "http_post"] {
                                             ui.selectable_value(&mut f.ssr_obfs, ob.to_string(), ob);
                                         }
                                     });
@@ -1530,20 +2114,74 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                             form_row(ui, "预共享密钥 PSK", p, |ui| {
                                 ui.add(egui::TextEdit::singleline(&mut f.password).desired_width(340.0_f32));
                             });
-                            form_row(ui, "版本与混淆", p, |ui| {
-                                egui::ComboBox::from_id_salt("snell_obfs")
-                                    .selected_text(format!("混淆: {}", f.obfs_mode))
-                                    .width(145.0_f32)
+                            let s_ver_num = f.snell_version.trim().parse::<u8>().unwrap_or(4);
+                            if s_ver_num == 6 {
+                                f.obfs_mode = "none".to_string();
+                            } else if s_ver_num >= 4 && f.obfs_mode == "tls" {
+                                f.obfs_mode = "none".to_string();
+                            }
+                            form_row(ui, "版本与连接选项", p, |ui| {
+                                egui::ComboBox::from_id_salt("snell_ver_cb")
+                                    .selected_text(format!("v{}", f.snell_version))
+                                    .width(82.0_f32)
                                     .show_ui(ui, |ui| {
-                                        for m in ["none", "tls", "http"] {
-                                            ui.selectable_value(&mut f.obfs_mode, m.to_string(), m);
+                                        for v in ["1", "2", "3", "4", "5", "6"] {
+                                            ui.selectable_value(&mut f.snell_version, v.to_string(), format!("Snell v{v}"));
                                         }
                                     });
-                                ui.checkbox(&mut f.udp_enabled, "UDP 转发");
+                                if s_ver_num == 6 {
+                                    egui::ComboBox::from_id_salt("snell_v6_mode_cb")
+                                        .selected_text(format!("模式: {}", f.snell_v6_mode))
+                                        .width(142.0_f32)
+                                        .show_ui(ui, |ui| {
+                                            for (m, lbl) in [
+                                                ("default", "default (整形+加密)"),
+                                                ("unshaped", "unshaped (仅加密)"),
+                                                ("unsafe-raw", "unsafe-raw (明文调试)"),
+                                            ] {
+                                                ui.selectable_value(&mut f.snell_v6_mode, m.to_string(), lbl);
+                                            }
+                                        });
+                                } else {
+                                    egui::ComboBox::from_id_salt("snell_obfs")
+                                        .selected_text(format!("混淆: {}", f.obfs_mode))
+                                        .width(115.0_f32)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut f.obfs_mode, "none".to_string(), "none");
+                                            ui.selectable_value(&mut f.obfs_mode, "http".to_string(), "http");
+                                            if s_ver_num <= 3 {
+                                                ui.selectable_value(&mut f.obfs_mode, "tls".to_string(), "tls");
+                                            }
+                                        });
+                                }
+                                if s_ver_num >= 4 {
+                                    ui.checkbox(&mut f.snell_reuse, "复用");
+                                }
+                                ui.checkbox(&mut f.udp_enabled, "UDP");
                             });
-                            if f.obfs_mode != "none" {
-                                form_row(ui, "混淆域名 Host", p, |ui| {
-                                    ui.add(egui::TextEdit::singleline(&mut f.obfs_host).desired_width(340.0_f32));
+                            if s_ver_num != 6 && f.obfs_mode != "none" {
+                                form_row(ui, "混淆 Host / URI", p, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut f.obfs_host)
+                                            .hint_text("如 www.bing.com")
+                                            .desired_width(if f.obfs_mode == "http" { 205.0_f32 } else { 340.0_f32 }),
+                                    );
+                                    if f.obfs_mode == "http" {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut f.obfs_uri)
+                                                .hint_text("/ (可选 URI)")
+                                                .desired_width(125.0_f32),
+                                        );
+                                    }
+                                });
+                            }
+                            if f.udp_enabled && s_ver_num >= 3 {
+                                form_row(ui, "独立 UDP 端口", p, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut f.snell_udp_port)
+                                            .hint_text("可选，留空则与 TCP 同端口")
+                                            .desired_width(200.0_f32),
+                                    );
                                 });
                             }
                         }
@@ -1616,6 +2254,11 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                             });
                         }
                         "socks5" => {
+                            form_row(ui, "SOCKS 版本", p, |ui| {
+                                ui.radio_value(&mut f.socks_version, "5".to_string(), "SOCKS5");
+                                ui.radio_value(&mut f.socks_version, "4a".to_string(), "SOCKS4a (域名)");
+                                ui.radio_value(&mut f.socks_version, "4".to_string(), "SOCKS4");
+                            });
                             form_row(ui, "用户名 (可选)", p, |ui| {
                                 ui.add(egui::TextEdit::singleline(&mut f.username).desired_width(340.0_f32));
                             });
@@ -1660,18 +2303,32 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
 
             ui.add_space(10.0_f32);
             ui.horizontal(|ui| {
+                if is_edit {
+                    if ui.add(soft_button("删除节点", p.danger, p.is_light)).clicked() {
+                        should_delete_node = true;
+                    }
+                }
                 if let Some(ref err) = st.modal_err {
-                    ui.label(RichText::new(err).size(11.6_f32).color(p.danger));
+                    ui.label(RichText::new(err).size(11.4_f32).color(p.danger));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(primary_button("保存配置", p)).clicked() {
+                    if ui.add(primary_button(if is_edit { "保存修改" } else { "添加节点" }, p)).clicked() {
                         should_save = true;
+                    }
+                    if ui.add(soft_button("取消", p.text_secondary, p.is_light)).clicked() {
+                        should_close = true;
                     }
                 });
             });
         });
 
-    if should_close {
+    if should_delete_node {
+        if let Some(orig) = st.form.editing_original_name.clone() {
+            *ev = ProxiesEvent::DeleteNode(orig);
+        }
+        st.show_node_modal = false;
+        st.modal_err = None;
+    } else if should_close {
         st.show_node_modal = false;
         st.modal_err = None;
     } else if should_save {
@@ -1699,29 +2356,24 @@ fn render_share_link_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPag
         return;
     }
 
-    let screen = ctx.screen_rect();
-    let backdrop = egui::LayerId::new(egui::Order::Middle, egui::Id::new("hajimi_share_link_backdrop"));
-    ctx.layer_painter(backdrop)
-        .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(150));
+    let backdrop_clicked = render_modal_backdrop(ctx, "hajimi_share_link_backdrop", p);
 
-    let mut should_close = false;
+    let mut should_close = backdrop_clicked;
     let mut should_import = false;
 
     egui::Window::new("导入节点分享链接")
         .id(egui::Id::new("hajimi_share_link_modal_win"))
+        .order(egui::Order::Middle)
         .collapsible(false)
         .resizable(false)
         .title_bar(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(520.0_f32, 310.0_f32))
-        .frame(
-            egui::Frame::none()
-                .fill(p.panel)
-                .rounding(Rounding::same(p.rounding))
-                .stroke(Stroke::new(1.3_f32, p.accent.gamma_multiply(0.55_f32)))
-                .inner_margin(Margin::symmetric(20.0_f32, 16.0_f32)),
-        )
+        .fixed_size(Vec2::new((ctx.screen_rect().width() - 48.0_f32).clamp(420.0_f32, 510.0_f32), 300.0_f32))
+        .frame(modal_window_frame(p, 20.0_f32, 16.0_f32))
         .show(ctx, |ui| {
+            ui.visuals_mut().extreme_bg_color = if p.is_light { p.elevated } else { p.panel };
+            ui.visuals_mut().widgets.inactive.bg_fill = if p.is_light { p.elevated } else { p.panel };
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("通过分享链接添加节点").size(16.2_f32).strong().color(p.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1743,7 +2395,7 @@ fn render_share_link_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPag
 
             ui.add(
                 egui::TextEdit::multiline(&mut st.share_links_input)
-                    .hint_text("在此粘贴节点分享链接 (Ctrl+V / ⌘V)...")
+                    .hint_text(format!("在此粘贴节点分享链接 ({})...", crate::platform::shortcut_label("V")))
                     .desired_rows(8)
                     .desired_width(ui.available_width()),
             );
@@ -1760,6 +2412,9 @@ fn render_share_link_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPag
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(primary_button("解析并添加节点", p)).clicked() {
                         should_import = true;
+                    }
+                    if ui.add(soft_button("取消", p.text_secondary, p.is_light)).clicked() {
+                        should_close = true;
                     }
                 });
             });
@@ -1778,6 +2433,424 @@ fn render_share_link_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPag
     }
 }
 
+fn render_policy_group_modal(
+    ctx: &egui::Context,
+    p: &Palette,
+    cache: &UiRuntimeCache,
+    st: &mut ProxiesPageState,
+    ev: &mut ProxiesEvent,
+) {
+    if !st.show_group_modal {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        st.show_group_modal = false;
+        st.group_modal_err = None;
+        return;
+    }
+
+    let backdrop_clicked = render_modal_backdrop(ctx, "hajimi_policy_group_backdrop", p);
+
+    let is_edit = st.group_form.editing_original_name.is_some();
+    let modal_title = if is_edit { "编辑策略组" } else { "新增策略组" };
+    let mut should_close = backdrop_clicked;
+    let mut should_save = false;
+    let mut should_delete_grp = false;
+
+    let scr = ctx.screen_rect();
+    let modal_w = (scr.width() - 44.0_f32).clamp(510.0_f32, 620.0_f32);
+    let modal_h = (scr.height() - 48.0_f32).clamp(420.0_f32, 525.0_f32);
+
+    egui::Window::new(modal_title)
+        .id(egui::Id::new("hajimi_policy_group_modal_win"))
+        .order(egui::Order::Middle)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(modal_w, modal_h))
+        .frame(modal_window_frame(p, 20.0_f32, 16.0_f32))
+        .show(ctx, |ui| {
+            ui.visuals_mut().extreme_bg_color = if p.is_light { p.elevated } else { p.panel };
+            ui.visuals_mut().widgets.inactive.bg_fill = if p.is_light { p.elevated } else { p.panel };
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(modal_title).size(16.5_f32).strong().color(p.text_primary));
+                    ui.label(
+                        RichText::new("管理策略成员顺序与健康检查参数，保存后立即同步路由")
+                            .size(11.1_f32)
+                            .color(p.text_secondary),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(soft_button("取消", p.text_secondary, p.is_light)).clicked() {
+                        should_close = true;
+                    }
+                });
+            });
+
+            ui.add_space(8.0_f32);
+
+            egui::ScrollArea::vertical()
+                .id_salt("policy_group_modal_scroll")
+                .max_height((modal_h - 114.0_f32).max(260.0_f32))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 7.5_f32;
+
+                    let gf = &mut st.group_form;
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [82.0_f32, 24.0_f32],
+                            egui::Label::new(RichText::new("策略组名称").size(12.0_f32).color(p.text_secondary)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut gf.name)
+                                .hint_text("例如：AI 专线 / 自动优选 / 流媒体")
+                                .desired_width(205.0_f32),
+                        );
+                        ui.add_space(6.0_f32);
+                        ui.label(RichText::new("类型").size(12.0_f32).color(p.text_secondary));
+                        let cur_type_lbl = POLICY_GROUP_TYPES
+                            .iter()
+                            .find(|&&(k, _)| k == gf.group_type)
+                            .map(|&(_, lbl)| lbl)
+                            .unwrap_or("手动选择 (select)");
+                        egui::ComboBox::from_id_salt("pg_modal_kind_cb")
+                            .selected_text(cur_type_lbl)
+                            .width(172.0_f32)
+                            .show_ui(ui, |ui| {
+                                for &(k, lbl) in POLICY_GROUP_TYPES {
+                                    ui.selectable_value(&mut gf.group_type, k.to_string(), lbl);
+                                }
+                            });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [82.0_f32, 22.0_f32],
+                            egui::Label::new(RichText::new("快捷包含").size(12.0_f32).color(p.text_secondary)),
+                        );
+                        ui.checkbox(&mut gf.include_all_proxies, "自动包含全部出站节点 (include-all-proxies)");
+                    });
+
+                    // Two-column Policy Member Manager (`候选池` <-> `已选策略成员顺序`)
+                    let self_orig = gf.editing_original_name.clone();
+                    let self_cur = gf.name.trim().to_string();
+                    let fq = gf.candidate_filter.trim().to_ascii_lowercase();
+
+                    let mut candidate_items: Vec<(String, &'static str)> = Vec::with_capacity(cache.groups.len() + cache.proxies.len() + 2);
+                    for builtin in ["DIRECT", "REJECT"] {
+                        if !gf.members.iter().any(|m| m == builtin)
+                            && (fq.is_empty() || builtin.to_ascii_lowercase().contains(&fq))
+                        {
+                            candidate_items.push((builtin.to_string(), "内置"));
+                        }
+                    }
+                    for grp in &cache.groups {
+                        if Some(grp.name.as_str()) == self_orig.as_deref() || grp.name == self_cur {
+                            continue;
+                        }
+                        if !gf.members.iter().any(|m| m == &grp.name)
+                            && (fq.is_empty() || grp.name.to_ascii_lowercase().contains(&fq))
+                        {
+                            candidate_items.push((grp.name.clone(), "策略组"));
+                        }
+                    }
+                    for n in &cache.proxies {
+                        if !gf.members.iter().any(|m| m == &n.name)
+                            && (fq.is_empty()
+                                || n.name.to_ascii_lowercase().contains(&fq)
+                                || n.proto_badge.to_ascii_lowercase().contains(&fq))
+                        {
+                            candidate_items.push((n.name.clone(), n.proto_badge));
+                        }
+                    }
+
+                    let mut to_add: Option<String> = None;
+                    let mut add_all_nodes = false;
+                    let mut clear_members = false;
+                    let mut move_up_idx: Option<usize> = None;
+                    let mut move_down_idx: Option<usize> = None;
+                    let mut remove_idx: Option<usize> = None;
+
+                    ui.columns(2, |cols| {
+                        // Left Column: Available Policies & Nodes
+                        egui::Frame::none()
+                            .fill(p.elevated.gamma_multiply(0.55_f32))
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(Rounding::same(8.0_f32))
+                            .inner_margin(Margin::symmetric(8.5_f32, 7.0_f32))
+                            .show(&mut cols[0], |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("可选节点/策略 ({})", candidate_items.len()))
+                                            .size(11.5_f32)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button(RichText::new("+ 全部节点").size(10.5_f32).color(p.accent_text))
+                                            .clicked()
+                                        {
+                                            add_all_nodes = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0_f32);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut gf.candidate_filter)
+                                        .hint_text("筛选候选节点或策略组...")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(4.0_f32);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("pg_candidates_scroll")
+                                    .max_height(148.0_f32)
+                                    .show(ui, |ui| {
+                                        if candidate_items.is_empty() {
+                                            ui.label(
+                                                RichText::new("无更多可添加项")
+                                                    .size(11.0_f32)
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+                                        for (cand_name, tag) in &candidate_items {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .small_button(RichText::new("+").strong().color(p.accent_text))
+                                                    .on_hover_text("添加到右侧策略成员列表")
+                                                    .clicked()
+                                                {
+                                                    to_add = Some(cand_name.clone());
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("[{tag}]"))
+                                                        .size(9.8_f32)
+                                                        .monospace()
+                                                        .color(p.text_muted),
+                                                );
+                                                let lbl_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(cand_name)
+                                                            .size(11.3_f32)
+                                                            .color(p.text_primary),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                );
+                                                if lbl_resp.clicked() {
+                                                    to_add = Some(cand_name.clone());
+                                                }
+                                            });
+                                        }
+                                    });
+                            });
+
+                        // Right Column: Ordered Selected Members with Up / Down / Remove
+                        egui::Frame::none()
+                            .fill(p.elevated.gamma_multiply(0.55_f32))
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(Rounding::same(8.0_f32))
+                            .inner_margin(Margin::symmetric(8.5_f32, 7.0_f32))
+                            .show(&mut cols[1], |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("已选策略成员 ({})", gf.members.len()))
+                                            .size(11.5_f32)
+                                            .strong()
+                                            .color(p.accent_text),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button(RichText::new("清空").size(10.5_f32).color(p.text_secondary))
+                                            .clicked()
+                                        {
+                                            clear_members = true;
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0_f32);
+                                ui.label(
+                                    RichText::new("点击 ↑ / ↓ 调整优先级顺序，点击 × 移除成员")
+                                        .size(10.3_f32)
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(4.0_f32);
+                                let total_m = gf.members.len();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("pg_selected_members_scroll")
+                                    .max_height(154.0_f32)
+                                    .show(ui, |ui| {
+                                        for (idx, m_name) in gf.members.iter().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{:>2}.", idx + 1))
+                                                        .size(10.2_f32)
+                                                        .monospace()
+                                                        .color(p.text_muted),
+                                                );
+                                                let name_max_w = (ui.available_width() - 78.0_f32).max(60.0_f32);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(name_max_w, 18.0_f32),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(m_name)
+                                                                    .size(11.3_f32)
+                                                                    .strong()
+                                                                    .color(p.text_primary),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(m_name);
+                                                    },
+                                                );
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0_f32;
+                                                    if ui
+                                                        .small_button(RichText::new("×").color(p.danger))
+                                                        .on_hover_text("移除该成员")
+                                                        .clicked()
+                                                    {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                    if ui
+                                                        .add_enabled(idx + 1 < total_m, egui::Button::new(RichText::new("↓").size(10.5_f32)).small())
+                                                        .on_hover_text("下移")
+                                                        .clicked()
+                                                    {
+                                                        move_down_idx = Some(idx);
+                                                    }
+                                                    if ui
+                                                        .add_enabled(idx > 0, egui::Button::new(RichText::new("↑").size(10.5_f32)).small())
+                                                        .on_hover_text("上移")
+                                                        .clicked()
+                                                    {
+                                                        move_up_idx = Some(idx);
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    });
+                            });
+                    });
+
+                    if let Some(m) = to_add {
+                        if !gf.members.iter().any(|x| x == &m) {
+                            gf.members.push(m);
+                        }
+                    }
+                    if add_all_nodes {
+                        for n in &cache.proxies {
+                            if !gf.members.iter().any(|x| x == &n.name) {
+                                gf.members.push(n.name.clone());
+                            }
+                        }
+                    }
+                    if clear_members {
+                        gf.members.clear();
+                    }
+                    if let Some(i) = move_up_idx {
+                        if i > 0 && i < gf.members.len() {
+                            gf.members.swap(i, i - 1);
+                        }
+                    }
+                    if let Some(i) = move_down_idx {
+                        if i + 1 < gf.members.len() {
+                            gf.members.swap(i, i + 1);
+                        }
+                    }
+                    if let Some(i) = remove_idx {
+                        if i < gf.members.len() {
+                            gf.members.remove(i);
+                        }
+                    }
+
+                    // Health-check & Extra Group Options
+                    if gf.group_type != "select" {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [82.0_f32, 22.0_f32],
+                                egui::Label::new(RichText::new("测速 URL").size(11.6_f32).color(p.text_secondary)),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut gf.test_url)
+                                    .hint_text("http://www.gstatic.com/generate_204")
+                                    .desired_width(240.0_f32),
+                            );
+                            ui.label(RichText::new("间隔(s):").size(11.2_f32).color(p.text_secondary));
+                            ui.add(egui::TextEdit::singleline(&mut gf.interval_secs).desired_width(48.0_f32));
+                            ui.label(RichText::new("容差(ms):").size(11.2_f32).color(p.text_secondary));
+                            ui.add(egui::TextEdit::singleline(&mut gf.tolerance_ms).desired_width(44.0_f32));
+                        });
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [82.0_f32, 22.0_f32],
+                            egui::Label::new(RichText::new("策略组选项").size(11.6_f32).color(p.text_secondary)),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut gf.extra_options_text)
+                                .hint_text("可选，每行一条 key=value（如 hidden=false、policy-regex-filter=HK|SG）")
+                                .desired_rows(2)
+                                .desired_width((ui.available_width() - 6.0_f32).max(260.0_f32)),
+                        );
+                    });
+                });
+
+            ui.add_space(8.0_f32);
+            ui.horizontal(|ui| {
+                if is_edit && cache.groups.len() > 1 {
+                    if ui.add(soft_button("删除策略组", p.danger, p.is_light)).clicked() {
+                        should_delete_grp = true;
+                    }
+                }
+                if let Some(ref err) = st.group_modal_err {
+                    ui.label(RichText::new(err).size(11.4_f32).color(p.danger));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(primary_button(if is_edit { "保存修改" } else { "添加并应用" }, p))
+                        .clicked()
+                    {
+                        should_save = true;
+                    }
+                    if ui.add(soft_button("取消", p.text_secondary, p.is_light)).clicked() {
+                        should_close = true;
+                    }
+                });
+            });
+        });
+
+    if should_delete_grp {
+        if let Some(orig) = st.group_form.editing_original_name.clone() {
+            *ev = ProxiesEvent::DeleteGroup(orig);
+        }
+        st.show_group_modal = false;
+        st.group_modal_err = None;
+    } else if should_close {
+        st.show_group_modal = false;
+        st.group_modal_err = None;
+    } else if should_save {
+        match st.group_form.to_group_spec() {
+            Ok(spec) => {
+                *ev = ProxiesEvent::SaveGroupModal {
+                    original_name: st.group_form.editing_original_name.clone(),
+                    spec,
+                };
+            }
+            Err(e) => {
+                st.group_modal_err = Some(e);
+            }
+        }
+    }
+}
+
 pub fn render_proxies_page(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -1792,19 +2865,31 @@ pub fn render_proxies_page(
         st.active_group = cache.groups[0].name.clone();
     }
 
+    let header_sub = if is_global {
+        format!("共 {} 个节点 · 右键卡片可编辑或删除节点", cache.proxies.len())
+    } else {
+        format!(
+            "共 {} 个节点 · {} 个策略组 · 右键节点或策略组可编辑 / 复制 / 删除",
+            cache.proxies.len(),
+            cache.groups.len()
+        )
+    };
     page_header(
         ui,
         if is_global { "节点矩阵 · 全局模式" } else { "节点矩阵" },
-        &format!("共 {} 个节点 · 右键卡片可编辑或删除节点", cache.proxies.len()),
+        &header_sub,
         p,
         |ui| {
-            let probe_lbl = if testing_latency { "测速中..." } else { "并发测速 (⌘R)" };
+            let probe_lbl = if testing_latency { "测试中..." } else { "延迟测试" };
             if ui.add_enabled(!testing_latency, primary_button(probe_lbl, p)).clicked() {
                 ev = ProxiesEvent::TriggerLatencyProbe;
             }
             if ui.add(soft_button("分享链接导入", p.upload, p.is_light)).clicked() {
                 st.share_modal_err = None;
                 st.show_share_modal = true;
+            }
+            if !is_global && ui.add(soft_button("+ 新增策略组", p.accent, p.is_light)).clicked() {
+                ev = ProxiesEvent::OpenNewGroupModal;
             }
             if ui.add(soft_button("+ 新建节点", p.accent, p.is_light)).clicked() {
                 st.form = NodeConfigForm::default();
@@ -1817,48 +2902,27 @@ pub fn render_proxies_page(
     ui.add_space(10.0_f32);
 
     SurfaceCard::compact(p, false).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if is_global {
-                egui::Frame::none()
-                    .fill(p.upload.gamma_multiply(0.16_f32))
-                    .rounding(Rounding::same(6.5_f32))
-                    .inner_margin(Margin::symmetric(10.0_f32, 4.0_f32))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("当前生效: {}", cache.global_outbound))
-                                .size(12.0_f32)
-                                .strong()
-                                .color(p.upload),
-                        );
-                    });
-            } else {
-                for grp in &cache.groups {
-                    let active = st.active_group == grp.name;
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{} ({})", grp.name, grp.members.len()))
-                            .size(12.0_f32)
-                            .strong()
-                            .color(if active { p.accent_fg } else { p.text_primary }),
-                    )
-                    .fill(if active { p.accent } else { p.elevated })
-                    .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.border }))
-                    .rounding(Rounding::same(p.inner_rounding));
-                    if ui.add(btn).clicked() {
-                        st.active_group = grp.name.clone();
-                    }
+        let bar_w = ui.available_width();
+        let render_filter_controls = |ui: &mut egui::Ui, st: &mut ProxiesPageState| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0_f32, 6.0_f32);
+                ui.label(RichText::new("隐藏 IPv6").size(11.3_f32).color(p.text_secondary));
+                let mut hide_v6 = st.hide_ipv6_nodes;
+                if pill_switch(ui, "sw_hide_v6_nodes", &mut hide_v6, p) {
+                    st.hide_ipv6_nodes = hide_v6;
                 }
-            }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.search_query)
-                        .hint_text("搜索节点 / 协议 / 端口...")
-                        .desired_width(168.0_f32),
-                );
                 ui.add_space(4.0_f32);
+                ui.label(RichText::new("仅看风险").size(11.3_f32).color(p.text_secondary));
+                let mut only_warn = st.only_security_warnings;
+                if pill_switch(ui, "sw_only_sec_warn", &mut only_warn, p) {
+                    st.only_security_warnings = only_warn;
+                }
 
+                ui.add_space(4.0_f32);
+                let cur_sort = if is_global { st.global_sort_mode } else { st.rule_sort_mode };
                 let sort_btn = egui::Button::new(
-                    RichText::new(format!("排序: {}", st.sort_mode.label()))
+                    RichText::new(format!("排序: {}", cur_sort.label()))
                         .size(11.2_f32)
                         .strong()
                         .color(p.accent_text),
@@ -1867,24 +2931,191 @@ pub fn render_proxies_page(
                 .stroke(Stroke::new(1.0_f32, p.border_strong))
                 .rounding(Rounding::same(6.0_f32));
                 if ui.add(sort_btn).clicked() {
-                    st.sort_mode = st.sort_mode.next();
+                    if is_global {
+                        st.global_sort_mode = st.global_sort_mode.next();
+                    } else {
+                        st.rule_sort_mode = st.rule_sort_mode.next();
+                    }
                 }
 
-                ui.add_space(4.0_f32);
-                let mut only_warn = st.only_security_warnings;
-                if pill_switch(ui, "sw_only_sec_warn", &mut only_warn, p) {
-                    st.only_security_warnings = only_warn;
-                }
-                ui.label(RichText::new("仅看风险").size(11.3_f32).color(p.text_secondary));
-
-                ui.add_space(4.0_f32);
-                let mut hide_v6 = st.hide_ipv6_nodes;
-                if pill_switch(ui, "sw_hide_v6_nodes", &mut hide_v6, p) {
-                    st.hide_ipv6_nodes = hide_v6;
-                }
-                ui.label(RichText::new("隐藏 IPv6").size(11.3_f32).color(p.text_secondary));
+                let search_w = (ui.available_width() - 4.0_f32).clamp(135.0_f32, 220.0_f32);
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.search_query)
+                        .hint_text("搜索节点 / 协议 / 端口...")
+                        .desired_width(search_w),
+                );
             });
-        });
+        };
+
+        if is_global {
+            if bar_w >= 630.0_f32 {
+                // Single-row right-first layout: filter controls placed on right FIRST,
+                // active node pill gets exact remaining width on left with clean truncation!
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.search_query)
+                                .hint_text("搜索节点 / 协议 / 端口...")
+                                .desired_width(162.0_f32),
+                        );
+                        ui.add_space(3.0_f32);
+                        let sort_btn = egui::Button::new(
+                            RichText::new(format!("排序: {}", st.global_sort_mode.label()))
+                                .size(11.2_f32)
+                                .strong()
+                                .color(p.accent_text),
+                        )
+                        .fill(p.elevated)
+                        .stroke(Stroke::new(1.0_f32, p.border_strong))
+                        .rounding(Rounding::same(6.0_f32));
+                        if ui.add(sort_btn).clicked() {
+                            st.global_sort_mode = st.global_sort_mode.next();
+                        }
+                        ui.add_space(3.0_f32);
+                        let mut only_warn = st.only_security_warnings;
+                        if pill_switch(ui, "sw_only_sec_warn", &mut only_warn, p) {
+                            st.only_security_warnings = only_warn;
+                        }
+                        ui.label(RichText::new("仅看风险").size(11.3_f32).color(p.text_secondary));
+                        ui.add_space(3.0_f32);
+                        let mut hide_v6 = st.hide_ipv6_nodes;
+                        if pill_switch(ui, "sw_hide_v6_nodes", &mut hide_v6, p) {
+                            st.hide_ipv6_nodes = hide_v6;
+                        }
+                        ui.label(RichText::new("隐藏 IPv6").size(11.3_f32).color(p.text_secondary));
+
+                        let rem_left = (ui.available_width() - 8.0_f32).max(110.0_f32);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(rem_left, 26.0_f32),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(rem_left);
+                                egui::Frame::none()
+                                    .fill(p.upload.gamma_multiply(0.16_f32))
+                                    .rounding(Rounding::same(6.5_f32))
+                                    .inner_margin(Margin::symmetric(10.0_f32, 4.0_f32))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((rem_left - 20.0_f32).max(80.0_f32));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("当前生效: {}", cache.global_outbound))
+                                                    .size(12.0_f32)
+                                                    .strong()
+                                                    .color(p.upload),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&cache.global_outbound);
+                                    });
+                            },
+                        );
+                    });
+                });
+            } else {
+                egui::Frame::none()
+                    .fill(p.upload.gamma_multiply(0.16_f32))
+                    .rounding(Rounding::same(6.5_f32))
+                    .inner_margin(Margin::symmetric(10.0_f32, 4.0_f32))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("当前生效: {}", cache.global_outbound))
+                                    .size(12.0_f32)
+                                    .strong()
+                                    .color(p.upload),
+                            )
+                            .truncate(),
+                        );
+                    });
+                ui.add_space(6.0_f32);
+                render_filter_controls(ui, st);
+            }
+        } else {
+            // Rule mode: Row 1 dedicated to wrapping policy-group pills + inline group edit/add controls!
+            if !cache.groups.is_empty() {
+                let can_delete_grp = cache.groups.len() > 1;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0_f32, 6.0_f32);
+                    for grp in &cache.groups {
+                        let active = st.active_group == grp.name;
+                        let pill_text = if let Some(tag) = short_group_type_tag(&grp.group_type) {
+                            format!("{} · {} ({})", grp.name, tag, grp.members.len())
+                        } else {
+                            format!("{} ({})", grp.name, grp.members.len())
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(pill_text)
+                                .size(12.0_f32)
+                                .strong()
+                                .color(if active { p.accent_fg } else { p.text_primary }),
+                        )
+                        .fill(if active { p.accent } else { p.elevated })
+                        .stroke(Stroke::new(1.0_f32, if active { p.accent } else { p.border }))
+                        .rounding(Rounding::same(p.inner_rounding));
+                        let resp = ui.add(btn).on_hover_text(format!(
+                            "策略组: {} ({}) · 当前生效: {}\n双击或右键可编辑、复制或删除策略组",
+                            grp.name, grp.group_type, grp.selected
+                        ));
+                        if resp.double_clicked() {
+                            st.active_group = grp.name.clone();
+                            ev = ProxiesEvent::OpenEditGroupModal(grp.name.clone());
+                        } else if resp.clicked() {
+                            st.active_group = grp.name.clone();
+                        }
+                        resp.context_menu(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} ({})", grp.name, grp.group_type))
+                                    .size(11.5_f32)
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            if ui.button("编辑策略组成员与选项...").clicked() {
+                                st.active_group = grp.name.clone();
+                                ev = ProxiesEvent::OpenEditGroupModal(grp.name.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("复制策略组...").clicked() {
+                                ev = ProxiesEvent::DuplicateGroupModal(grp.name.clone());
+                                ui.close_menu();
+                            }
+                            if can_delete_grp {
+                                ui.separator();
+                                if ui.button(RichText::new("删除策略组").color(p.danger)).clicked() {
+                                    ev = ProxiesEvent::DeleteGroup(grp.name.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+
+                    // Direct visible Rule-mode Policy Group edit / add buttons right on the group bar
+                    if ui
+                        .add(soft_button("编辑当前组", p.accent_text, p.is_light))
+                        .on_hover_text("编辑当前选中策略组的名称、类型、成员顺序与测速参数")
+                        .clicked()
+                    {
+                        ev = ProxiesEvent::OpenEditGroupModal(st.active_group.clone());
+                    }
+                    if can_delete_grp
+                        && ui
+                            .add(soft_button("删除当前组", p.danger, p.is_light))
+                            .on_hover_text("删除当前选中策略组并自动同步上级组与分流规则")
+                            .clicked()
+                    {
+                        ev = ProxiesEvent::DeleteGroup(st.active_group.clone());
+                    }
+                });
+                ui.add_space(6.0_f32);
+                let (sep_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0_f32), Sense::hover());
+                ui.painter().line_segment(
+                    [sep_rect.left_center(), sep_rect.right_center()],
+                    Stroke::new(1.0_f32, p.border.gamma_multiply(0.55_f32)),
+                );
+                ui.add_space(6.0_f32);
+            }
+            render_filter_controls(ui, st);
+        }
     });
 
     ui.add_space(10.0_f32);
@@ -1975,6 +3206,8 @@ pub fn render_proxies_page(
                 )
             } else if m == "DIRECT" {
                 ("DIRECT", "本地物理网卡直连".to_string(), Some(1), false, "000_DIRECT".to_string(), false, None)
+            } else if m == "REJECT" {
+                ("REJECT", "阻断拒绝该类流量连接".to_string(), None, false, "000_REJECT".to_string(), false, None)
             } else {
                 (
                     short_protocol_badge("group"),
@@ -2008,7 +3241,12 @@ pub fn render_proxies_page(
         }
     }
 
-    match st.sort_mode {
+    let active_sort_mode = if is_global {
+        st.global_sort_mode
+    } else {
+        st.rule_sort_mode
+    };
+    match active_sort_mode {
         NodeSortMode::DualStackPair => {
             cards.sort_by(|a, b| {
                 a.pair_key
@@ -2018,10 +3256,16 @@ pub fn render_proxies_page(
             });
         }
         NodeSortMode::LowestLatency => {
+            let lat_rank = |lat: Option<u32>| -> u32 {
+                match lat {
+                    Some(ms) if ms < hajimi_core::LATENCY_TIMEOUT_MS => ms,
+                    None => hajimi_core::LATENCY_TIMEOUT_MS - 1,
+                    Some(_) => hajimi_core::LATENCY_TIMEOUT_MS,
+                }
+            };
             cards.sort_by(|a, b| {
-                a.latency_ms
-                    .unwrap_or(99_999)
-                    .cmp(&b.latency_ms.unwrap_or(99_999))
+                lat_rank(a.latency_ms)
+                    .cmp(&lat_rank(b.latency_ms))
                     .then_with(|| a.is_ipv6.cmp(&b.is_ipv6))
                     .then_with(|| a.name.cmp(&b.name))
             });
@@ -2177,28 +3421,56 @@ pub fn render_proxies_page(
                             }
                         }
 
+                        let is_sub_group = !item.is_real_proxy
+                            && item.name != "DIRECT"
+                            && item.name != "REJECT"
+                            && cache.groups.iter().any(|g| g.name == item.name);
+                        let can_remove_from_active_grp = !is_global
+                            && active_grp_obj.map(|g| g.members.len() > 1).unwrap_or(false);
+
                         click_r.context_menu(|ui| {
                             ui.label(RichText::new(&item.name).size(11.5_f32).strong().color(p.accent));
-                            if ui.button("设为全局出站节点").clicked() {
-                                ev = ProxiesEvent::SelectGlobalNode(item.name.clone());
-                                ui.close_menu();
-                            }
                             if item.is_real_proxy {
+                                if ui.button("设为全局出站节点").clicked() {
+                                    ev = ProxiesEvent::SelectGlobalNode(item.name.clone());
+                                    ui.close_menu();
+                                }
                                 if ui.button("编辑节点配置...").clicked() {
                                     ev = ProxiesEvent::OpenEditNodeModal(item.name.clone());
                                     ui.close_menu();
                                 }
+                            } else if is_sub_group {
+                                if ui.button("切换到该子策略组视图").clicked() {
+                                    st.active_group = item.name.clone();
+                                    ui.close_menu();
+                                }
+                                if ui.button("编辑该子策略组...").clicked() {
+                                    ev = ProxiesEvent::OpenEditGroupModal(item.name.clone());
+                                    ui.close_menu();
+                                }
                             }
-                            if ui.button("复制服务器端点 (host:port)").clicked() {
-                                ui.ctx().copy_text(item.subtitle.clone());
-                                ev = ProxiesEvent::CopyEndpoint(item.subtitle.clone());
-                                ui.close_menu();
-                            }
-                            if ui.button(format!("仅筛选 {} 协议节点", item.badge)).clicked() {
-                                filter_proto_to_set = Some(item.badge.to_string());
-                                ui.close_menu();
+                            if can_remove_from_active_grp {
+                                if ui
+                                    .button(format!("从当前策略组 [{}] 移除", st.active_group))
+                                    .clicked()
+                                {
+                                    ev = ProxiesEvent::RemoveMemberFromGroup {
+                                        group: st.active_group.clone(),
+                                        member: item.name.clone(),
+                                    };
+                                    ui.close_menu();
+                                }
                             }
                             if item.is_real_proxy {
+                                if ui.button("复制服务器端点 (host:port)").clicked() {
+                                    ui.ctx().copy_text(item.subtitle.clone());
+                                    ev = ProxiesEvent::CopyEndpoint(item.subtitle.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button(format!("仅筛选 {} 协议节点", item.badge)).clicked() {
+                                    filter_proto_to_set = Some(item.badge.to_string());
+                                    ui.close_menu();
+                                }
                                 ui.separator();
                                 if ui.button(RichText::new("删除该节点").color(p.danger)).clicked() {
                                     ev = ProxiesEvent::DeleteNode(item.name.clone());
@@ -2217,6 +3489,7 @@ pub fn render_proxies_page(
 
     let ctx = ui.ctx().clone();
     render_node_config_modal(&ctx, p, st, &mut ev);
+    render_policy_group_modal(&ctx, p, cache, st, &mut ev);
     render_share_link_modal(&ctx, p, st, &mut ev);
 
     ev
@@ -2264,5 +3537,170 @@ mod tests {
         assert!(ss.contains("type: sudoku"));
         assert!(ss.contains("table-type:"));
         assert!(!ms.contains("sudoku"));
+
+        // 4. Snell v6 & v4 snippet roundtrip
+        let mut sn6 = NodeConfigForm::default();
+        sn6.apply_protocol_defaults("snell");
+        sn6.name = "Snell-v6-Node".into();
+        sn6.server = "1.2.3.4".into();
+        sn6.port = "20006".into();
+        sn6.password = "SnellV6SecretPSK2026".into();
+        sn6.snell_version = "6".into();
+        sn6.snell_v6_mode = "unshaped".into();
+        sn6.snell_udp_port = "20007".into();
+        let sn6_yaml = sn6.to_config_snippet().unwrap();
+        assert!(sn6_yaml.contains("version: 6"));
+        assert!(sn6_yaml.contains("mode: \"unshaped\""));
+        assert!(sn6_yaml.contains("udp-port: 20007"));
+    }
+
+    #[test]
+    fn test_policy_group_form_crud_and_engine_sync_roundtrip() {
+        let eng = hajimi_core::RuntimeEngine::new();
+        eng.import_any_local_profile(
+            r#"
+[Proxy]
+Node-HK = ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=pass
+Node-SG = snell, 1.2.3.5, 20003, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true
+[Proxy Group]
+Proxy = select, Auto-Fast, Node-HK, Node-SG, DIRECT
+Auto-Fast = url-test, Node-HK, Node-SG, url=http://www.gstatic.com/generate_204, interval=180, tolerance=30
+[Rule]
+DOMAIN-SUFFIX, openai.com, Auto-Fast
+FINAL, Proxy
+"#,
+            true,
+        )
+        .unwrap();
+
+        // 1. Add new Policy Group via PolicyGroupForm
+        let mut add_form = PolicyGroupForm::default();
+        add_form.name = "AI-Group".into();
+        add_form.group_type = "fallback".into();
+        add_form.members = vec!["Node-SG".into(), "Node-HK".into(), "DIRECT".into()];
+        add_form.interval_secs = "120".into();
+        add_form.tolerance_ms = "40".into();
+        add_form.extra_options_text = "hidden=false".into();
+        let new_spec = add_form.to_group_spec().unwrap();
+        eng.upsert_policy_group(None, new_spec).unwrap();
+        assert_eq!(
+            eng.ordered_policy_groups().iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            vec!["Proxy", "Auto-Fast", "AI-Group"]
+        );
+
+        // 2. Edit & rename `Auto-Fast` -> `Auto-Smart`, verify order preserved & parent group + rule updated!
+        let existing = eng.get_policy_group("Auto-Fast").unwrap();
+        let mut edit_form = PolicyGroupForm::from_group_spec(&existing, false, None);
+        assert_eq!(edit_form.group_type, "url-test");
+        assert_eq!(edit_form.interval_secs, "180");
+        edit_form.name = "Auto-Smart".into();
+        edit_form.group_type = "smart".into();
+        edit_form.members.swap(0, 1); // Node-SG first, then Node-HK
+        eng.upsert_policy_group(edit_form.editing_original_name.as_deref(), edit_form.to_group_spec().unwrap())
+            .unwrap();
+
+        let grps = eng.ordered_policy_groups();
+        assert_eq!(
+            grps.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            vec!["Proxy", "Auto-Smart", "AI-Group"]
+        );
+        assert_eq!(grps[0].members[0], "Auto-Smart");
+        assert_eq!(grps[1].members, vec!["Node-SG", "Node-HK"]);
+        assert_eq!(eng.current_profile_json()["rules"][0]["target_policy"], "Auto-Smart");
+
+        // 3. Reject cycle (`Auto-Smart` referencing `Proxy` while `Proxy` references `Auto-Smart`)
+        let mut cyc_form = PolicyGroupForm::from_group_spec(&eng.get_policy_group("Auto-Smart").unwrap(), false, None);
+        cyc_form.members.push("Proxy".into());
+        assert!(eng
+            .upsert_policy_group(Some("Auto-Smart"), cyc_form.to_group_spec().unwrap())
+            .is_err());
+
+        // 4. Delete `Auto-Smart`, verify parent `Proxy` cleaned and rule switched to `DIRECT`
+        let msg = eng.delete_policy_group("Auto-Smart").unwrap();
+        assert!(msg.contains("Auto-Smart"));
+        assert!(!eng.get_policy_group("Proxy").unwrap().members.contains(&"Auto-Smart".to_string()));
+        assert_eq!(eng.current_profile_json()["rules"][0]["target_policy"], "DIRECT");
+
+        // 5. Verify JSON persistence + import_any_local_profile preserves PolicyGroupSpec options & order!
+        let exported = eng.export_profile_json_pretty().unwrap();
+        let eng2 = hajimi_core::RuntimeEngine::new();
+        let (pc, rc, fmt) = eng2.import_any_local_profile(&exported, true).unwrap();
+        assert_eq!(pc, 2);
+        assert_eq!(rc, 2);
+        assert!(fmt.contains("JSON"));
+        let ai_grp = eng2.get_policy_group("AI-Group").unwrap();
+        assert_eq!(ai_grp.group_type, "fallback");
+        assert_eq!(ai_grp.interval_secs, Some(120));
+        assert_eq!(ai_grp.tolerance_ms, Some(40));
+        assert_eq!(
+            eng2.ordered_policy_groups().iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            vec!["Proxy", "AI-Group"]
+        );
+    }
+
+    #[test]
+    fn test_all_19_protocols_edit_modal_roundtrip() {
+        let Some(yaml_env) = std::env::var_os("HAJIMI_TEST_CLASH_YAML") else {
+            return;
+        };
+        let yaml_path = std::path::Path::new(&yaml_env);
+        if yaml_path.exists() {
+            let raw = std::fs::read_to_string(yaml_path).unwrap();
+            let engine = hajimi_core::RuntimeEngine::new();
+            let (p_cnt, _, _) = engine.import_any_local_profile(&raw, true).unwrap();
+            assert_eq!(p_cnt, 62);
+            engine
+                .import_share_links("qveil://W-HMtschSOt-GZVHybVMdQhSIVGusOZUI5IP7AT9l1o@18.143.185.178:31403?fec=auto&hop=37500-41499&hop_int=15-40&mode=auto&sid=c75333e69841a407&sni=www.microsoft.com#QVeil-default")
+                .unwrap();
+
+            // Verify specific reported nodes & every single node in the 63-node matrix
+            let trojan_grpc = engine.get_outbound_node("Trojan-gRPC-TLS").expect("Trojan-gRPC-TLS must exist");
+            let tf = NodeConfigForm::from_node_spec(&trojan_grpc);
+            assert_eq!(tf.proto, "trojan");
+            assert_eq!(tf.network, "grpc");
+            assert_eq!(tf.grpc_service, "trojan-grpc");
+
+            let sudoku_ent = engine.get_outbound_node("Sudoku-Entropy").expect("Sudoku-Entropy must exist");
+            let sf = NodeConfigForm::from_node_spec(&sudoku_ent);
+            assert_eq!(sf.proto, "sudoku");
+            assert_eq!(sf.sudoku_aead, "aes-128-gcm");
+            assert_eq!(sf.sudoku_table_type, "up_ascii_down_entropy");
+            assert_eq!(sf.sudoku_custom_table, "xvxvppvv");
+            assert!(!sf.sudoku_pure_downlink);
+
+            let pjson = engine.policies_json();
+            let names: Vec<String> = pjson["proxies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(names.len(), 63);
+
+            for node_name in names {
+                let orig = engine.get_outbound_node(&node_name).unwrap_or_else(|| panic!("missing {node_name}"));
+                let form = NodeConfigForm::from_node_spec(&orig);
+                let snippet = form.to_config_snippet().unwrap_or_else(|e| panic!("snippet failed for {node_name}: {e}"));
+                let reparsed = if snippet.trim_start().contains("://") {
+                    hajimi_core::config::HajimiProfile::parse_subscription_uris(&snippet)
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                } else {
+                    hajimi_core::clash_yaml::parse_clash_yaml_profile(&snippet)
+                        .unwrap_or_else(|e| panic!("reparse failed for {node_name}: {e}\n{snippet}"))
+                        .0
+                        .proxies
+                        .into_iter()
+                        .next()
+                        .unwrap()
+                };
+                assert_eq!(reparsed.name, orig.name);
+                assert_eq!(reparsed.kind, orig.kind);
+                assert_eq!(reparsed.server, orig.server);
+                assert_eq!(reparsed.port, orig.port);
+                engine.upsert_outbound_node(Some(&node_name), reparsed).unwrap();
+            }
+        }
     }
 }

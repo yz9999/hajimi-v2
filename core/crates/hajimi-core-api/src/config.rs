@@ -6,7 +6,7 @@
 use base64::Engine;
 use hajimi_protocol::pqc_tls::PqcPolicy;
 use hajimi_protocol::quic_mux::{OutboundNodeSpec, OutboundProtocolKind, QuicVersionPolicy};
-use hajimi_routing::{RoutingRule, RuleKind};
+use hajimi_routing::RoutingRule;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -28,6 +28,10 @@ pub struct GeneralConfig {
     pub ipv6_dns_enabled: bool,
     pub tun_enabled: bool,
     pub block_local_reflection: bool,
+    #[serde(default)]
+    pub skip_proxy: Vec<String>,
+    #[serde(default)]
+    pub exclude_simple_hostnames: bool,
 }
 
 impl Default for GeneralConfig {
@@ -38,26 +42,88 @@ impl Default for GeneralConfig {
             http_port: 7890,
             http_api: Some("127.0.0.1:6171".to_string()),
             http_api_key: None,
-            dns_servers: vec!["223.5.5.5".to_string(), "1.1.1.1".to_string()],
+            dns_servers: vec![
+                "223.5.5.5".to_string(),
+                "119.29.29.29".to_string(),
+                "1.1.1.1".to_string(),
+            ],
             encrypted_dns_servers: vec![
+                "https://dns.alidns.com/dns-query".to_string(),
+                "https://doh.pub/dns-query".to_string(),
                 "https://dns.cloudflare.com/dns-query".to_string(),
-                "quic://dns.adguard-dns.com:853".to_string(),
             ],
             fake_ip_enabled: true,
             ipv6_dns_enabled: false,
             tun_enabled: false,
             block_local_reflection: false,
+            skip_proxy: Vec::new(),
+            exclude_simple_hostnames: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyGroupSpec {
     pub name: String,
     pub group_type: String,
     pub members: Vec<String>,
     #[serde(default)]
     pub test_url: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u32>,
+    #[serde(default)]
+    pub timeout_ms: Option<u32>,
+    #[serde(default)]
+    pub tolerance_ms: Option<u32>,
+    #[serde(default)]
+    pub extra_params: BTreeMap<String, String>,
+}
+
+impl PolicyGroupSpec {
+    pub fn new_select(name: impl Into<String>, members: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            group_type: "select".to_string(),
+            members,
+            test_url: None,
+            interval_secs: None,
+            timeout_ms: None,
+            tolerance_ms: None,
+            extra_params: BTreeMap::new(),
+        }
+    }
+}
+
+fn split_csv_respecting_quotes(rhs: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut escaped = false;
+    for ch in rhs.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_q {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_q = !in_q;
+            continue;
+        }
+        if ch == ',' && !in_q {
+            items.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() {
+        items.push(cur.trim().to_string());
+    }
+    items
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -65,13 +131,49 @@ pub struct HajimiProfile {
     pub general: GeneralConfig,
     pub proxies: Vec<OutboundNodeSpec>,
     pub groups: HashMap<String, PolicyGroupSpec>,
+    #[serde(default)]
+    pub group_order: Vec<String>,
     pub rules: Vec<RoutingRule>,
     #[serde(default)]
     pub rule_providers: HashMap<String, String>,
 }
 
 impl HajimiProfile {
+    pub fn insert_group_ordered(&mut self, spec: PolicyGroupSpec) {
+        let name = spec.name.clone();
+        if !self.group_order.iter().any(|g| g == &name) {
+            self.group_order.push(name.clone());
+        }
+        self.groups.insert(name, spec);
+    }
+
+    pub fn ordered_group_names(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.groups.len());
+        for g in &self.group_order {
+            if self.groups.contains_key(g) && !out.iter().any(|x| x == g) {
+                out.push(g.clone());
+            }
+        }
+        if out.len() < self.groups.len() {
+            let mut rem: Vec<String> = self
+                .groups
+                .keys()
+                .filter(|k| !out.iter().any(|x| x == *k))
+                .cloned()
+                .collect();
+            rem.sort_by(|a, b| (a != "Proxy").cmp(&(b != "Proxy")).then_with(|| a.cmp(b)));
+            out.extend(rem);
+        }
+        out
+    }
+
     pub fn parse_conf(text: &str) -> Result<Self, String> {
+        let trimmed_json = text.trim_start_matches('\u{feff}').trim();
+        if trimmed_json.starts_with('{') && trimmed_json.contains("\"proxies\"") {
+            if let Ok(prof) = serde_json::from_str::<HajimiProfile>(trimmed_json) {
+                return Ok(prof);
+            }
+        }
         if crate::clash_yaml::looks_like_clash_yaml(text) {
             let (prof, _) = crate::clash_yaml::parse_clash_yaml_profile(text)?;
             return Ok(prof);
@@ -138,6 +240,23 @@ impl HajimiProfile {
                                     .filter(|s| !s.is_empty())
                                     .collect();
                             }
+                            "skip-proxy" | "bypass-tun" => {
+                                for entry in val.split(',').map(|s| s.trim()) {
+                                    if entry.is_empty()
+                                        || entry.eq_ignore_ascii_case("::ffff:0:0:0:0/1")
+                                        || entry.eq_ignore_ascii_case("::ffff:128:0:0:0/1")
+                                    {
+                                        continue;
+                                    }
+                                    if !profile.general.skip_proxy.iter().any(|x| x == entry) {
+                                        profile.general.skip_proxy.push(entry.to_string());
+                                    }
+                                }
+                            }
+                            "exclude-simple-hostnames" => {
+                                profile.general.exclude_simple_hostnames =
+                                    val.eq_ignore_ascii_case("true") || val == "1";
+                            }
                             _ => {}
                         }
                     }
@@ -149,71 +268,61 @@ impl HajimiProfile {
                 }
                 "Proxy Group" => {
                     if let Some((gname, rhs)) = line.split_once('=') {
-                        let parts: Vec<&str> = rhs.split(',').map(|s| s.trim()).collect();
+                        let parts = split_csv_respecting_quotes(rhs);
                         if !parts.is_empty() {
                             let gtype = parts[0].to_ascii_lowercase();
-                            let members: Vec<String> = parts[1..]
-                                .iter()
-                                .filter(|s| !s.contains('='))
-                                .map(|s| (*s).to_string())
-                                .collect();
-                            let test_url = parts[1..]
-                                .iter()
-                                .find_map(|s| s.split_once('='))
-                                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("url"))
-                                .map(|(_, v)| v.trim().to_string());
-                            profile.groups.insert(
-                                gname.trim().to_string(),
-                                PolicyGroupSpec {
-                                    name: gname.trim().to_string(),
-                                    group_type: gtype,
-                                    members,
-                                    test_url,
-                                },
-                            );
+                            let mut members = Vec::new();
+                            let mut test_url = None;
+                            let mut interval_secs = None;
+                            let mut timeout_ms = None;
+                            let mut tolerance_ms = None;
+                            let mut extra_params = BTreeMap::new();
+                            for token in &parts[1..] {
+                                if let Some((k_raw, v_raw)) = token.split_once('=') {
+                                    let k = k_raw.trim().to_ascii_lowercase();
+                                    let v = v_raw.trim().trim_matches('"').to_string();
+                                    match k.as_str() {
+                                        "url" => {
+                                            if !v.is_empty() {
+                                                test_url = Some(v);
+                                            }
+                                        }
+                                        "interval" => {
+                                            interval_secs = v.parse::<u32>().ok();
+                                        }
+                                        "timeout" => {
+                                            if let Ok(n) = v.parse::<u32>() {
+                                                timeout_ms = Some(if n <= 60 { n * 1000 } else { n });
+                                            }
+                                        }
+                                        "tolerance" => {
+                                            tolerance_ms = v.parse::<u32>().ok();
+                                        }
+                                        _ if !k.is_empty() => {
+                                            extra_params.insert(k, v);
+                                        }
+                                        _ => {}
+                                    }
+                                } else if !token.is_empty() {
+                                    members.push(token.clone());
+                                }
+                            }
+                            profile.insert_group_ordered(PolicyGroupSpec {
+                                name: gname.trim().to_string(),
+                                group_type: gtype,
+                                members,
+                                test_url,
+                                interval_secs,
+                                timeout_ms,
+                                tolerance_ms,
+                                extra_params,
+                            });
                         }
                     }
                 }
                 "Rule" => {
                     if let Some(r) = crate::clash_yaml::parse_clash_or_surge_rule_line(line) {
                         profile.rules.push(r);
-                        continue;
-                    }
-                    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-                    if parts.len() >= 2 {
-                        match parts[0].to_ascii_uppercase().as_str() {
-                            "DOMAIN" if parts.len() >= 3 => profile.rules.push(RoutingRule {
-                                kind: RuleKind::Domain(parts[1].to_string()),
-                                target_policy: parts[2].to_string(),
-                            }),
-                            "DOMAIN-SUFFIX" if parts.len() >= 3 => profile.rules.push(RoutingRule {
-                                kind: RuleKind::DomainSuffix(parts[1].to_string()),
-                                target_policy: parts[2].to_string(),
-                            }),
-                            "DOMAIN-KEYWORD" if parts.len() >= 3 => profile.rules.push(RoutingRule {
-                                kind: RuleKind::DomainKeyword(parts[1].to_string()),
-                                target_policy: parts[2].to_string(),
-                            }),
-                            "PROCESS-NAME" if parts.len() >= 3 => profile.rules.push(RoutingRule {
-                                kind: RuleKind::ProcessName(parts[1].to_string()),
-                                target_policy: parts[2].to_string(),
-                            }),
-                            "IP-CIDR" | "IP-CIDR6" if parts.len() >= 3 => {
-                                if let Some((ip_s, pfx_s)) = parts[1].split_once('/') {
-                                    if let (Ok(network), Ok(prefix_len)) = (ip_s.parse(), pfx_s.parse()) {
-                                        profile.rules.push(RoutingRule {
-                                            kind: RuleKind::IpCidr { network, prefix_len },
-                                            target_policy: parts[2].to_string(),
-                                        });
-                                    }
-                                }
-                            }
-                            "FINAL" => profile.rules.push(RoutingRule {
-                                kind: RuleKind::Final,
-                                target_policy: parts[1].to_string(),
-                            }),
-                            _ => {}
-                        }
                     }
                 }
                 other_sec if other_sec.to_ascii_lowercase().starts_with("wireguard ") => {
@@ -290,18 +399,30 @@ impl HajimiProfile {
             }
         }
 
+        // Expand `include-all-proxies=true` on Surge `[Proxy Group]` entries
+        let all_proxy_names: Vec<String> = profile.proxies.iter().map(|p| p.name.clone()).collect();
+        for grp in profile.groups.values_mut() {
+            let inc_all = grp
+                .extra_params
+                .get("include-all-proxies")
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+                .unwrap_or(false);
+            if inc_all {
+                for pn in &all_proxy_names {
+                    if !grp.members.iter().any(|m| m == pn) {
+                        grp.members.push(pn.clone());
+                    }
+                }
+            }
+            if grp.members.is_empty() {
+                grp.members.push("DIRECT".to_string());
+            }
+        }
+
         if profile.groups.is_empty() && !profile.proxies.is_empty() {
             let mut members: Vec<String> = profile.proxies.iter().map(|p| p.name.clone()).collect();
             members.push("DIRECT".to_string());
-            profile.groups.insert(
-                "Proxy".to_string(),
-                PolicyGroupSpec {
-                    name: "Proxy".to_string(),
-                    group_type: "select".to_string(),
-                    members,
-                    test_url: None,
-                },
-            );
+            profile.insert_group_ordered(PolicyGroupSpec::new_select("Proxy", members));
         }
         Ok(profile)
     }
@@ -425,7 +546,7 @@ fn parse_surge_proxy_line(line: &str) -> Result<Option<OutboundNodeSpec>, String
         "ss2022" => OutboundProtocolKind::Shadowsocks2022,
         "ss" | "shadowsocks" => OutboundProtocolKind::ShadowsocksAead,
         "ssr" | "shadowsocksr" => OutboundProtocolKind::ShadowsocksR,
-        "socks5" | "socks5-tls" => OutboundProtocolKind::Socks5Out,
+        "socks5" | "socks5-tls" | "socks4" | "socks4a" => OutboundProtocolKind::Socks5Out,
         "http" | "https" => OutboundProtocolKind::HttpOut,
         "wireguard" | "wg" => OutboundProtocolKind::WireGuard,
         "ssh" => OutboundProtocolKind::SshV2,
@@ -439,11 +560,19 @@ fn parse_surge_proxy_line(line: &str) -> Result<Option<OutboundNodeSpec>, String
     let port: u16 = parts[2].parse().map_err(|_| format!("invalid proxy port in '{line}'"))?;
 
     let mut node = blank_node(name.trim().to_string(), kind, server, port);
+    if proto_raw == "socks4" {
+        node.extra.insert("socks-version".to_string(), "4".to_string());
+    } else if proto_raw == "socks4a" {
+        node.extra.insert("socks-version".to_string(), "4a".to_string());
+    }
     node.tls = matches!(
         node.kind,
         OutboundProtocolKind::QVeil
             | OutboundProtocolKind::Trojan
             | OutboundProtocolKind::VlessRealityVision
+            | OutboundProtocolKind::Hysteria
+            | OutboundProtocolKind::Hysteria2
+            | OutboundProtocolKind::TuicV5
             | OutboundProtocolKind::AnyTls
             | OutboundProtocolKind::TrustTunnelMasque
     ) || proto_raw == "https"
@@ -461,7 +590,7 @@ fn parse_surge_proxy_line(line: &str) -> Result<Option<OutboundNodeSpec>, String
                     }
                     node.cipher = Some(v.to_string());
                 }
-                "password" | "psk" | "key" | "auth" | "auth-str" => {
+                "password" | "psk" | "key" | "auth" | "auth-str" | "token" => {
                     node.credential = Some(v.to_string());
                 }
                 "username" | "user" => {
@@ -527,6 +656,11 @@ fn parse_surge_proxy_line(line: &str) -> Result<Option<OutboundNodeSpec>, String
                 _ => {}
             }
         }
+    }
+    // Official Surge Snell Manual: when `version` is omitted in `.conf`, Surge assumes legacy v1.
+    if node.kind == OutboundProtocolKind::SnellV5 && !node.extra.contains_key("version") {
+        node.extra.insert("snell-version-omitted".to_string(), "true".to_string());
+        node.extra.insert("version".to_string(), "1".to_string());
     }
     Ok(Some(node))
 }
@@ -622,7 +756,15 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
         let mut node = blank_node(ps, OutboundProtocolKind::VmessAead, server, port);
         node.uuid = Some(uuid.clone());
         node.credential = Some(uuid);
-        node.cipher = v.get("scy").and_then(|x| x.as_str()).map(|s| s.to_string());
+        if let Some(aid_val) = v.get("aid") {
+            let aid_num = match aid_val {
+                Value::Number(n) => n.as_u64().unwrap_or(0),
+                Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+                _ => 0,
+            };
+            node.extra.insert("alterId".to_string(), aid_num.to_string());
+        }
+        node.cipher = v.get("scy").or_else(|| v.get("cipher")).and_then(|x| x.as_str()).map(|s| s.to_string());
         node.tls = v.get("tls").and_then(|x| x.as_str()).map(|t| t == "tls").unwrap_or(false);
         node.sni = v.get("sni").or_else(|| v.get("host")).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string());
         if let Some(net) = v.get("net").and_then(|x| x.as_str()) {
@@ -819,10 +961,19 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
         }
         "tuic" => {
             let dec_ui = percent_decode(userinfo_raw);
-            let (u, p) = dec_ui.split_once(':').unwrap_or((&dec_ui, ""));
             let mut n = blank_node(tag, OutboundProtocolKind::TuicV5, server.to_string(), port);
-            n.uuid = Some(u.to_string());
-            n.credential = Some(p.to_string());
+            if let Some((u, p)) = dec_ui.split_once(':') {
+                n.uuid = Some(u.to_string());
+                n.credential = Some(p.to_string());
+            } else if { let u = dec_ui.trim(); u.len() == 36 && u.chars().filter(|&c| c == '-').count() == 4 && u.chars().filter(|&c| c != '-').all(|c| c.is_ascii_hexdigit()) } {
+                n.uuid = Some(dec_ui);
+                n.credential = Some(params.get("password").cloned().unwrap_or_default());
+            } else {
+                // Historical `tuic://<token>@host:port?...` (TUIC v4 token URI)
+                n.credential = Some(dec_ui.clone());
+                n.extra.insert("token".to_string(), dec_ui);
+                n.extra.insert("version".to_string(), "4".to_string());
+            }
             n.tls = true;
             n.sni = sni;
             n.skip_cert_verify = skip_cert_verify;
@@ -847,8 +998,10 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
         }
         "snell" => {
             let mut n = blank_node(tag, OutboundProtocolKind::SnellV5, server.to_string(), port);
-            n.credential = Some(percent_decode(userinfo_raw));
+            let psk = percent_decode(userinfo_raw);
+            n.credential = Some(psk.clone());
             n.extra = params;
+            n.extra.entry("psk".to_string()).or_insert(psk);
             Some(n)
         }
         "wg" | "wireguard" => {
@@ -879,9 +1032,14 @@ fn parse_single_share_uri(uri: &str, seq: usize) -> Option<OutboundNodeSpec> {
             n.credential = Some(pwd.to_string());
             Some(n)
         }
-        "socks" | "socks5" | "socks5-tls" => {
+        "socks" | "socks5" | "socks5-tls" | "socks4" | "socks4a" => {
             let (u, p) = userinfo_raw.split_once(':').unwrap_or((userinfo_raw, ""));
             let mut n = blank_node(tag, OutboundProtocolKind::Socks5Out, server.to_string(), port);
+            if scheme == "socks4" {
+                n.extra.insert("socks-version".to_string(), "4".to_string());
+            } else if scheme == "socks4a" {
+                n.extra.insert("socks-version".to_string(), "4a".to_string());
+            }
             if !u.is_empty() {
                 n.username = Some(percent_decode(u));
                 n.credential = Some(percent_decode(p));

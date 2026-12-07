@@ -85,14 +85,54 @@ pub fn mieru_derive_key_for_bucket(username: &str, password: &str, rounded_bucke
     out
 }
 
-pub fn mieru_candidate_keys(username: &str, password: &str, unix_secs: u64) -> Vec<[u8; 32]> {
-    let rounded = ((unix_secs + 60) / 120) * 120;
-    let mut keys = vec![mieru_derive_key_for_bucket(username, password, rounded)];
-    if rounded >= 120 {
-        keys.push(mieru_derive_key_for_bucket(username, password, rounded - 120));
+/// Derives Mieru session candidate keys across BOTH `v3` (2-minute `120s` rounded bucket)
+/// AND historical `v2` (5-minute `300s` rounded bucket, `enfein/mieru` v2.x):
+/// - `version == 2`: primary TX key uses `300s` bucket (`±300s`), with `120s` buckets appended for RX compatibility.
+/// - `version >= 3` (default): primary TX key uses `120s` bucket (`±120s`), with `300s` buckets appended for RX compatibility.
+pub fn mieru_candidate_keys_versioned(
+    username: &str,
+    password: &str,
+    unix_secs: u64,
+    version: u8,
+) -> Vec<[u8; 32]> {
+    let r120 = ((unix_secs + 60) / 120) * 120;
+    let r300 = ((unix_secs + 150) / 300) * 300;
+    let mut buckets = Vec::with_capacity(6);
+    if version == 2 {
+        buckets.push(r300);
+        if r300 >= 300 {
+            buckets.push(r300 - 300);
+        }
+        buckets.push(r300 + 300);
+        buckets.push(r120);
+        if r120 >= 120 {
+            buckets.push(r120 - 120);
+        }
+        buckets.push(r120 + 120);
+    } else {
+        buckets.push(r120);
+        if r120 >= 120 {
+            buckets.push(r120 - 120);
+        }
+        buckets.push(r120 + 120);
+        buckets.push(r300);
+        if r300 >= 300 {
+            buckets.push(r300 - 300);
+        }
+        buckets.push(r300 + 300);
     }
-    keys.push(mieru_derive_key_for_bucket(username, password, rounded + 120));
+    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(buckets.len());
+    for b in buckets {
+        let k = mieru_derive_key_for_bucket(username, password, b);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
     keys
+}
+
+pub fn mieru_candidate_keys(username: &str, password: &str, unix_secs: u64) -> Vec<[u8; 32]> {
+    mieru_candidate_keys_versioned(username, password, unix_secs, 3)
 }
 
 pub fn mieru_make_nonce24(username: &str, rand20: &[u8; 20]) -> [u8; 24] {
@@ -183,6 +223,7 @@ fn establish_mieru_tcp_with_cmd(
     mut inner: BoxedByteStream,
     username: &str,
     password: &str,
+    version: u8,
     socks_cmd: u8,
     target: &ProxyTargetAddr,
 ) -> Pin<Box<dyn Future<Output = io::Result<BoxedByteStream>> + Send>> {
@@ -194,7 +235,7 @@ fn establish_mieru_tcp_with_cmd(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let cand_keys = mieru_candidate_keys(&user, &pass, now_secs);
+        let cand_keys = mieru_candidate_keys_versioned(&user, &pass, now_secs, version);
         let tx_cipher = XChaCha20Poly1305::new_from_slice(&cand_keys[0]).unwrap();
 
         let mut rnd20 = [0u8; 20];
@@ -260,7 +301,17 @@ pub async fn establish_mieru_tcp_stream(
     password: &str,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
-    establish_mieru_tcp_with_cmd(inner, username, password, 0x01, target).await
+    establish_mieru_tcp_with_cmd(inner, username, password, 3, 0x01, target).await
+}
+
+pub async fn establish_mieru_tcp_stream_versioned(
+    inner: BoxedByteStream,
+    username: &str,
+    password: &str,
+    version: u8,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
+    establish_mieru_tcp_with_cmd(inner, username, password, version, 0x01, target).await
 }
 
 /// Builds a Mieru v3 UDP packet (`pkg/protocol/underlay_packet.go:writeOneSegment`):
@@ -415,6 +466,20 @@ pub async fn establish_mieru_udp_stream(
     socks_cmd: u8,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
+    establish_mieru_udp_stream_versioned(server_sa, username, password, 3, mtu, fwmark, socks_cmd, target).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn establish_mieru_udp_stream_versioned(
+    server_sa: SocketAddr,
+    username: &str,
+    password: &str,
+    version: u8,
+    mtu: usize,
+    fwmark: Option<u32>,
+    socks_cmd: u8,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
     let udp = Arc::new(dial_protected_udp(server_sa.is_ipv6(), fwmark)?);
     udp.connect(server_sa).await?;
 
@@ -422,7 +487,7 @@ pub async fn establish_mieru_udp_stream(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let cand_keys = mieru_candidate_keys(username, password, now_secs);
+    let cand_keys = mieru_candidate_keys_versioned(username, password, now_secs, version);
     let tx_cipher = XChaCha20Poly1305::new_from_slice(&cand_keys[0]).unwrap();
     let session_id: u32 = rand::thread_rng().gen::<u32>().max(1);
 
@@ -480,7 +545,7 @@ pub async fn establish_mieru_udp_stream(
                         break;
                     };
                     let cur_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                    let keys = mieru_candidate_keys(&user_owned, &pass_owned, cur_secs);
+                    let keys = mieru_candidate_keys_versioned(&user_owned, &pass_owned, cur_secs, version);
                     let mut exit_session = false;
                     let mut force_ack = false;
                     let mut burst = 0usize;
@@ -609,7 +674,7 @@ pub async fn establish_mieru_udp_stream(
                     match cmd {
                         Some(Some(data)) => {
                             let cur_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                            let keys = mieru_candidate_keys(&user_owned, &pass_owned, cur_secs);
+                            let keys = mieru_candidate_keys_versioned(&user_owned, &pass_owned, cur_secs, version);
                             let cur_c = XChaCha20Poly1305::new_from_slice(&keys[0]).unwrap();
                             for part in data.chunks(max_chunk) {
                                 let seq = tx_seq;
@@ -630,7 +695,7 @@ pub async fn establish_mieru_udp_stream(
                         }
                         _ => {
                             let cur_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                            let keys = mieru_candidate_keys(&user_owned, &pass_owned, cur_secs);
+                            let keys = mieru_candidate_keys_versioned(&user_owned, &pass_owned, cur_secs, version);
                             let cur_c = XChaCha20Poly1305::new_from_slice(&keys[0]).unwrap();
                             if let Ok(fin) = build_mieru_udp_packet(&user_owned, &cur_c, MIERU_CLOSE_SESSION_REQ, session_id, tx_seq, next_rx_seq, &[]) {
                                 let _ = udp.send(&fin).await;
@@ -643,7 +708,7 @@ pub async fn establish_mieru_udp_stream(
                     if unacked_rx_cnt > 0 || peer_close_seq.is_some() {
                         unacked_rx_cnt = 0;
                         let cur_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                        let keys = mieru_candidate_keys(&user_owned, &pass_owned, cur_secs);
+                        let keys = mieru_candidate_keys_versioned(&user_owned, &pass_owned, cur_secs, version);
                         let cur_c = XChaCha20Poly1305::new_from_slice(&keys[0]).unwrap();
                         if let Ok(ack) = build_mieru_udp_packet(&user_owned, &cur_c, MIERU_ACK_C2S, session_id, tx_seq.saturating_sub(1), next_rx_seq, &[]) {
                             let _ = udp.send(&ack).await;
@@ -651,7 +716,7 @@ pub async fn establish_mieru_udp_stream(
                     }
                     if peer_close_seq.is_some() {
                         let cur_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                        let keys = mieru_candidate_keys(&user_owned, &pass_owned, cur_secs);
+                        let keys = mieru_candidate_keys_versioned(&user_owned, &pass_owned, cur_secs, version);
                         let cur_c = XChaCha20Poly1305::new_from_slice(&keys[0]).unwrap();
                         for _ in 0..2 {
                             if let Ok(ack) = build_mieru_udp_packet(&user_owned, &cur_c, MIERU_ACK_C2S, session_id, tx_seq.saturating_sub(1), next_rx_seq, &[]) {
@@ -677,7 +742,7 @@ pub async fn establish_mieru_udp_stream(
                     }
                     if !unacked_tx.is_empty() {
                         let cur_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                        let keys = mieru_candidate_keys(&user_owned, &pass_owned, cur_secs);
+                        let keys = mieru_candidate_keys_versioned(&user_owned, &pass_owned, cur_secs, version);
                         let cur_c = XChaCha20Poly1305::new_from_slice(&keys[0]).unwrap();
                         let mut retx_count = 0usize;
                         for (&seq, item) in unacked_tx.iter_mut() {
@@ -808,7 +873,17 @@ impl MieruUdpAssociateSession {
         password: &str,
         initial_target: &ProxyTargetAddr,
     ) -> io::Result<Self> {
-        let stream = establish_mieru_tcp_with_cmd(inner, username, password, 0x03, initial_target).await?;
+        Self::establish_over_tcp_versioned(inner, username, password, 3, initial_target).await
+    }
+
+    pub async fn establish_over_tcp_versioned(
+        inner: BoxedByteStream,
+        username: &str,
+        password: &str,
+        version: u8,
+        initial_target: &ProxyTargetAddr,
+    ) -> io::Result<Self> {
+        let stream = establish_mieru_tcp_with_cmd(inner, username, password, version, 0x03, initial_target).await?;
         let (rh, wh) = tokio::io::split(stream);
         Ok(Self {
             reader: AsyncMutex::new((rh, Vec::with_capacity(8192))),
@@ -824,8 +899,29 @@ impl MieruUdpAssociateSession {
         fwmark: Option<u32>,
         initial_target: &ProxyTargetAddr,
     ) -> io::Result<Self> {
-        let stream =
-            establish_mieru_udp_stream(server_sa, username, password, mtu, fwmark, 0x03, initial_target).await?;
+        Self::establish_over_udp_versioned(server_sa, username, password, 3, mtu, fwmark, initial_target).await
+    }
+
+    pub async fn establish_over_udp_versioned(
+        server_sa: SocketAddr,
+        username: &str,
+        password: &str,
+        version: u8,
+        mtu: usize,
+        fwmark: Option<u32>,
+        initial_target: &ProxyTargetAddr,
+    ) -> io::Result<Self> {
+        let stream = establish_mieru_udp_stream_versioned(
+            server_sa,
+            username,
+            password,
+            version,
+            mtu,
+            fwmark,
+            0x03,
+            initial_target,
+        )
+        .await?;
         let (rh, wh) = tokio::io::split(stream);
         Ok(Self {
             reader: AsyncMutex::new((rh, Vec::with_capacity(8192))),

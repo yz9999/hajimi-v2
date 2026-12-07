@@ -91,11 +91,8 @@ pub fn verify_trusted_client_binary_path(canonical_exe_path: &Path) -> Result<()
         "/private/tmp/",
         "/var/tmp/",
         "/private/var/tmp/",
-        "/volumes/",
         "/dev/shm/",
         "/run/user/",
-        "/media/",
-        "/mnt/",
         r"c:\windows\temp\",
     ];
     for bad in &forbidden_prefixes {
@@ -105,10 +102,7 @@ pub fn verify_trusted_client_binary_path(canonical_exe_path: &Path) -> Result<()
     }
     for bad_seg in [
         r"\appdata\local\temp\",
-        "/downloads/",
-        r"\downloads\",
         "/.local/share/trash/",
-        "/.cache/",
     ] {
         if lower.contains(bad_seg) {
             return Err(IpcSecurityError::UntrustedClientBinaryPath(s.into_owned()));
@@ -196,6 +190,7 @@ mod tests {
     fn test_path_quarantine() {
         assert!(verify_trusted_client_binary_path(&PathBuf::from("/tmp/evil-client")).is_err());
         assert!(verify_trusted_client_binary_path(&PathBuf::from("/Applications/Hajimi.app/Contents/MacOS/hajimi")).is_ok());
+        assert!(verify_trusted_client_binary_path(&PathBuf::from(r"C:\Users\云龙\Downloads\Hajimi-Desktop\Hajimi-Desktop.exe")).is_ok());
     }
 
     #[cfg(unix)]

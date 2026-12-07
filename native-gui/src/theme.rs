@@ -17,7 +17,9 @@ pub enum NavLayoutMode {
 impl NavLayoutMode {
     pub fn from_layout_code(s: &str) -> Self {
         let trimmed = s.trim();
-        if trimmed.starts_with("L2") || trimmed.starts_with("L6") || trimmed.starts_with("L9") {
+        if trimmed.starts_with("L9") {
+            Self::StandardSidebar
+        } else if trimmed.starts_with("L2") || trimmed.starts_with("L6") {
             Self::TopCapsule
         } else if trimmed.starts_with("L3")
             || trimmed.starts_with("L5")
@@ -79,6 +81,7 @@ pub struct ThemeEntry {
     #[serde(default = "default_highlight_alpha")]
     pub highlight_alpha: f32,
     #[serde(default)]
+    #[allow(dead_code)]
     pub feature_summary: String,
 }
 
@@ -233,9 +236,11 @@ impl ThemeManager {
             list.extend(parsed.themes);
         }
 
+        let default_idx = list.iter().position(|t| t.code == "#31").unwrap_or(0);
+
         Self {
             themes: list,
-            active_idx: 0,
+            active_idx: default_idx,
             layout_override: None,
             applied_idx: None,
             applied_cursor_blink: None,

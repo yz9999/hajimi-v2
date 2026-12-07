@@ -19,7 +19,7 @@
 //! 16. `Sudoku` (v0.5.2 288-grid 4-hint obfuscation + AEAD `RecordConn` + KIP X25519 handshake)
 //! 17. `Socks5Out` (TCP & `socks5-tls`, RFC 1928/1929) & `HttpOut` (HTTP & HTTPS `CONNECT`)
 
-use crate::anytls::establish_anytls_stream_for_endpoint;
+use crate::anytls::establish_anytls_stream_versioned;
 use crate::carriers::upgrade_xhttp_h2_xmux_carrier;
 use crate::traffic_shaper::{global_traffic_morph_mode, wrap_stream_with_morphing, TrafficMorphMode};
 use crate::carriers::{
@@ -27,20 +27,17 @@ use crate::carriers::{
     parse_tls_server_name, upgrade_grpc_gun_carrier, upgrade_h2_carrier, upgrade_websocket_client,
     BoxedByteStream,
 };
-use crate::mieru::{establish_mieru_tcp_stream, establish_mieru_udp_stream};
+use crate::mieru::{establish_mieru_tcp_stream_versioned, establish_mieru_udp_stream_versioned};
 use crate::quic_mux::{OutboundNodeSpec, OutboundProtocolKind};
-use crate::snell::establish_snell_stream_ext;
 use crate::ssh_tunnel::establish_ssh_direct_tcpip;
-use crate::ssr::establish_ssr_stream;
-use crate::sudoku::{establish_sudoku_stream_ext, SudokuDialOptions};
-use crate::trusttunnel::establish_trusttunnel_h2;
+use crate::ssr::{establish_ss_legacy_stream, establish_ssr_stream, is_ss_legacy_stream_cipher, AesCfb128};
+use crate::sudoku::{dial_sudoku_smart_tcp, SudokuDialOptions, SudokuHttpMaskMode, SudokuProtoVersion};
 use crate::vision_reality::VisionStream;
-use crate::wireguard::establish_wireguard_tcp_stream_dual;
 use aes::cipher::{BlockEncrypt, KeyInit as AesBlockKeyInit};
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as AesNonce};
 use base64::Engine;
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaNonce};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaNonce, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use md5::{Digest as Md5Digest, Md5};
@@ -177,20 +174,40 @@ impl OutboundConnector {
             }
             OutboundProtocolKind::ShadowsocksAead | OutboundProtocolKind::Shadowsocks2022 => {
                 let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
-                let cipher = node.cipher.as_deref().unwrap_or(
-                    if node.kind == OutboundProtocolKind::Shadowsocks2022 {
-                        "2022-blake3-aes-256-gcm"
-                    } else {
-                        "aes-256-gcm"
-                    },
-                );
+                let is_2022 = node.kind == OutboundProtocolKind::Shadowsocks2022
+                    || node
+                        .cipher
+                        .as_deref()
+                        .map(|c| c.starts_with("2022-blake3"))
+                        .unwrap_or(false);
+                let cipher = node.cipher.as_deref().unwrap_or(if is_2022 {
+                    "2022-blake3-aes-256-gcm"
+                } else {
+                    "aes-256-gcm"
+                });
                 let secret = node.credential.as_deref().unwrap_or("");
-                let ss = ShadowsocksAeadStream::establish(
-                    Box::new(tcp),
+                let obfs_mode = node.opt("obfs").or_else(|| node.opt("plugin-mode"));
+                let obfs_host = node.opt("obfs-host").or_else(|| node.opt("obfs-param")).or(node.sni.as_deref());
+                if !is_2022 && is_ss_legacy_stream_cipher(cipher) {
+                    return establish_ss_legacy_stream(
+                        Box::new(tcp),
+                        cipher,
+                        secret,
+                        obfs_mode,
+                        obfs_host,
+                        node.port,
+                        target,
+                    )
+                    .await;
+                }
+                let base = crate::snell::wrap_simple_obfs_if_configured(Box::new(tcp), obfs_mode, obfs_host, node.port);
+                let ss = ShadowsocksAeadStream::establish_with_init(
+                    base,
                     cipher,
                     secret,
                     target,
-                    node.kind == OutboundProtocolKind::Shadowsocks2022,
+                    is_2022,
+                    initial_payload,
                 )?;
                 Ok(Box::new(ss))
             }
@@ -234,8 +251,18 @@ impl OutboundConnector {
                     .or(node.credential.as_deref())
                     .unwrap_or("");
                 let cipher = node.cipher.as_deref().unwrap_or("aes-128-gcm");
+                let alter_id: u16 = node
+                    .opt("alterId")
+                    .or_else(|| node.opt("alter-id"))
+                    .or_else(|| node.opt("aid"))
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                let explicit_aead = node
+                    .opt("aead")
+                    .or_else(|| node.opt("vmess-aead"))
+                    .map(|v| !v.eq_ignore_ascii_case("false") && v != "0");
                 let chunk_mask = node.flag("chunk-masking", false);
-                establish_vmess_aead_stream(base, uuid_str, cipher, chunk_mask, target).await
+                establish_vmess_stream_ext(base, uuid_str, cipher, alter_id, explicit_aead, chunk_mask, target).await
             }
             OutboundProtocolKind::QVeil => {
                 crate::qveil::connect_qveil_tcp_stream_with_init(node, server_ip, self.fwmark, target, initial_payload).await
@@ -244,13 +271,24 @@ impl OutboundConnector {
                 let alpn_str = node.opt("alpn").unwrap_or("hysteria");
                 let up_mbps: u64 = node.opt("up").and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(100);
                 let down_mbps: u64 = node.opt("down").and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(100);
-                establish_hysteria_v1_quic_stream(
+                let xplus_obfs = node
+                    .opt("obfs")
+                    .or_else(|| node.opt("obfs-password"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("plain") && !s.eq_ignore_ascii_case("none"));
+                let wechat_video = node
+                    .opt("protocol")
+                    .map(|p| p.eq_ignore_ascii_case("wechat-video"))
+                    .unwrap_or(false);
+                establish_hysteria_v1_quic_stream_ext(
                     server_sa,
                     sni_host,
                     alpn_str,
                     up_mbps.saturating_mul(125_000).max(1_250_000),
                     down_mbps.saturating_mul(125_000).max(1_250_000),
                     node.credential.as_deref().unwrap_or(""),
+                    xplus_obfs,
+                    wechat_video,
                     node.skip_cert_verify,
                     target,
                 )
@@ -283,16 +321,38 @@ impl OutboundConnector {
             }
             OutboundProtocolKind::TuicV5 => {
                 let alpn_str = node.opt("alpn").unwrap_or("h3");
-                establish_tuic_v5_quic_stream(
-                    server_sa,
-                    sni_host,
-                    alpn_str,
-                    node.uuid.as_deref().unwrap_or(""),
-                    node.credential.as_deref().unwrap_or(""),
-                    node.skip_cert_verify,
-                    target,
-                )
-                .await
+                let uuid_trim = node.uuid.as_deref().unwrap_or("").trim();
+                let explicit_v4 = node
+                    .opt("version")
+                    .map(|v| v.trim() == "4" || v.trim().eq_ignore_ascii_case("v4"))
+                    .unwrap_or(false);
+                let is_v4 = explicit_v4 || (uuid_trim.is_empty() && node.opt("token").is_some());
+                if is_v4 {
+                    let token = node
+                        .opt("token")
+                        .or(node.credential.as_deref())
+                        .unwrap_or("");
+                    establish_tuic_v4_quic_stream(
+                        server_sa,
+                        sni_host,
+                        alpn_str,
+                        token,
+                        node.skip_cert_verify,
+                        target,
+                    )
+                    .await
+                } else {
+                    establish_tuic_v5_quic_stream(
+                        server_sa,
+                        sni_host,
+                        alpn_str,
+                        uuid_trim,
+                        node.credential.as_deref().unwrap_or(""),
+                        node.skip_cert_verify,
+                        target,
+                    )
+                    .await
+                }
             }
             OutboundProtocolKind::AnyTls => {
                 let mut tls_node = node.clone();
@@ -300,30 +360,68 @@ impl OutboundConnector {
                 tls_node.extra.insert("morph".to_string(), "off".to_string());
                 let base = self.dial_stream_carrier(&tls_node, server_sa, sni_host).await?;
                 let ep_key = format!("{}:{}", node.server, node.port);
-                establish_anytls_stream_for_endpoint(
+                let ver: u8 = node
+                    .opt("version")
+                    .and_then(|s| s.trim().trim_start_matches(['v', 'V']).parse().ok())
+                    .unwrap_or(2);
+                establish_anytls_stream_versioned(
                     base,
                     &ep_key,
                     node.credential.as_deref().unwrap_or(""),
+                    ver,
                     target,
                 )
                 .await
             }
             OutboundProtocolKind::SnellV5 => {
-                let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
                 let psk = node
                     .opt("psk")
                     .or(node.credential.as_deref())
                     .unwrap_or("");
+                let user_key = node.opt("userkey").or_else(|| node.opt("user-key"));
+                let version_omitted = node.flag("snell-version-omitted", false);
+                let ver: u8 = node
+                    .opt("version")
+                    .and_then(|s| s.trim().trim_start_matches(['v', 'V']).parse().ok())
+                    .unwrap_or(if version_omitted { 1 } else { 4 });
+                let v6_mode = node.opt("mode");
                 let reuse = node.flag("reuse", false);
-                establish_snell_stream_ext(Box::new(tcp), psk, reuse, target).await
+                let obfs_mode = node.opt("obfs");
+                let obfs_host = node.opt("obfs-host").or_else(|| node.opt("obfs-param")).or(node.sni.as_deref());
+                let obfs_uri = node.opt("obfs-uri");
+                let fwmark = self.fwmark;
+                crate::snell::dial_snell_smart_tcp_ext(
+                    server_sa,
+                    psk,
+                    user_key,
+                    ver,
+                    version_omitted,
+                    v6_mode,
+                    reuse,
+                    obfs_mode,
+                    obfs_host,
+                    obfs_uri,
+                    node.port,
+                    target,
+                    move || async move {
+                        let tcp = dial_protected_tcp(server_sa, fwmark).await?;
+                        Ok(Box::new(tcp) as BoxedByteStream)
+                    },
+                )
+                .await
             }
             OutboundProtocolKind::TrustTunnelMasque => {
-                let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
-                let tls = build_tls_connector(node.skip_cert_verify, vec![b"h2".to_vec()]);
-                let sni = parse_tls_server_name(sni_host)?;
-                let tls_s = tls.connect(sni, tcp).await?;
-                establish_trusttunnel_h2(
-                    Box::new(tls_s),
+                let prefer_quic = node.flag("quic", false)
+                    || node
+                        .opt("alpn")
+                        .map(|a| a.to_ascii_lowercase().contains("h3"))
+                        .unwrap_or(false);
+                crate::trusttunnel::connect_trusttunnel_tcp_smart(
+                    server_sa,
+                    sni_host,
+                    prefer_quic,
+                    node.skip_cert_verify,
+                    self.fwmark,
                     node.username.as_deref(),
                     node.credential.as_deref(),
                     target,
@@ -352,26 +450,23 @@ impl OutboundConnector {
                     .opt("mtu")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(1420);
-                let dst_ip = match target {
-                    ProxyTargetAddr::Ip(sa) => sa.ip(),
-                    ProxyTargetAddr::Domain(dom, p) => {
-                        tokio::net::lookup_host((dom.as_str(), *p))
-                            .await
-                            .ok()
-                            .and_then(|mut it| it.next().map(|sa| sa.ip()))
-                            .unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
-                    }
-                };
-                establish_wireguard_tcp_stream_dual(
+                let reserved = crate::wireguard::parse_wg_reserved_opt(node.opt("reserved"));
+                let custom_dns = crate::wireguard::parse_wg_dns_servers_opt(
+                    node.opt("dns-server").or_else(|| node.opt("dns")),
+                );
+                let fb_eps = crate::wireguard::parse_wg_fallback_endpoints_opt(node.opt("fallback-endpoints"));
+                crate::wireguard::establish_wireguard_target_stream_with_dns_and_fallbacks(
                     server_sa,
+                    &fb_eps,
                     priv_k,
                     pub_k,
                     psk,
+                    reserved,
                     self_ip,
                     self_ip6,
                     mtu,
-                    dst_ip,
-                    target.port(),
+                    &custom_dns,
+                    target,
                     self.fwmark,
                 )
                 .await
@@ -389,12 +484,17 @@ impl OutboundConnector {
             }
             OutboundProtocolKind::Mieru => {
                 let transport = node.opt("transport").unwrap_or("TCP");
+                let ver: u8 = node
+                    .opt("version")
+                    .and_then(|s| s.trim().trim_start_matches(['v', 'V']).parse().ok())
+                    .unwrap_or(3);
                 if transport.eq_ignore_ascii_case("udp") {
                     let mtu: usize = node.opt("mtu").and_then(|s| s.parse().ok()).unwrap_or(1400);
-                    establish_mieru_udp_stream(
+                    establish_mieru_udp_stream_versioned(
                         server_sa,
                         node.username.as_deref().unwrap_or("default"),
                         node.credential.as_deref().unwrap_or(""),
+                        ver,
                         mtu,
                         self.fwmark,
                         0x01,
@@ -403,10 +503,11 @@ impl OutboundConnector {
                     .await
                 } else {
                     let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
-                    establish_mieru_tcp_stream(
+                    establish_mieru_tcp_stream_versioned(
                         Box::new(tcp),
                         node.username.as_deref().unwrap_or("default"),
                         node.credential.as_deref().unwrap_or(""),
+                        ver,
                         target,
                     )
                     .await
@@ -415,7 +516,6 @@ impl OutboundConnector {
             OutboundProtocolKind::Sudoku => {
                 let mut sudoku_node = node.clone();
                 sudoku_node.extra.insert("morph".to_string(), "off".to_string());
-                let base = self.dial_stream_carrier(&sudoku_node, server_sa, sni_host).await?;
                 let key = node
                     .opt("key")
                     .or(node.credential.as_deref())
@@ -425,7 +525,24 @@ impl OutboundConnector {
                 let pad_max: u8 = node.opt("padding-max").and_then(|s| s.parse().ok()).unwrap_or(7);
                 let pure_down = node.flag("enable-pure-downlink", true);
                 let disable_mask = node.flag("disable-http-mask", false) || !node.flag("http-mask", true);
-                let mask_host = node.opt("http-mask-host").unwrap_or(sni_host);
+                let default_srv_authority = if node.server.contains(':') && !node.server.starts_with('[') {
+                    format!("[{}]:{}", node.server, node.port)
+                } else {
+                    format!("{}:{}", node.server, node.port)
+                };
+                let mask_host = node
+                    .opt("http-mask-host")
+                    .or(node.sni.as_deref())
+                    .unwrap_or(default_srv_authority.as_str());
+                let http_mask_mode = SudokuHttpMaskMode::parse(disable_mask, node.opt("http-mask-mode"));
+                let mask_path_root = node.opt("http-mask-path-root").or_else(|| node.opt("path-root"));
+                let proto_version = SudokuProtoVersion::parse_opt(node.opt("version"))
+                    .unwrap_or(SudokuProtoVersion::KipV3ToV5);
+
+                let send_hint = crate::sudoku::sudoku_prefers_table_hint(
+                    node.opt("table-type"),
+                    node.opt("custom-table"),
+                );
                 let opts = SudokuDialOptions {
                     key,
                     aead_method: aead,
@@ -436,30 +553,353 @@ impl OutboundConnector {
                     enable_pure_downlink: pure_down,
                     disable_http_mask: disable_mask,
                     mask_host,
+                    send_table_hint: send_hint,
+                    http_mask_mode,
+                    mask_path_root,
+                    proto_version,
                 };
-                establish_sudoku_stream_ext(base, &opts, target).await
+                let fwmark = self.fwmark;
+                let sni_owned = sni_host.to_string();
+                let carrier_node = Arc::new(sudoku_node);
+                dial_sudoku_smart_tcp(server_sa, &opts, target, move || {
+                    let cn = carrier_node.clone();
+                    let sni_c = sni_owned.clone();
+                    async move {
+                        OutboundConnector::new(fwmark)
+                            .dial_stream_carrier(&cn, server_sa, &sni_c)
+                            .await
+                    }
+                })
+                .await
             }
             OutboundProtocolKind::Socks5Out => {
-                let base = self.dial_stream_carrier(node, server_sa, sni_host).await?;
-                establish_socks5_outbound(
-                    base,
-                    node.username.as_deref(),
-                    node.credential.as_deref(),
-                    target,
-                )
-                .await
+                let mut raw_node = node.clone();
+                raw_node.extra.insert("morph".to_string(), "off".to_string());
+                let base = self.dial_stream_carrier(&raw_node, server_sa, sni_host).await?;
+                let socks_ver = node
+                    .opt("socks-version")
+                    .or_else(|| node.opt("version"))
+                    .unwrap_or("5")
+                    .trim();
+                let s = if socks_ver.eq_ignore_ascii_case("4") || socks_ver.eq_ignore_ascii_case("4a") {
+                    establish_socks4_outbound(base, node.username.as_deref(), target).await?
+                } else {
+                    match establish_socks5_outbound_strict(
+                        base,
+                        node.username.as_deref(),
+                        node.credential.as_deref(),
+                        target,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(st) => st,
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && node.username.is_some() => {
+                            // Retry offering `[0x00, 0x02]` in case server configured optional-no-auth on trusted IP
+                            let retry_base = self.dial_stream_carrier(&raw_node, server_sa, sni_host).await?;
+                            establish_socks5_outbound_strict(
+                                retry_base,
+                                node.username.as_deref(),
+                                node.credential.as_deref(),
+                                target,
+                                false,
+                            )
+                            .await
+                            .map_err(|_| e)?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                Ok(wrap_stream_with_morphing(s, global_traffic_morph_mode()))
             }
             OutboundProtocolKind::HttpOut => {
-                let base = self.dial_stream_carrier(node, server_sa, sni_host).await?;
-                establish_http_connect_outbound(
+                let mut raw_node = node.clone();
+                raw_node.extra.insert("morph".to_string(), "off".to_string());
+                let base = self.dial_stream_carrier(&raw_node, server_sa, sni_host).await?;
+                let s = match establish_http_connect_outbound(
                     base,
                     node.username.as_deref(),
                     node.credential.as_deref(),
                     target,
                 )
                 .await
+                {
+                    Ok(st) => st,
+                    Err(e) if target.port() != 443 && e.kind() == io::ErrorKind::ConnectionRefused => {
+                        // Squid / Tinyproxy / 3proxy `SSL_ports=443` ACL rejects `CONNECT host:80` with 403/405/501!
+                        // Automatically fall back on a fresh TCP/TLS carrier to RFC 9112 absolute-URI HTTP forward proxy!
+                        let fwd_base = self.dial_stream_carrier(&raw_node, server_sa, sni_host).await?;
+                        Box::new(HttpForwardProxyStream::new(
+                            fwd_base,
+                            target,
+                            node.username.as_deref(),
+                            node.credential.as_deref(),
+                        ))
+                    }
+                    Err(e) => return Err(e),
+                };
+                Ok(wrap_stream_with_morphing(s, global_traffic_morph_mode()))
             }
         }
+    }
+
+    /// Establishes an outbound stream to `node` over an already-connected carrier stream `pre_tcp`
+    /// (used when `underlying-proxy` / `dialer-proxy` chains `node` through an upstream relay proxy).
+    pub async fn connect_node_over_stream(
+        &self,
+        pre_tcp: BoxedByteStream,
+        node: &OutboundNodeSpec,
+        target: &ProxyTargetAddr,
+        initial_payload: &[u8],
+    ) -> io::Result<BoxedByteStream> {
+        let sni_host = node.sni.as_deref().unwrap_or(&node.server);
+        let dummy_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), node.port);
+
+        match node.kind {
+            OutboundProtocolKind::Direct => Ok(pre_tcp),
+            OutboundProtocolKind::Reject => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked by REJECT policy"))
+            }
+            OutboundProtocolKind::ShadowsocksAead | OutboundProtocolKind::Shadowsocks2022 => {
+                let is_2022 = node.kind == OutboundProtocolKind::Shadowsocks2022
+                    || node.cipher.as_deref().map(|c| c.starts_with("2022-blake3")).unwrap_or(false);
+                let cipher = node.cipher.as_deref().unwrap_or(if is_2022 {
+                    "2022-blake3-aes-256-gcm"
+                } else {
+                    "aes-256-gcm"
+                });
+                let secret = node.credential.as_deref().unwrap_or("");
+                let obfs_mode = node.opt("obfs").or_else(|| node.opt("plugin-mode"));
+                let obfs_host = node.opt("obfs-host").or_else(|| node.opt("obfs-param")).or(node.sni.as_deref());
+                if !is_2022 && is_ss_legacy_stream_cipher(cipher) {
+                    return establish_ss_legacy_stream(
+                        pre_tcp, cipher, secret, obfs_mode, obfs_host, node.port, target,
+                    ).await;
+                }
+                let base = crate::snell::wrap_simple_obfs_if_configured(pre_tcp, obfs_mode, obfs_host, node.port);
+                let ss = ShadowsocksAeadStream::establish_with_init(
+                    base, cipher, secret, target, is_2022, initial_payload,
+                )?;
+                Ok(Box::new(ss))
+            }
+            OutboundProtocolKind::ShadowsocksR => {
+                establish_ssr_stream(
+                    pre_tcp,
+                    node.cipher.as_deref().unwrap_or("aes-256-cfb"),
+                    node.credential.as_deref().unwrap_or(""),
+                    node.opt("protocol").unwrap_or("origin"),
+                    node.opt("obfs").unwrap_or("plain"),
+                    node.opt("obfs-param").unwrap_or(""),
+                    target,
+                ).await
+            }
+            OutboundProtocolKind::Trojan => {
+                let (base, _) = self.upgrade_existing_tcp_carrier(pre_tcp, node, sni_host, false).await?;
+                establish_trojan_stream(base, node.credential.as_deref().unwrap_or(""), target).await
+            }
+            OutboundProtocolKind::VlessRealityVision => {
+                let uuid_str = node.uuid.as_deref().or(node.credential.as_deref()).unwrap_or("");
+                let is_vision = node.opt("flow").map(|f| f.to_ascii_lowercase().starts_with("xtls-rprx-vision")).unwrap_or(false);
+                let (base, splice_ctrl) = self.upgrade_existing_tcp_carrier(pre_tcp, node, sni_host, is_vision).await?;
+                establish_vless_cmd_stream_with_splice(base, uuid_str, 0x01, is_vision, splice_ctrl, target).await
+            }
+            OutboundProtocolKind::VmessAead => {
+                let (base, _) = self.upgrade_existing_tcp_carrier(pre_tcp, node, sni_host, false).await?;
+                let uuid_str = node.uuid.as_deref().or(node.credential.as_deref()).unwrap_or("");
+                let cipher = node.cipher.as_deref().unwrap_or("aes-128-gcm");
+                let alter_id: u16 = node
+                    .opt("alterId")
+                    .or_else(|| node.opt("alter-id"))
+                    .or_else(|| node.opt("aid"))
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                let explicit_aead = node
+                    .opt("aead")
+                    .or_else(|| node.opt("vmess-aead"))
+                    .map(|v| !v.eq_ignore_ascii_case("false") && v != "0");
+                let chunk_mask = node.flag("chunk-masking", false);
+                establish_vmess_stream_ext(base, uuid_str, cipher, alter_id, explicit_aead, chunk_mask, target).await
+            }
+            OutboundProtocolKind::SnellV5 => {
+                let psk = node.credential.as_deref().or_else(|| node.opt("psk")).unwrap_or("");
+                let user_key = node.opt("user-key").or_else(|| node.opt("userkey")).or(node.username.as_deref());
+                let ver: u8 = node
+                    .opt("version")
+                    .and_then(|s| s.trim().trim_start_matches(['v', 'V']).parse().ok())
+                    .unwrap_or(4);
+                let v6m = crate::snell::SnellV6Mode::parse_opt(node.opt("mode").or_else(|| node.opt("v6-mode")));
+                let reuse_v2 = node.flag("reuse", false);
+                let obfs_mode = node.opt("obfs").or_else(|| node.opt("obfs-mode"));
+                let obfs_host = node.opt("obfs-host").or_else(|| node.opt("obfs-param")).or(node.sni.as_deref());
+                crate::snell::establish_snell_stream_full(
+                    pre_tcp, psk, user_key, ver, v6m, reuse_v2, obfs_mode, obfs_host, node.port, target,
+                ).await
+            }
+            OutboundProtocolKind::AnyTls => {
+                let mut tls_node = node.clone();
+                tls_node.tls = true;
+                tls_node.extra.insert("morph".to_string(), "off".to_string());
+                let (tls, _) = self.upgrade_existing_tcp_carrier(pre_tcp, &tls_node, sni_host, false).await?;
+                let ep_key = format!("{}:{}", node.server, node.port);
+                let pwd = node.credential.as_deref().unwrap_or("");
+                let ver: u8 = node
+                    .opt("version")
+                    .and_then(|v| v.trim().trim_start_matches(['v', 'V']).parse().ok())
+                    .unwrap_or(2);
+                establish_anytls_stream_versioned(tls, &ep_key, pwd, ver, target).await
+            }
+            OutboundProtocolKind::Socks5Out => {
+                let (base, _) = self.upgrade_existing_tcp_carrier(pre_tcp, node, sni_host, false).await?;
+                let sver = node
+                    .opt("socks-version")
+                    .or_else(|| node.opt("version"))
+                    .unwrap_or("5")
+                    .trim();
+                if sver.eq_ignore_ascii_case("4") || sver.eq_ignore_ascii_case("4a") {
+                    establish_socks4_outbound(base, node.username.as_deref(), target).await
+                } else {
+                    establish_socks5_outbound_strict(
+                        base,
+                        node.username.as_deref(),
+                        node.credential.as_deref(),
+                        target,
+                        true,
+                    )
+                    .await
+                }
+            }
+            OutboundProtocolKind::HttpOut => {
+                let (base, _) = self.upgrade_existing_tcp_carrier(pre_tcp, node, sni_host, false).await?;
+                establish_http_connect_outbound(base, node.username.as_deref(), node.credential.as_deref(), target).await
+            }
+            OutboundProtocolKind::SshV2 => {
+                establish_ssh_direct_tcpip(
+                    pre_tcp,
+                    node.username.as_deref().unwrap_or("root"),
+                    node.credential.as_deref().unwrap_or(""),
+                    node.opt("host-key"),
+                    target,
+                )
+                .await
+            }
+            _ => self.connect_node_with_init(node, dummy_sa.ip(), target, initial_payload).await,
+        }
+    }
+
+    async fn upgrade_existing_tcp_carrier(
+        &self,
+        tcp: BoxedByteStream,
+        node: &OutboundNodeSpec,
+        sni_host: &str,
+        enable_vision_splice: bool,
+    ) -> io::Result<(
+        BoxedByteStream,
+        Option<Arc<crate::vision_reality::VisionSpliceControl>>,
+    )> {
+        let is_ws_flag = node.flag("ws", false);
+        let has_grpc_svc = node.opt("grpc-service-name").is_some();
+        let net = node
+            .opt("network")
+            .or_else(|| node.opt("transport"))
+            .unwrap_or(if has_grpc_svc {
+                "grpc"
+            } else if node.ws_path.is_some() || is_ws_flag {
+                "ws"
+            } else {
+                "tcp"
+            })
+            .to_ascii_lowercase();
+
+        let morph_mode = node
+            .opt("morph")
+            .map(TrafficMorphMode::from_str_opt)
+            .unwrap_or_else(|| {
+                if node.opt("flow").map(|f| f.contains("vision")).unwrap_or(false) {
+                    TrafficMorphMode::Off
+                } else {
+                    global_traffic_morph_mode()
+                }
+            });
+
+        let reality_key = node.opt("reality-public-key").or_else(|| {
+            if node.kind == OutboundProtocolKind::VlessRealityVision {
+                node.opt("public-key")
+            } else {
+                None
+            }
+        });
+        if let Some(r_pub) = reality_key {
+            let short_id = node.opt("short-id").or_else(|| node.opt("reality-short-id")).unwrap_or("");
+            let pqc_on = matches!(node.pqc, crate::pqc_tls::PqcPolicy::True)
+                || node.opt("pqc").map(|p| p.eq_ignore_ascii_case("true") || p == "1").unwrap_or(false);
+            let alpns: Vec<&str> = if net == "ws" {
+                vec!["http/1.1"]
+            } else if net == "h2" || net == "http2" || net == "grpc" || net == "xhttp" || net == "splithttp" {
+                vec!["h2"]
+            } else {
+                vec!["h2", "http/1.1"]
+            };
+            let splice_ctrl = if enable_vision_splice && net == "tcp" {
+                Some(Arc::new(crate::vision_reality::VisionSpliceControl::new()))
+            } else {
+                None
+            };
+            let mut stream = crate::reality_tls13::establish_reality_tls13_stream_with_splice(
+                tcp, sni_host, r_pub, short_id, &alpns, pqc_on, splice_ctrl.clone(),
+            ).await?;
+            if net == "grpc" {
+                let g_path = node.opt("path").or_else(|| node.opt("grpc-service-name")).unwrap_or("/GunService/Tun");
+                stream = upgrade_grpc_gun_carrier(stream, sni_host, g_path).await?;
+            } else if net == "h2" || net == "http2" {
+                let h2_path = node.opt("path").or(node.ws_path.as_deref()).unwrap_or("/");
+                stream = upgrade_h2_carrier(stream, sni_host, h2_path).await?;
+            } else if net == "ws" {
+                let ws_path = node.ws_path.as_deref().or_else(|| node.opt("path")).unwrap_or("/");
+                let ws_host = node.opt("ws-host").or_else(|| node.opt("host")).unwrap_or(sni_host);
+                stream = upgrade_websocket_client(stream, ws_host, ws_path).await?;
+            }
+            let eff_morph = if splice_ctrl.is_some() { TrafficMorphMode::Off } else { morph_mode };
+            return Ok((wrap_stream_with_morphing(stream, eff_morph), splice_ctrl));
+        }
+
+        let mut stream: BoxedByteStream = if node.tls {
+            let alpn: Vec<Vec<u8>> = if let Some(explicit_alpn) = node.opt("alpn") {
+                explicit_alpn.split(',').map(|s| s.trim().as_bytes().to_vec()).filter(|v| !v.is_empty()).collect()
+            } else if net == "ws" {
+                vec![b"http/1.1".to_vec()]
+            } else if net == "h2" || net == "http2" || net == "grpc" {
+                vec![b"h2".to_vec()]
+            } else if matches!(node.kind, OutboundProtocolKind::HttpOut | OutboundProtocolKind::Socks5Out) {
+                Vec::new()
+            } else {
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+            };
+            let connector = build_tls_connector(node.skip_cert_verify, alpn);
+            let sni = match parse_tls_server_name(sni_host) {
+                Ok(rustls::pki_types::ServerName::IpAddress(_)) if node.skip_cert_verify => {
+                    parse_tls_server_name("localhost")?
+                }
+                Ok(s) => s,
+                Err(_) if node.skip_cert_verify => parse_tls_server_name("localhost")?,
+                Err(e) => return Err(e),
+            };
+            Box::new(connector.connect(sni, tcp).await?)
+        } else {
+            tcp
+        };
+
+        if net == "grpc" {
+            let g_path = node.opt("path").or_else(|| node.opt("grpc-service-name")).unwrap_or("/GunService/Tun");
+            stream = upgrade_grpc_gun_carrier(stream, sni_host, g_path).await?;
+        } else if net == "h2" || net == "http2" {
+            let h2_path = node.opt("path").or(node.ws_path.as_deref()).unwrap_or("/");
+            stream = upgrade_h2_carrier(stream, sni_host, h2_path).await?;
+        } else if net == "ws" {
+            let ws_path = node.ws_path.as_deref().or_else(|| node.opt("path")).unwrap_or("/");
+            let ws_host = node.opt("ws-host").or_else(|| node.opt("host")).unwrap_or(sni_host);
+            stream = upgrade_websocket_client(stream, ws_host, ws_path).await?;
+        }
+        Ok((wrap_stream_with_morphing(stream, morph_mode), None))
     }
 
     pub(crate) async fn dial_stream_carrier(
@@ -524,6 +964,37 @@ impl OutboundConnector {
             let path = node.opt("path").or(node.ws_path.as_deref()).unwrap_or("/xhttp");
             let s = dial_xhttp_split_carrier(server_sa, sni_host, path, node.tls, node.skip_cert_verify, self.fwmark).await?;
             return Ok((wrap_stream_with_morphing(s, morph_mode), None));
+        }
+        if reality_key.is_none() && node.tls && net == "grpc" {
+            let g_path = node
+                .opt("path")
+                .or_else(|| node.opt("grpc-service-name"))
+                .unwrap_or("/GunService/Tun");
+            if let Ok(s) = crate::carriers::dial_pooled_grpc_gun_tls_carrier(
+                server_sa,
+                sni_host,
+                g_path,
+                node.skip_cert_verify,
+                self.fwmark,
+            )
+            .await
+            {
+                return Ok((wrap_stream_with_morphing(s, morph_mode), None));
+            }
+        }
+        if reality_key.is_none() && node.tls && (net == "h2" || net == "http2") {
+            let h2_path = node.opt("path").or(node.ws_path.as_deref()).unwrap_or("/");
+            if let Ok(s) = crate::carriers::dial_pooled_h2_tls_carrier(
+                server_sa,
+                sni_host,
+                h2_path,
+                node.skip_cert_verify,
+                self.fwmark,
+            )
+            .await
+            {
+                return Ok((wrap_stream_with_morphing(s, morph_mode), None));
+            }
         }
 
         let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
@@ -602,25 +1073,44 @@ impl OutboundConnector {
         }
 
         let mut stream: BoxedByteStream = if node.tls {
-            let alpn = if let Some(explicit_alpn) = node.opt("alpn") {
+            // Match `mihomo/adapter/outbound/{http.go,socks5.go}`: leave ALPN empty by default on `HttpOut` & `Socks5Out`
+            // unless `alpn` is explicitly set, avoiding TLS 1.3 `NoApplicationProtocol` alerts or accidental `h2` upgrades!
+            let alpn: Vec<Vec<u8>> = if let Some(explicit_alpn) = node.opt("alpn") {
                 explicit_alpn
                     .split(',')
                     .map(|s| s.trim().as_bytes().to_vec())
                     .filter(|v| !v.is_empty())
                     .collect()
-            } else if net == "ws" || node.kind == OutboundProtocolKind::HttpOut {
+            } else if net == "ws" {
                 vec![b"http/1.1".to_vec()]
             } else if net == "h2" || net == "http2" || net == "grpc" {
                 vec![b"h2".to_vec()]
-            } else if node.kind == OutboundProtocolKind::Socks5Out {
+            } else if matches!(
+                node.kind,
+                OutboundProtocolKind::HttpOut | OutboundProtocolKind::Socks5Out
+            ) {
                 Vec::new()
             } else {
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]
             };
-            let connector = build_tls_connector(node.skip_cert_verify, alpn);
+            let connector = build_tls_connector(node.skip_cert_verify, alpn.clone());
             let sni = parse_tls_server_name(sni_host)?;
-            let tls = connector.connect(sni, tcp).await?;
-            Box::new(tls)
+            let is_ip_sni = matches!(sni, rustls::pki_types::ServerName::IpAddress(_));
+            match connector.connect(sni, tcp).await {
+                Ok(tls) => Box::new(tls),
+                Err(first_tls_err) if is_ip_sni && node.skip_cert_verify => {
+                    // `rustls` omits RFC 6066 `server_name` extension when `ServerName` is an IP literal;
+                    // retry with DNS-name `"localhost"` in case upstream OpenSSL/Nginx/Xray mandates SNI!
+                    let tcp_retry = dial_protected_tcp(server_sa, self.fwmark).await?;
+                    let dns_sni = parse_tls_server_name("localhost")?;
+                    let tls_retry = connector
+                        .connect(dns_sni, tcp_retry)
+                        .await
+                        .map_err(|_| first_tls_err)?;
+                    Box::new(tls_retry)
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             Box::new(tcp)
         };
@@ -930,24 +1420,69 @@ impl Shake128MaskGen {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VmessBodySecurity {
+    Aes128Cfb,
     Aes128Gcm,
     ChaCha20Poly1305,
     None,
 }
 
+fn vmess_next_alter_uuid(prev: &[u8; 16]) -> [u8; 16] {
+    let mut md5 = Md5::new();
+    md5.update(prev);
+    md5.update(b"16167dc8-16b6-4e6d-b8bb-65dd68113a81");
+    loop {
+        let cand: [u8; 16] = md5.clone().finalize().into();
+        if &cand != prev {
+            return cand;
+        }
+        md5.update(b"533eff8a-4113-4b10-b5ce-0f5d76b98cd2");
+    }
+}
+
+fn vmess_pick_auth_uuid(primary: &[u8; 16], alter_id: u16) -> [u8; 16] {
+    if alter_id == 0 {
+        return *primary;
+    }
+    let idx = rand::thread_rng().gen_range(0..=(alter_id.min(256) as usize));
+    if idx == 0 {
+        return *primary;
+    }
+    let mut cur = *primary;
+    for _ in 0..idx {
+        cur = vmess_next_alter_uuid(&cur);
+    }
+    cur
+}
+
 pub async fn establish_vmess_aead_stream(
+    inner: BoxedByteStream,
+    uuid_str: &str,
+    cipher_str: &str,
+    chunk_masking: bool,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
+    establish_vmess_stream_ext(inner, uuid_str, cipher_str, 0, Some(true), chunk_masking, target).await
+}
+
+/// Complete VMess Stream supporting BOTH modern `VMess AEAD` (`alterId == 0`) AND historical
+/// `VMess MD5` (`alterId > 0` / `vmess-aead=false`) + `aes-128-cfb` (`Security = 0x01`) body framing.
+pub async fn establish_vmess_stream_ext(
     mut inner: BoxedByteStream,
     uuid_str: &str,
     cipher_str: &str,
+    alter_id: u16,
+    explicit_aead: Option<bool>,
     chunk_masking: bool,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
     let uid = uuid::Uuid::parse_str(uuid_str.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid VMess UUID: {e}")))?;
     let cmd_key = vmess_cmd_key(uid.as_bytes());
+    let is_aead = explicit_aead.unwrap_or(alter_id == 0);
 
     let c_lower = cipher_str.trim().to_ascii_lowercase();
     let (sec_code, body_sec) = match c_lower.as_str() {
+        "aes-128-cfb" => (1u8, VmessBodySecurity::Aes128Cfb),
         "chacha20-poly1305" | "chacha20-ietf-poly1305" => (4u8, VmessBodySecurity::ChaCha20Poly1305),
         "none" | "zero" => (5u8, VmessBodySecurity::None),
         _ => (3u8, VmessBodySecurity::Aes128Gcm),
@@ -975,52 +1510,107 @@ pub async fn establish_vmess_aead_stream(
     plain_hdr.extend_from_slice(&fnv.to_be_bytes());
 
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let mut auth_plain = [0u8; 16];
-    auth_plain[0..8].copy_from_slice(&ts.to_be_bytes());
-    rand::thread_rng().fill(&mut auth_plain[8..12]);
-    let crc = crc32fast::hash(&auth_plain[0..12]);
-    auth_plain[12..16].copy_from_slice(&crc.to_be_bytes());
+    if is_aead {
+        let mut auth_plain = [0u8; 16];
+        auth_plain[0..8].copy_from_slice(&ts.to_be_bytes());
+        rand::thread_rng().fill(&mut auth_plain[8..12]);
+        let crc = crc32fast::hash(&auth_plain[0..12]);
+        auth_plain[12..16].copy_from_slice(&crc.to_be_bytes());
 
-    let auth_key_full = vmess_kdf(&cmd_key, &[b"AES Auth ID Encryption"]);
-    let aes128 = aes::Aes128::new_from_slice(&auth_key_full[..16]).unwrap();
-    let mut auth_id = aes::Block::clone_from_slice(&auth_plain);
-    aes128.encrypt_block(&mut auth_id);
+        let auth_key_full = vmess_kdf(&cmd_key, &[b"AES Auth ID Encryption"]);
+        let aes128 = aes::Aes128::new_from_slice(&auth_key_full[..16]).unwrap();
+        let mut auth_id = aes::Block::clone_from_slice(&auth_plain);
+        aes128.encrypt_block(&mut auth_id);
 
-    let mut conn_nonce = [0u8; 8];
-    rand::thread_rng().fill(&mut conn_nonce);
+        let mut conn_nonce = [0u8; 8];
+        rand::thread_rng().fill(&mut conn_nonce);
 
-    let len_key = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
-    let len_iv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
-    let mut hdr_len_buf = (plain_hdr.len() as u16).to_be_bytes().to_vec();
-    Aes128Gcm::new_from_slice(&len_key[..16])
-        .unwrap()
-        .encrypt_in_place(AesNonce::from_slice(&len_iv[..12]), &auth_id, &mut hdr_len_buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess len AEAD failed"))?;
+        let len_key = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &auth_id, &conn_nonce]);
+        let len_iv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce_Length", &auth_id, &conn_nonce]);
+        let mut hdr_len_buf = (plain_hdr.len() as u16).to_be_bytes().to_vec();
+        Aes128Gcm::new_from_slice(&len_key[..16])
+            .unwrap()
+            .encrypt_in_place(AesNonce::from_slice(&len_iv[..12]), &auth_id, &mut hdr_len_buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess len AEAD failed"))?;
 
-    let payload_key = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
-    let payload_iv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
-    Aes128Gcm::new_from_slice(&payload_key[..16])
-        .unwrap()
-        .encrypt_in_place(AesNonce::from_slice(&payload_iv[..12]), &auth_id, &mut plain_hdr)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess header AEAD failed"))?;
+        let payload_key = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Key", &auth_id, &conn_nonce]);
+        let payload_iv = vmess_kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &auth_id, &conn_nonce]);
+        Aes128Gcm::new_from_slice(&payload_key[..16])
+            .unwrap()
+            .encrypt_in_place(AesNonce::from_slice(&payload_iv[..12]), &auth_id, &mut plain_hdr)
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess header AEAD failed"))?;
 
-    let mut wire_handshake = Vec::with_capacity(16 + hdr_len_buf.len() + 8 + plain_hdr.len());
-    wire_handshake.extend_from_slice(&auth_id);
-    wire_handshake.extend_from_slice(&hdr_len_buf);
-    wire_handshake.extend_from_slice(&conn_nonce);
-    wire_handshake.extend_from_slice(&plain_hdr);
-    inner.write_all(&wire_handshake).await?;
-    inner.flush().await?;
+        let mut wire_handshake = Vec::with_capacity(16 + hdr_len_buf.len() + 8 + plain_hdr.len());
+        wire_handshake.extend_from_slice(&auth_id);
+        wire_handshake.extend_from_slice(&hdr_len_buf);
+        wire_handshake.extend_from_slice(&conn_nonce);
+        wire_handshake.extend_from_slice(&plain_hdr);
+        inner.write_all(&wire_handshake).await?;
+        inner.flush().await?;
+    } else {
+        // Historical VMess MD5 Request Header (`mihomo/transport/vmess/conn.go:sendRequest`):
+        // `[HMAC-MD5(alter_uuid, ts_be8) (16B) | AES-128-CFB(cmd_key, MD5(ts_be8 x 4), plain_hdr)]`
+        let auth_uuid = vmess_pick_auth_uuid(uid.as_bytes(), alter_id);
+        let ts_be = ts.to_be_bytes();
+        let mut mac = <Hmac<Md5> as Mac>::new_from_slice(&auth_uuid).unwrap();
+        mac.update(&ts_be);
+        let auth16: [u8; 16] = mac.finalize().into_bytes().into();
+
+        let mut ts_md5 = Md5::new();
+        for _ in 0..4 {
+            ts_md5.update(ts_be);
+        }
+        let hdr_iv16: [u8; 16] = ts_md5.finalize().into();
+        let mut hdr_cfb = AesCfb128::new_128(&cmd_key, &hdr_iv16)?;
+        hdr_cfb.encrypt_stream(&mut plain_hdr);
+
+        let mut wire_handshake = Vec::with_capacity(16 + plain_hdr.len());
+        wire_handshake.extend_from_slice(&auth16);
+        wire_handshake.extend_from_slice(&plain_hdr);
+        inner.write_all(&wire_handshake).await?;
+        inner.flush().await?;
+    }
 
     let mut resp_key = [0u8; 16];
     let mut resp_iv = [0u8; 16];
-    resp_key.copy_from_slice(&<Sha256 as Md5Digest>::digest(req_body_key)[..16]);
-    resp_iv.copy_from_slice(&<Sha256 as Md5Digest>::digest(req_body_iv)[..16]);
+    if is_aead {
+        resp_key.copy_from_slice(&<Sha256 as Md5Digest>::digest(req_body_key)[..16]);
+        resp_iv.copy_from_slice(&<Sha256 as Md5Digest>::digest(req_body_iv)[..16]);
+    } else {
+        let mut mk = Md5::new();
+        mk.update(req_body_key);
+        resp_key = mk.finalize().into();
+        let mut miv = Md5::new();
+        miv.update(req_body_iv);
+        resp_iv = miv.finalize().into();
+    }
+
+    let (tx_cipher, rx_cipher) = match body_sec {
+        VmessBodySecurity::Aes128Cfb => (
+            VmessPreKeyedCipher::Cfb(Box::new(AesCfb128::new_128(&req_body_key, &req_body_iv)?)),
+            VmessPreKeyedCipher::Cfb(Box::new(AesCfb128::new_128(&resp_key, &resp_iv)?)),
+        ),
+        VmessBodySecurity::Aes128Gcm => (
+            VmessPreKeyedCipher::Aes(Box::new(Aes128Gcm::new_from_slice(&req_body_key).unwrap())),
+            VmessPreKeyedCipher::Aes(Box::new(Aes128Gcm::new_from_slice(&resp_key).unwrap())),
+        ),
+        VmessBodySecurity::ChaCha20Poly1305 => {
+            let tk = vmess_chacha_key(&req_body_key);
+            let rk = vmess_chacha_key(&resp_key);
+            (
+                VmessPreKeyedCipher::ChaCha(Box::new(ChaCha20Poly1305::new_from_slice(&tk).unwrap())),
+                VmessPreKeyedCipher::ChaCha(Box::new(ChaCha20Poly1305::new_from_slice(&rk).unwrap())),
+            )
+        }
+        VmessBodySecurity::None => (VmessPreKeyedCipher::None, VmessPreKeyedCipher::None),
+    };
 
     Ok(Box::new(VmessAeadStream {
         inner,
+        is_aead,
         sec: body_sec,
-        req_key: req_body_key,
+        tx_cipher,
+        rx_cipher,
         req_iv: req_body_iv,
         resp_key,
         resp_iv,
@@ -1032,19 +1622,29 @@ pub async fn establish_vmess_aead_stream(
         resp_hdr_verified: false,
         resp_hdr_len: None,
         pending_chunk_len: None,
-        rx_raw: Vec::with_capacity(16384),
-        rx_plain: Vec::new(),
+        rx_raw: Vec::with_capacity(32768),
+        rx_raw_pos: 0,
+        rx_plain: Vec::with_capacity(32768),
         rx_pos: 0,
-        tx_buf: Vec::new(),
+        tx_buf: Vec::with_capacity(16420),
         tx_pos: 0,
         eof: false,
     }))
 }
 
+enum VmessPreKeyedCipher {
+    Cfb(Box<AesCfb128>),
+    Aes(Box<Aes128Gcm>),
+    ChaCha(Box<ChaCha20Poly1305>),
+    None,
+}
+
 struct VmessAeadStream {
     inner: BoxedByteStream,
+    is_aead: bool,
     sec: VmessBodySecurity,
-    req_key: [u8; 16],
+    tx_cipher: VmessPreKeyedCipher,
+    rx_cipher: VmessPreKeyedCipher,
     req_iv: [u8; 16],
     resp_key: [u8; 16],
     resp_iv: [u8; 16],
@@ -1057,6 +1657,7 @@ struct VmessAeadStream {
     resp_hdr_len: Option<usize>,
     pending_chunk_len: Option<usize>,
     rx_raw: Vec<u8>,
+    rx_raw_pos: usize,
     rx_plain: Vec<u8>,
     rx_pos: usize,
     tx_buf: Vec<u8>,
@@ -1072,26 +1673,51 @@ impl VmessAeadStream {
         n
     }
 
+    fn compact_rx_raw(&mut self) {
+        if self.rx_raw_pos == 0 {
+            return;
+        }
+        if self.rx_raw_pos >= self.rx_raw.len() {
+            self.rx_raw.clear();
+            self.rx_raw_pos = 0;
+        } else if self.rx_raw_pos >= 32768 {
+            { let p = self.rx_raw_pos; self.rx_raw.drain(..p); }
+            self.rx_raw_pos = 0;
+        }
+    }
+
     fn seal_body_chunk(&mut self, plain: &[u8]) -> io::Result<Vec<u8>> {
-        let mut body = plain.to_vec();
+        if let VmessPreKeyedCipher::Cfb(cfb) = &mut self.tx_cipher {
+            // V2Ray `SecurityType_AES128_CFB (0x01)`: `[2B len ((plain.len()+4) XOR mask) | 4B FNV1a(plain) | plain]`
+            // encrypted over the continuous AES-128-CFB stream (`reqBodyKey`, `reqBodyIV`).
+            let mut wire_len = (plain.len() + 4) as u16;
+            if let Some(m) = &mut self.tx_mask {
+                wire_len ^= m.next_u16();
+            }
+            let fnv = fnv1a_32(plain);
+            let mut frame = Vec::with_capacity(6 + plain.len());
+            frame.extend_from_slice(&wire_len.to_be_bytes());
+            frame.extend_from_slice(&fnv.to_be_bytes());
+            frame.extend_from_slice(plain);
+            cfb.encrypt_stream(&mut frame);
+            return Ok(frame);
+        }
+
+        let mut body = Vec::with_capacity(plain.len() + 16);
+        body.extend_from_slice(plain);
         let nonce = Self::body_nonce(self.tx_count, &self.req_iv);
         self.tx_count = self.tx_count.wrapping_add(1);
 
-        match self.sec {
-            VmessBodySecurity::Aes128Gcm => {
-                Aes128Gcm::new_from_slice(&self.req_key)
-                    .unwrap()
-                    .encrypt_in_place(AesNonce::from_slice(&nonce), b"", &mut body)
+        match &self.tx_cipher {
+            VmessPreKeyedCipher::Aes(c) => {
+                c.encrypt_in_place(AesNonce::from_slice(&nonce), b"", &mut body)
                     .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess body AES seal failed"))?;
             }
-            VmessBodySecurity::ChaCha20Poly1305 => {
-                let ck = vmess_chacha_key(&self.req_key);
-                ChaCha20Poly1305::new_from_slice(&ck)
-                    .unwrap()
-                    .encrypt_in_place(ChaNonce::from_slice(&nonce), b"", &mut body)
+            VmessPreKeyedCipher::ChaCha(c) => {
+                c.encrypt_in_place(ChaNonce::from_slice(&nonce), b"", &mut body)
                     .map_err(|_| io::Error::new(io::ErrorKind::Other, "VMess body ChaCha seal failed"))?;
             }
-            VmessBodySecurity::None => {}
+            VmessPreKeyedCipher::None | VmessPreKeyedCipher::Cfb(_) => {}
         }
 
         let mut wire_len = body.len() as u16;
@@ -1106,44 +1732,113 @@ impl VmessAeadStream {
 
     fn try_decode_rx(&mut self) -> io::Result<bool> {
         if !self.resp_hdr_verified {
-            if self.resp_hdr_len.is_none() {
-                if self.rx_raw.len() < 18 {
+            if self.is_aead {
+                if self.resp_hdr_len.is_none() {
+                    if self.rx_raw.len() - self.rx_raw_pos < 18 {
+                        return Ok(false);
+                    }
+                    let mut len_ct = self.rx_raw[self.rx_raw_pos..self.rx_raw_pos + 18].to_vec();
+                    let lk = vmess_kdf(&self.resp_key, &[b"AEAD Resp Header Len Key"]);
+                    let liv = vmess_kdf(&self.resp_iv, &[b"AEAD Resp Header Len IV"]);
+                    Aes128Gcm::new_from_slice(&lk[..16])
+                        .unwrap()
+                        .decrypt_in_place(AesNonce::from_slice(&liv[..12]), b"", &mut len_ct)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess resp len AEAD failed"))?;
+                    self.rx_raw_pos += 18;
+                    self.compact_rx_raw();
+                    let hlen = u16::from_be_bytes([len_ct[0], len_ct[1]]) as usize;
+                    self.resp_hdr_len = Some(hlen);
+                }
+                let hlen = self.resp_hdr_len.unwrap();
+                if self.rx_raw.len() - self.rx_raw_pos < hlen + 16 {
                     return Ok(false);
                 }
-                let mut len_ct = self.rx_raw[..18].to_vec();
-                let lk = vmess_kdf(&self.resp_key, &[b"AEAD Resp Header Len Key"]);
-                let liv = vmess_kdf(&self.resp_iv, &[b"AEAD Resp Header Len IV"]);
-                Aes128Gcm::new_from_slice(&lk[..16])
+                let mut hdr_ct = self.rx_raw[self.rx_raw_pos..self.rx_raw_pos + hlen + 16].to_vec();
+                self.rx_raw_pos += hlen + 16;
+                self.compact_rx_raw();
+                let hk = vmess_kdf(&self.resp_key, &[b"AEAD Resp Header Key"]);
+                let hiv = vmess_kdf(&self.resp_iv, &[b"AEAD Resp Header IV"]);
+                Aes128Gcm::new_from_slice(&hk[..16])
                     .unwrap()
-                    .decrypt_in_place(AesNonce::from_slice(&liv[..12]), b"", &mut len_ct)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess resp len AEAD failed"))?;
-                self.rx_raw.drain(..18);
-                let hlen = u16::from_be_bytes([len_ct[0], len_ct[1]]) as usize;
-                self.resp_hdr_len = Some(hlen);
+                    .decrypt_in_place(AesNonce::from_slice(&hiv[..12]), b"", &mut hdr_ct)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess resp header AEAD failed"))?;
+                if hdr_ct.len() < 4 || hdr_ct[0] != self.resp_v {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "VMess resp_v verification mismatch"));
+                }
+                self.resp_hdr_verified = true;
+            } else {
+                // Historical VMess MD5 Response Header (`mihomo/transport/vmess/conn.go:recvResponse`): 4 bytes AES-128-CFB
+                if self.rx_raw.len() - self.rx_raw_pos < 4 {
+                    return Ok(false);
+                }
+                let mut hdr4 = [0u8; 4];
+                hdr4.copy_from_slice(&self.rx_raw[self.rx_raw_pos..self.rx_raw_pos + 4]);
+                self.rx_raw_pos += 4;
+                self.compact_rx_raw();
+                if let VmessPreKeyedCipher::Cfb(cfb) = &mut self.rx_cipher {
+                    cfb.decrypt_stream(&mut hdr4);
+                } else {
+                    let mut hdr_cfb = AesCfb128::new_128(&self.resp_key, &self.resp_iv)?;
+                    hdr_cfb.decrypt_stream(&mut hdr4);
+                }
+                if hdr4[0] != self.resp_v {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "VMess legacy MD5 resp_v verification mismatch",
+                    ));
+                }
+                self.resp_hdr_verified = true;
             }
-            let hlen = self.resp_hdr_len.unwrap();
-            if self.rx_raw.len() < hlen + 16 {
+        }
+
+        if let VmessPreKeyedCipher::Cfb(cfb) = &mut self.rx_cipher {
+            if self.pending_chunk_len.is_none() {
+                if self.rx_raw.len() - self.rx_raw_pos < 2 {
+                    return Ok(false);
+                }
+                let mut len_b = [self.rx_raw[self.rx_raw_pos], self.rx_raw[self.rx_raw_pos + 1]];
+                self.rx_raw_pos += 2;
+                cfb.decrypt_stream(&mut len_b);
+                let mut clen = u16::from_be_bytes(len_b);
+                if let Some(m) = &mut self.rx_mask {
+                    clen ^= m.next_u16();
+                }
+                self.pending_chunk_len = Some(clen as usize);
+            }
+            let clen = self.pending_chunk_len.unwrap();
+            if clen < 4 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "VMess CFB chunk < 4B"));
+            }
+            if self.rx_raw.len() - self.rx_raw_pos < clen {
                 return Ok(false);
             }
-            let mut hdr_ct: Vec<u8> = self.rx_raw.drain(..hlen + 16).collect();
-            let hk = vmess_kdf(&self.resp_key, &[b"AEAD Resp Header Key"]);
-            let hiv = vmess_kdf(&self.resp_iv, &[b"AEAD Resp Header IV"]);
-            Aes128Gcm::new_from_slice(&hk[..16])
-                .unwrap()
-                .decrypt_in_place(AesNonce::from_slice(&hiv[..12]), b"", &mut hdr_ct)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess resp header AEAD failed"))?;
-            if hdr_ct.len() < 4 || hdr_ct[0] != self.resp_v {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "VMess resp_v verification mismatch"));
+            let mut body = self.rx_raw[self.rx_raw_pos..self.rx_raw_pos + clen].to_vec();
+            self.rx_raw_pos += clen;
+            if let VmessPreKeyedCipher::Cfb(cfb2) = &mut self.rx_cipher {
+                cfb2.decrypt_stream(&mut body);
             }
-            self.resp_hdr_verified = true;
+            self.compact_rx_raw();
+            self.pending_chunk_len = None;
+            let got_fnv = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            let plain = &body[4..];
+            if fnv1a_32(plain) != got_fnv {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "VMess CFB FNV1a checksum mismatch"));
+            }
+            if plain.is_empty() {
+                self.eof = true;
+            } else {
+                self.rx_plain.extend_from_slice(plain);
+            }
+            return Ok(true);
         }
 
         if self.pending_chunk_len.is_none() {
-            if self.rx_raw.len() < 2 {
+            if self.rx_raw.len() - self.rx_raw_pos < 2 {
                 return Ok(false);
             }
-            let mut clen = u16::from_be_bytes([self.rx_raw[0], self.rx_raw[1]]);
-            self.rx_raw.drain(..2);
+            let mut clen = u16::from_be_bytes([self.rx_raw[self.rx_raw_pos], self.rx_raw[self.rx_raw_pos + 1]]);
+            self.rx_raw_pos += 2;
+            self.compact_rx_raw();
             if let Some(m) = &mut self.rx_mask {
                 clen ^= m.next_u16();
             }
@@ -1157,41 +1852,39 @@ impl VmessAeadStream {
                 self.pending_chunk_len = None;
                 return Ok(true);
             }
-            if self.rx_raw.len() < clen {
+            if self.rx_raw.len() - self.rx_raw_pos < clen {
                 return Ok(false);
             }
-            let plain: Vec<u8> = self.rx_raw.drain(..clen).collect();
+            self.rx_plain.extend_from_slice(&self.rx_raw[self.rx_raw_pos..self.rx_raw_pos + clen]);
+            self.rx_raw_pos += clen;
+            self.compact_rx_raw();
             self.pending_chunk_len = None;
-            self.rx_plain.extend_from_slice(&plain);
             return Ok(true);
         }
 
         if clen < 16 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "VMess AEAD chunk < 16B"));
         }
-        if self.rx_raw.len() < clen {
+        if self.rx_raw.len() - self.rx_raw_pos < clen {
             return Ok(false);
         }
-        let mut ct: Vec<u8> = self.rx_raw.drain(..clen).collect();
+        let mut ct = self.rx_raw[self.rx_raw_pos..self.rx_raw_pos + clen].to_vec();
+        self.rx_raw_pos += clen;
+        self.compact_rx_raw();
         self.pending_chunk_len = None;
         let nonce = Self::body_nonce(self.rx_count, &self.resp_iv);
         self.rx_count = self.rx_count.wrapping_add(1);
 
-        match self.sec {
-            VmessBodySecurity::Aes128Gcm => {
-                Aes128Gcm::new_from_slice(&self.resp_key)
-                    .unwrap()
-                    .decrypt_in_place(AesNonce::from_slice(&nonce), b"", &mut ct)
+        match &self.rx_cipher {
+            VmessPreKeyedCipher::Aes(c) => {
+                c.decrypt_in_place(AesNonce::from_slice(&nonce), b"", &mut ct)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess body AES open failed"))?;
             }
-            VmessBodySecurity::ChaCha20Poly1305 => {
-                let ck = vmess_chacha_key(&self.resp_key);
-                ChaCha20Poly1305::new_from_slice(&ck)
-                    .unwrap()
-                    .decrypt_in_place(ChaNonce::from_slice(&nonce), b"", &mut ct)
+            VmessPreKeyedCipher::ChaCha(c) => {
+                c.decrypt_in_place(ChaNonce::from_slice(&nonce), b"", &mut ct)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VMess body ChaCha open failed"))?;
             }
-            VmessBodySecurity::None => {}
+            VmessPreKeyedCipher::None | VmessPreKeyedCipher::Cfb(_) => {}
         }
 
         if ct.is_empty() {
@@ -1223,7 +1916,7 @@ impl AsyncRead for VmessAeadStream {
             if self.try_decode_rx()? {
                 continue;
             }
-            let mut tmp = [0u8; 8192];
+            let mut tmp = [0u8; 32768];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
@@ -1313,12 +2006,14 @@ enum SsCipherAlgo {
     Aes128Gcm,
     Aes256Gcm,
     ChaCha20Poly1305,
+    XChaCha20Poly1305,
 }
 
 enum SsActiveCipher {
     Aes128(Box<Aes128Gcm>),
     Aes256(Box<Aes256Gcm>),
     ChaCha(Box<ChaCha20Poly1305>),
+    XChaCha(Box<XChaCha20Poly1305>),
 }
 
 impl SsActiveCipher {
@@ -1329,34 +2024,43 @@ impl SsActiveCipher {
             SsCipherAlgo::ChaCha20Poly1305 => {
                 Self::ChaCha(Box::new(ChaCha20Poly1305::new_from_slice(&subkey[..32]).unwrap()))
             }
+            SsCipherAlgo::XChaCha20Poly1305 => {
+                Self::XChaCha(Box::new(XChaCha20Poly1305::new_from_slice(&subkey[..32]).unwrap()))
+            }
         }
     }
 
-    fn seal(&self, nonce: &[u8; 12], buf: &mut Vec<u8>) -> io::Result<()> {
+    fn seal(&self, nonce: &[u8; 24], buf: &mut Vec<u8>) -> io::Result<()> {
         match self {
             SsActiveCipher::Aes128(c) => c
-                .encrypt_in_place(AesNonce::from_slice(nonce), b"", buf)
+                .encrypt_in_place(AesNonce::from_slice(&nonce[..12]), b"", buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS AES128 seal failed")),
             SsActiveCipher::Aes256(c) => c
-                .encrypt_in_place(AesNonce::from_slice(nonce), b"", buf)
+                .encrypt_in_place(AesNonce::from_slice(&nonce[..12]), b"", buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS AES256 seal failed")),
             SsActiveCipher::ChaCha(c) => c
-                .encrypt_in_place(ChaNonce::from_slice(nonce), b"", buf)
+                .encrypt_in_place(ChaNonce::from_slice(&nonce[..12]), b"", buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS ChaCha seal failed")),
+            SsActiveCipher::XChaCha(c) => c
+                .encrypt_in_place(XNonce::from_slice(nonce), b"", buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS XChaCha seal failed")),
         }
     }
 
-    fn open(&self, nonce: &[u8; 12], buf: &mut Vec<u8>) -> io::Result<()> {
+    fn open(&self, nonce: &[u8; 24], buf: &mut Vec<u8>) -> io::Result<()> {
         match self {
             SsActiveCipher::Aes128(c) => c
-                .decrypt_in_place(AesNonce::from_slice(nonce), b"", buf)
+                .decrypt_in_place(AesNonce::from_slice(&nonce[..12]), b"", buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS AES128 open failed")),
             SsActiveCipher::Aes256(c) => c
-                .decrypt_in_place(AesNonce::from_slice(nonce), b"", buf)
+                .decrypt_in_place(AesNonce::from_slice(&nonce[..12]), b"", buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS AES256 open failed")),
             SsActiveCipher::ChaCha(c) => c
-                .decrypt_in_place(ChaNonce::from_slice(nonce), b"", buf)
+                .decrypt_in_place(ChaNonce::from_slice(&nonce[..12]), b"", buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS ChaCha open failed")),
+            SsActiveCipher::XChaCha(c) => c
+                .decrypt_in_place(XNonce::from_slice(nonce), b"", buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SS XChaCha open failed")),
         }
     }
 }
@@ -1404,7 +2108,7 @@ pub fn ss_derive_session_subkey(master_key: &[u8], salt: &[u8], is_2022: bool) -
 }
 
 #[inline]
-fn increment_le_nonce(nonce: &mut [u8; 12]) {
+fn increment_le_nonce(nonce: &mut [u8; 24]) {
     for b in nonce.iter_mut() {
         let (next, carry) = b.overflowing_add(1);
         *b = next;
@@ -1424,13 +2128,13 @@ pub struct ShadowsocksAeadStream {
     local_tx_salt: Vec<u8>,
     peer_rx_salt: Vec<u8>,
     tx_cipher: SsActiveCipher,
-    tx_nonce: [u8; 12],
+    tx_nonce: [u8; 24],
     tx_buf: Vec<u8>,
     tx_cursor: usize,
     pending_addr_hdr: Option<Vec<u8>>,
     tx_2022_srv_hdr_sent: bool,
     rx_cipher: Option<SsActiveCipher>,
-    rx_nonce: [u8; 12],
+    rx_nonce: [u8; 24],
     rx_2022_hdr_done: bool,
     rx_2022_srv_var_len: Option<usize>,
     rx_raw: Vec<u8>,
@@ -1442,7 +2146,11 @@ pub struct ShadowsocksAeadStream {
 impl ShadowsocksAeadStream {
     fn parse_algo(cipher_name: &str) -> (SsCipherAlgo, usize) {
         let c = cipher_name.to_ascii_lowercase();
-        if c.contains("chacha20") {
+        // Per SIP022 spec: `2022-blake3-chacha20-poly1305` uses standard 12-byte nonce `ChaCha20Poly1305`
+        // on TCP streams (32B salt + BLAKE3 subkey), and 24-byte `XChaCha20Poly1305` ONLY on UDP datagrams!
+        if c.contains("xchacha20") {
+            (SsCipherAlgo::XChaCha20Poly1305, 32)
+        } else if c.contains("chacha20") {
             (SsCipherAlgo::ChaCha20Poly1305, 32)
         } else if c.contains("128") {
             (SsCipherAlgo::Aes128Gcm, 16)
@@ -1458,6 +2166,17 @@ impl ShadowsocksAeadStream {
         target: &ProxyTargetAddr,
         is_2022: bool,
     ) -> io::Result<Self> {
+        Self::establish_with_init(inner, cipher_name, secret, target, is_2022, &[])
+    }
+
+    pub fn establish_with_init(
+        inner: BoxedByteStream,
+        cipher_name: &str,
+        secret: &str,
+        target: &ProxyTargetAddr,
+        is_2022: bool,
+        initial_payload: &[u8],
+    ) -> io::Result<Self> {
         let (algo, key_len) = Self::parse_algo(cipher_name);
         let master_key = ss_derive_master_key(secret, key_len, is_2022)?;
         let mut tx_salt = vec![0u8; key_len];
@@ -1468,30 +2187,66 @@ impl ShadowsocksAeadStream {
         let mut addr_hdr = Vec::with_capacity(64);
         target.encode_socks_addr(&mut addr_hdr);
 
-        Ok(Self {
+        let mut s = Self {
             inner,
             algo,
             salt_len: key_len,
             master_key,
             is_2022,
             is_server_side: false,
-            local_tx_salt: tx_salt.clone(),
+            local_tx_salt: tx_salt,
             peer_rx_salt: Vec::new(),
             tx_cipher,
-            tx_nonce: [0u8; 12],
+            tx_nonce: [0u8; 24],
             tx_buf: Vec::with_capacity(16384),
             tx_cursor: 0,
             pending_addr_hdr: Some(addr_hdr),
             tx_2022_srv_hdr_sent: false,
             rx_cipher: None,
-            rx_nonce: [0u8; 12],
+            rx_nonce: [0u8; 24],
             rx_2022_hdr_done: false,
             rx_2022_srv_var_len: None,
             rx_raw: Vec::with_capacity(16384),
             rx_plain: Vec::new(),
             rx_cursor: 0,
             rx_expect_payload_len: None,
-        })
+        };
+        if !initial_payload.is_empty() {
+            s.encode_client_first_flight(initial_payload)?;
+        }
+        Ok(s)
+    }
+
+    fn encode_client_first_flight(&mut self, payload: &[u8]) -> io::Result<()> {
+        let Some(mut addr_hdr) = self.pending_addr_hdr.take() else {
+            return Ok(());
+        };
+        let salt_prefix = self.local_tx_salt.clone();
+        self.tx_buf.extend_from_slice(&salt_prefix);
+        if self.is_2022 {
+            // Cap initial payload inside SIP022 `var_hdr` to <= 900 bytes so `salt + fixed_hdr + var_hdr`
+            // ALWAYS fits inside a single <1024B TCP MSS segment on real internet paths (`MaxPaddingLength = 900`),
+            // and seal any remaining initial bytes immediately as standard stream chunk(s) in the same `tx_buf`!
+            let hdr_take = payload.len().min(900);
+            self.seal_sip022_client_request(&addr_hdr, &payload[..hdr_take])?;
+            let mut rem = &payload[hdr_take..];
+            while !rem.is_empty() {
+                let c_take = rem.len().min(0x3f00);
+                self.seal_chunk(&rem[..c_take])?;
+                rem = &rem[c_take..];
+            }
+        } else {
+            let hdr_take = payload.len().min(0x3e00);
+            addr_hdr.extend_from_slice(&payload[..hdr_take]);
+            self.seal_chunk(&addr_hdr)?;
+            let mut rem = &payload[hdr_take..];
+            while !rem.is_empty() {
+                let c_take = rem.len().min(0x3f00);
+                self.seal_chunk(&rem[..c_take])?;
+                rem = &rem[c_take..];
+            }
+        }
+        Ok(())
     }
 
     pub fn new_server_side(inner: BoxedByteStream, cipher_name: &str, secret: &str, is_2022: bool) -> io::Result<Self> {
@@ -1511,13 +2266,13 @@ impl ShadowsocksAeadStream {
             local_tx_salt: tx_salt.clone(),
             peer_rx_salt: Vec::new(),
             tx_cipher,
-            tx_nonce: [0u8; 12],
+            tx_nonce: [0u8; 24],
             tx_buf: tx_salt,
             tx_cursor: 0,
             pending_addr_hdr: None,
             tx_2022_srv_hdr_sent: false,
             rx_cipher: None,
-            rx_nonce: [0u8; 12],
+            rx_nonce: [0u8; 24],
             rx_2022_hdr_done: false,
             rx_2022_srv_var_len: None,
             rx_raw: Vec::with_capacity(16384),
@@ -1529,13 +2284,19 @@ impl ShadowsocksAeadStream {
 
     fn seal_sip022_client_request(&mut self, addr_hdr: &[u8], init_payload: &[u8]) -> io::Result<()> {
         let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        // Per SIP022 §3.1.3: padding MUST be > 0 if initial payload is empty; 0 otherwise
-        let pad_len: usize = if init_payload.is_empty() { 32 } else { 0 };
+        // Per SIP022 §3.1.4: when initial payload is empty, add non-zero random-length random padding (`1..=900`).
+        let pad_len: usize = if init_payload.is_empty() {
+            rand::thread_rng().gen_range(24..=128)
+        } else {
+            0
+        };
         let mut var_hdr = Vec::with_capacity(addr_hdr.len() + 2 + pad_len + init_payload.len() + 16);
         var_hdr.extend_from_slice(addr_hdr);
         var_hdr.extend_from_slice(&(pad_len as u16).to_be_bytes());
         if pad_len > 0 {
-            var_hdr.resize(var_hdr.len() + pad_len, 0);
+            let start = var_hdr.len();
+            var_hdr.resize(start + pad_len, 0);
+            rand::thread_rng().fill(&mut var_hdr[start..]);
         }
         var_hdr.extend_from_slice(init_payload);
 
@@ -1717,6 +2478,27 @@ impl Drop for ShadowsocksAeadStream {
 
 impl AsyncRead for ShadowsocksAeadStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        // Ensure server-speaks-first protocols (SSH/SMTP/FTP/MySQL) transmit the target header even if `poll_read`
+        // is polled before any client `poll_write`!
+        if !self.is_server_side && (self.pending_addr_hdr.is_some() || self.tx_cursor < self.tx_buf.len()) {
+            if self.pending_addr_hdr.is_some() {
+                self.encode_client_first_flight(&[])?;
+            }
+            while self.tx_cursor < self.tx_buf.len() {
+                let s = &mut *self;
+                match Pin::new(&mut s.inner).poll_write(cx, &s.tx_buf[s.tx_cursor..]) {
+                    Poll::Ready(Ok(0)) => break,
+                    Poll::Ready(Ok(n)) => s.tx_cursor += n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => break,
+                }
+            }
+            if self.tx_cursor == self.tx_buf.len() && !self.tx_buf.is_empty() {
+                self.tx_buf.clear();
+                self.tx_cursor = 0;
+                let _ = Pin::new(&mut self.inner).poll_flush(cx);
+            }
+        }
         loop {
             if self.rx_cursor < self.rx_plain.len() {
                 let avail = &self.rx_plain[self.rx_cursor..];
@@ -1732,7 +2514,7 @@ impl AsyncRead for ShadowsocksAeadStream {
             if self.try_open_rx()? {
                 continue;
             }
-            let mut tmp = [0u8; 8192];
+            let mut tmp = [0u8; 32768];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
@@ -1763,15 +2545,8 @@ impl AsyncWrite for ShadowsocksAeadStream {
         self.tx_cursor = 0;
 
         let take = src.len().min(0x3f00);
-        if let Some(mut addr_hdr) = self.pending_addr_hdr.take() {
-            let salt_prefix = self.local_tx_salt.clone();
-            self.tx_buf.extend_from_slice(&salt_prefix);
-            if self.is_2022 {
-                self.seal_sip022_client_request(&addr_hdr, &src[..take])?;
-            } else {
-                addr_hdr.extend_from_slice(&src[..take]);
-                self.seal_chunk(&addr_hdr)?;
-            }
+        if self.pending_addr_hdr.is_some() {
+            self.encode_client_first_flight(&src[..take])?;
         } else if self.is_2022 && self.is_server_side && !self.tx_2022_srv_hdr_sent {
             self.seal_sip022_server_first_response(&src[..take])?;
         } else {
@@ -1795,12 +2570,8 @@ impl AsyncWrite for ShadowsocksAeadStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(addr_hdr) = self.pending_addr_hdr.take() {
-            if self.is_2022 {
-                self.seal_sip022_client_request(&addr_hdr, &[])?;
-            } else {
-                self.seal_chunk(&addr_hdr)?;
-            }
+        if self.pending_addr_hdr.is_some() {
+            self.encode_client_first_flight(&[])?;
         }
         while self.tx_cursor < self.tx_buf.len() {
             let s = &mut *self;
@@ -2227,6 +2998,120 @@ impl rustls::client::danger::ServerCertVerifier for QuicSkipVerifier {
 /// Hysteria v1 QUIC protocol (`ALPN = "hysteria"`):
 /// Auth control bi-stream `[ver=3(1B) | up_bps(8B BE) | down_bps(8B BE) | auth_len(2B BE) | auth]`
 /// followed by TCP stream `[proto=0x01 | host_len(2B BE) | host | port(2B BE) | pad_len(2B BE)]`.
+pub fn xplus_obfuscate_packet(key: &[u8], plain: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill(&mut salt);
+    let mut h = Sha256::new();
+    Digest::update(&mut h, key);
+    Digest::update(&mut h, salt);
+    let mask: [u8; 32] = Digest::finalize(h).into();
+
+    let mut out = Vec::with_capacity(16 + plain.len());
+    out.extend_from_slice(&salt);
+    for (i, &b) in plain.iter().enumerate() {
+        out.push(b ^ mask[i & 31]);
+    }
+    out
+}
+
+pub fn xplus_deobfuscate_packet(key: &[u8], wire: &[u8]) -> Option<Vec<u8>> {
+    use sha2::Digest;
+    if wire.len() <= 16 {
+        return None;
+    }
+    let salt = &wire[..16];
+    let mut h = Sha256::new();
+    Digest::update(&mut h, key);
+    Digest::update(&mut h, salt);
+    let mask: [u8; 32] = Digest::finalize(h).into();
+
+    let mut out = Vec::with_capacity(wire.len() - 16);
+    for (i, &b) in wire[16..].iter().enumerate() {
+        out.push(b ^ mask[i & 31]);
+    }
+    Some(out)
+}
+
+async fn spawn_hysteria_v1_udp_bridge(
+    remote_sa: SocketAddr,
+    xplus_key: Option<String>,
+    wechat_video: bool,
+) -> io::Result<(std::net::UdpSocket, SocketAddr)> {
+    let local_bridge = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let bridge_sa = local_bridge.local_addr()?;
+    let quinn_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    quinn_sock.set_nonblocking(true)?;
+    let quinn_local_sa = quinn_sock.local_addr()?;
+
+    let remote_udp = Arc::new(crate::carriers::dial_protected_udp(remote_sa.is_ipv6(), Some(0x1a71))?);
+    remote_udp.connect(remote_sa).await?;
+    let local_arc = Arc::new(local_bridge);
+    let k_opt = xplus_key.map(|s| Arc::new(s.into_bytes()));
+
+    let l_tx = local_arc.clone();
+    let r_tx = remote_udp.clone();
+    let k_tx = k_opt.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        let mut sn: u32 = rand::thread_rng().gen();
+        while let Ok(Ok((n, peer))) =
+            tokio::time::timeout(std::time::Duration::from_secs(120), l_tx.recv_from(&mut buf)).await
+        {
+            if peer == quinn_local_sa && n > 0 {
+                let inner_pkt = if let Some(ref k) = k_tx {
+                    xplus_obfuscate_packet(k, &buf[..n])
+                } else {
+                    buf[..n].to_vec()
+                };
+                let wire = if wechat_video {
+                    sn = sn.wrapping_add(1);
+                    let mut w = Vec::with_capacity(13 + inner_pkt.len());
+                    w.extend_from_slice(&[0xa1, 0x08]);
+                    w.extend_from_slice(&sn.to_be_bytes());
+                    w.extend_from_slice(&[0x00, 0x10, 0x11, 0x18, 0x30, 0x22, 0x30]);
+                    w.extend_from_slice(&inner_pkt);
+                    w
+                } else {
+                    inner_pkt
+                };
+                if r_tx.send(&wire).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_secs(120), remote_udp.recv(&mut buf)).await
+        {
+            let stripped = if wechat_video {
+                if n <= 13 {
+                    continue;
+                }
+                &buf[13..n]
+            } else {
+                &buf[..n]
+            };
+            let plain_opt = if let Some(ref k) = k_opt {
+                xplus_deobfuscate_packet(k, stripped)
+            } else {
+                Some(stripped.to_vec())
+            };
+            if let Some(q_pkt) = plain_opt {
+                if local_arc.send_to(&q_pkt, quinn_local_sa).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok((quinn_sock, bridge_sa))
+}
+
+#[allow(dead_code)]
 pub(crate) async fn dial_authenticated_hysteria_v1_quic(
     server_sa: SocketAddr,
     sni: &str,
@@ -2236,9 +3121,36 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic(
     auth_str: &str,
     skip_verify: bool,
 ) -> io::Result<quinn::Connection> {
+    dial_authenticated_hysteria_v1_quic_ext(
+        server_sa,
+        sni,
+        alpn_str,
+        up_bps,
+        down_bps,
+        auth_str,
+        None,
+        false,
+        skip_verify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dial_authenticated_hysteria_v1_quic_ext(
+    server_sa: SocketAddr,
+    sni: &str,
+    alpn_str: &str,
+    up_bps: u64,
+    down_bps: u64,
+    auth_str: &str,
+    xplus_obfs: Option<&str>,
+    wechat_video: bool,
+    skip_verify: bool,
+) -> io::Result<quinn::Connection> {
+    let obfs_tag = format!("{}:{wechat_video}", xplus_obfs.unwrap_or(""));
     let key: QuicMuxKey = (
         server_sa,
-        format!("{sni}|{alpn_str}"),
+        format!("{sni}|{alpn_str}|{obfs_tag}"),
         auth_str.to_string(),
         format!("{up_bps}:{down_bps}"),
         skip_verify,
@@ -2253,7 +3165,56 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic(
             guard.remove(&key);
         }
     }
-    let (ep, conn) = open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify).await?;
+    let (ep, conn) = if xplus_obfs.is_some() || wechat_video {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = if skip_verify {
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(QuicSkipVerifier))
+                .with_no_client_auth()
+        } else {
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(crate::carriers::shared_root_cert_store())
+                .with_no_client_auth()
+        };
+        tls_cfg.alpn_protocols = alpn_str
+            .split(',')
+            .map(|item| item.trim().as_bytes().to_vec())
+            .filter(|v| !v.is_empty())
+            .collect();
+        if tls_cfg.alpn_protocols.is_empty() {
+            tls_cfg.alpn_protocols = vec![b"hysteria".to_vec()];
+        }
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        client_cfg.transport_config(build_high_throughput_quinn_transport());
+        let (std_udp, target_sa) =
+            spawn_hysteria_v1_udp_bridge(server_sa, xplus_obfs.map(str::to_string), wechat_video).await?;
+        let mut ep = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            std_udp,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        ep.set_default_client_config(client_cfg);
+        let fallback_ip_str = server_sa.ip().to_string();
+        let clean_sni = sni.trim().trim_matches(['[', ']']);
+        let quic_sni = if clean_sni.is_empty() { fallback_ip_str.as_str() } else { clean_sni };
+        let conn = ep
+            .connect(target_sa, quic_sni)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string()))?;
+        (ep, conn)
+    } else {
+        open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify).await?
+    };
     let (mut auth_send, mut auth_recv) = conn
         .open_bi()
         .await
@@ -2297,17 +3258,30 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn establish_hysteria_v1_quic_stream(
+async fn establish_hysteria_v1_quic_stream_ext(
     server_sa: SocketAddr,
     sni: &str,
     alpn_str: &str,
     up_bps: u64,
     down_bps: u64,
     auth_str: &str,
+    xplus_obfs: Option<&str>,
+    wechat_video: bool,
     skip_verify: bool,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
-    let conn = dial_authenticated_hysteria_v1_quic(server_sa, sni, alpn_str, up_bps, down_bps, auth_str, skip_verify).await?;
+    let conn = dial_authenticated_hysteria_v1_quic_ext(
+        server_sa,
+        sni,
+        alpn_str,
+        up_bps,
+        down_bps,
+        auth_str,
+        xplus_obfs,
+        wechat_video,
+        skip_verify,
+    )
+    .await?;
 
     let (mut send, mut recv) = conn
         .open_bi()
@@ -2387,12 +3361,22 @@ static TUIC_MUX_POOL: std::sync::OnceLock<tokio::sync::Mutex<std::collections::H
 
 /// Verifies HTTP/3 `/auth` response carries `:status = 233` (`HyOK`) per Hysteria 2 official spec:
 /// Matches both plain QPACK literal `[0x03, b'2', b'3', b'3']` and RFC 7541/9204 Huffman `[0x83, 0x13, 0x2c, 0xff]`.
-pub fn hysteria2_h3_response_is_233(resp: &[u8]) -> bool {
-    if resp.len() < 6 {
-        return false;
+pub fn hysteria2_h3_response_is_233(mut resp: &[u8]) -> bool {
+    while let Some((ftype, v1)) = crate::trusttunnel::decode_quic_varint(resp) {
+        let Some((flen_u64, v2)) = crate::trusttunnel::decode_quic_varint(&resp[v1..]) else {
+            break;
+        };
+        let hdr_len = v1 + v2;
+        let flen = flen_u64 as usize;
+        if resp.len() < hdr_len + flen {
+            break;
+        }
+        if ftype == 0x01 && crate::trusttunnel::qpack_decode_status_code(&resp[hdr_len..hdr_len + flen]) == Some(233) {
+            return true;
+        }
+        resp = &resp[hdr_len + flen..];
     }
-    resp.windows(4)
-        .any(|w| w == [0x03, b'2', b'3', b'3'] || w == [0x83, 0x13, 0x2c, 0xff])
+    false
 }
 
 pub(crate) async fn dial_authenticated_hysteria2_quic(
@@ -2683,6 +3667,8 @@ pub async fn shutdown_all_protocol_pools() {
     }
     crate::qveil::shutdown_qveil_pool().await;
     crate::wireguard::shutdown_wireguard_pools().await;
+    crate::trusttunnel::shutdown_trusttunnel_pools().await;
+    crate::carriers::shutdown_carrier_h2_pool().await;
 }
 
 pub(crate) fn encode_tuic_v5_addr(target: &ProxyTargetAddr, out: &mut Vec<u8>) {
@@ -2809,28 +3795,208 @@ async fn establish_tuic_v5_quic_stream(
     Ok(Box::new(QuinnBiStreamAdapter { send, recv }))
 }
 
+/// Historical TUIC `v4` (`VER = 0x04`, `BLAKE3(token)` 32B auth + 3B `[0x04, 0xff, REP]` server stream response).
+/// Reference: `MetaCubeX/mihomo/transport/tuic/v4/protocol.go`.
+pub(crate) async fn send_tuic_v4_auth(conn: &quinn::Connection, token: &str) -> io::Result<()> {
+    let tkn32 = *blake3::hash(token.as_bytes()).as_bytes();
+    let mut auth_uni = conn
+        .open_uni()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TUIC v4 auth stream failed: {e}")))?;
+    let mut auth_pkt = Vec::with_capacity(34);
+    auth_pkt.push(0x04);
+    auth_pkt.push(0x00);
+    auth_pkt.extend_from_slice(&tkn32);
+    auth_uni
+        .write_all(&auth_pkt)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("TUIC v4 auth write failed: {e}")))?;
+    let _ = auth_uni.finish();
+
+    let hb_conn = conn.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if hb_conn.close_reason().is_some() {
+                break;
+            }
+            let _ = hb_conn.send_datagram(bytes::Bytes::from_static(&[0x04, 0x04]));
+        }
+    });
+    Ok(())
+}
+
+pub(crate) async fn dial_authenticated_tuic_v4_quic(
+    server_sa: SocketAddr,
+    sni: &str,
+    alpn_str: &str,
+    token: &str,
+    skip_verify: bool,
+) -> io::Result<quinn::Connection> {
+    let key: QuicMuxKey = (
+        server_sa,
+        format!("v4|{sni}|{alpn_str}"),
+        String::new(),
+        token.to_string(),
+        skip_verify,
+    );
+    let pool = TUIC_MUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let mut guard = pool.lock().await;
+        if let Some((_, existing)) = guard.get(&key) {
+            if existing.close_reason().is_none() {
+                return Ok(existing.clone());
+            }
+            guard.remove(&key);
+        }
+    }
+    let (ep, c) = open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify).await?;
+    send_tuic_v4_auth(&c, token).await?;
+    let mut guard = pool.lock().await;
+    if guard.len() > 32 {
+        guard.retain(|_, (_, x)| x.close_reason().is_none());
+    }
+    guard.insert(key, (ep, c.clone()));
+    Ok(c)
+}
+
+struct TuicV4BiStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    resp_verified: bool,
+    hdr_buf: Vec<u8>,
+}
+
+impl AsyncRead for TuicV4BiStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        while !self.resp_verified {
+            let mut tmp = [0u8; 256];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut self.recv).poll_read(cx, &mut rbuf) {
+                Poll::Ready(Ok(())) => {
+                    let filled = rbuf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "TUIC v4 stream closed before 3B response",
+                        )));
+                    }
+                    self.hdr_buf.extend_from_slice(filled);
+                    if self.hdr_buf.len() >= 3 {
+                        if self.hdr_buf[0] != 0x04 || self.hdr_buf[1] != 0xff || self.hdr_buf[2] != 0x00 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                format!(
+                                    "TUIC v4 Connect rejected ([0x{:02x}, 0x{:02x}, 0x{:02x}])",
+                                    self.hdr_buf[0], self.hdr_buf[1], self.hdr_buf[2]
+                                ),
+                            )));
+                        }
+                        self.hdr_buf.drain(..3);
+                        self.resp_verified = true;
+                        break;
+                    }
+                }
+                other => return other,
+            }
+        }
+        if !self.hdr_buf.is_empty() {
+            let n = self.hdr_buf.len().min(buf.remaining());
+            buf.put_slice(&self.hdr_buf[..n]);
+            self.hdr_buf.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TuicV4BiStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.send)
+            .poll_write(cx, src)
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
+
+async fn establish_tuic_v4_quic_stream(
+    server_sa: SocketAddr,
+    sni: &str,
+    alpn_str: &str,
+    token: &str,
+    skip_verify: bool,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
+    let conn = dial_authenticated_tuic_v4_quic(server_sa, sni, alpn_str, token, skip_verify).await?;
+    let (mut send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let mut conn_hdr = Vec::with_capacity(64);
+    conn_hdr.push(0x04);
+    conn_hdr.push(0x01);
+    encode_tuic_v5_addr(target, &mut conn_hdr);
+    send.write_all(&conn_hdr)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+    Ok(Box::new(TuicV4BiStream {
+        send,
+        recv,
+        resp_verified: false,
+        hdr_buf: Vec::with_capacity(16),
+    }))
+}
+
 // ============================================================================
 // 6. Chained SOCKS5 & HTTP CONNECT Outbound Connectors
 // ============================================================================
 pub async fn establish_socks5_outbound(
-    mut stream: BoxedByteStream,
+    stream: BoxedByteStream,
     username: Option<&str>,
     password: Option<&str>,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
-    let use_auth = username.is_some() && password.is_some();
-    if use_auth {
+    establish_socks5_outbound_strict(stream, username, password, target, true).await
+}
+
+pub async fn establish_socks5_outbound_strict(
+    mut stream: BoxedByteStream,
+    username: Option<&str>,
+    password: Option<&str>,
+    target: &ProxyTargetAddr,
+    auth_only_when_configured: bool,
+) -> io::Result<BoxedByteStream> {
+    let clean_u = username.map(str::trim).filter(|s| !s.is_empty());
+    let use_auth = clean_u.is_some();
+    if use_auth && auth_only_when_configured {
+        // Match `mihomo/transport/socks5/socks5.go:197`: send `[0x05, 0x01, 0x02]` so strict RFC 1929
+        // servers (`Dante`, `3proxy`, `microsocks`, `gost`, `Xray`) never pick `0x00` and reject `CONNECT`!
+        stream.write_all(&[0x05, 0x01, 0x02]).await?;
+    } else if use_auth {
         stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
     } else {
         stream.write_all(&[0x05, 0x01, 0x00]).await?;
     }
+    // Critical for SOCKS5-over-TLS (`tokio-rustls`): flush greeting record immediately before awaiting server selection!
+    stream.flush().await?;
+
     let mut method_rep = [0u8; 2];
     stream.read_exact(&mut method_rep).await?;
     if method_rep[0] != 0x05 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 version"));
     }
+    if method_rep[1] == 0xff {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SOCKS5 no acceptable auth method"));
+    }
     if method_rep[1] == 0x02 {
-        let u = username.unwrap_or("").as_bytes();
+        let u = clean_u.unwrap_or("").as_bytes();
         let p = password.unwrap_or("").as_bytes();
         let mut auth = Vec::with_capacity(3 + u.len() + p.len());
         auth.push(0x01);
@@ -2839,6 +4005,7 @@ pub async fn establish_socks5_outbound(
         auth.push(p.len() as u8);
         auth.extend_from_slice(p);
         stream.write_all(&auth).await?;
+        stream.flush().await?;
         let mut auth_rep = [0u8; 2];
         stream.read_exact(&mut auth_rep).await?;
         if auth_rep[1] != 0x00 {
@@ -2879,8 +4046,58 @@ pub async fn establish_socks5_outbound(
     Ok(stream)
 }
 
-pub async fn establish_http_connect_outbound(
+/// Historical `SOCKS4` & `SOCKS4a` (domain-capable `0.0.0.1`) Outbound Connector.
+pub async fn establish_socks4_outbound(
     mut stream: BoxedByteStream,
+    username: Option<&str>,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
+    let uid = username.unwrap_or("").trim().as_bytes();
+    let mut req = Vec::with_capacity(64);
+    req.push(0x04); // VN = 4
+    req.push(0x01); // CD = 1 (CONNECT)
+    req.extend_from_slice(&target.port().to_be_bytes());
+    match target {
+        ProxyTargetAddr::Ip(SocketAddr::V4(v4)) => {
+            req.extend_from_slice(&v4.ip().octets());
+            req.extend_from_slice(uid);
+            req.push(0x00);
+        }
+        ProxyTargetAddr::Domain(d, _) => {
+            // SOCKS4a extension: DSTIP = 0.0.0.1 (`[0, 0, 0, 1]`), followed by USERID\0 and DOMAIN\0
+            req.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            req.extend_from_slice(uid);
+            req.push(0x00);
+            req.extend_from_slice(d.as_bytes());
+            req.push(0x00);
+        }
+        ProxyTargetAddr::Ip(SocketAddr::V6(v6)) => {
+            // SOCKS4a hostname representation for IPv6 literal if upstream supports SOCKS4a resolution
+            let s = v6.ip().to_string();
+            req.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            req.extend_from_slice(uid);
+            req.push(0x00);
+            req.extend_from_slice(s.as_bytes());
+            req.push(0x00);
+        }
+    }
+    stream.write_all(&req).await?;
+    stream.flush().await?;
+
+    let mut rep = [0u8; 8];
+    stream.read_exact(&mut rep).await?;
+    // Per SOCKS4 spec: VN = 0x00, CD = 0x5A (90: request granted)
+    if rep[1] != 0x5a {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("SOCKS4/4a upstream rejected request (CD=0x{:02x})", rep[1]),
+        ));
+    }
+    Ok(stream)
+}
+
+pub async fn establish_http_connect_outbound(
+    stream: BoxedByteStream,
     username: Option<&str>,
     password: Option<&str>,
     target: &ProxyTargetAddr,
@@ -2890,29 +4107,165 @@ pub async fn establish_http_connect_outbound(
     } else {
         format!("{}:{}", target.host_string(), target.port())
     };
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let (Some(u), Some(p)) = (username, password) {
-        let token = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
-        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+    crate::trusttunnel::open_trusttunnel_http1_connect_authority(
+        stream,
+        &authority,
+        "http-proxy",
+        username,
+        password,
+    )
+    .await
+}
 
-    let mut hdr = Vec::with_capacity(256);
-    let mut b = [0u8; 1];
-    while !hdr.ends_with(b"\r\n\r\n") {
-        if hdr.len() > 8192 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP CONNECT response too long"));
+/// RFC 9112 Absolute-URI HTTP/1.1 Forward Proxy Stream for upstream HTTP proxies (`Squid`, `Tinyproxy`, `3proxy`)
+/// whose `SSL_ports` ACL forbids `CONNECT host:80` while permitting `GET http://host/path HTTP/1.1`.
+pub struct HttpForwardProxyStream {
+    inner: BoxedByteStream,
+    scheme_authority: String,
+    proxy_auth_hdr: Option<String>,
+    req_rewritten: bool,
+    hdr_stash: Vec<u8>,
+    tx_buf: Vec<u8>,
+    tx_pos: usize,
+}
+
+impl HttpForwardProxyStream {
+    pub fn new(
+        inner: BoxedByteStream,
+        target: &ProxyTargetAddr,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Self {
+        let host_s = target.host_string();
+        let host_fmt = if host_s.contains(':') && !host_s.starts_with('[') {
+            format!("[{host_s}]")
+        } else {
+            host_s
+        };
+        let scheme_authority = if target.port() == 80 {
+            format!("http://{host_fmt}")
+        } else {
+            format!("http://{host_fmt}:{}", target.port())
+        };
+        let proxy_auth_hdr = username
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| {
+                let p = password.unwrap_or("");
+                let b64 = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+                format!("Proxy-Authorization: Basic {b64}\r\n")
+            });
+        Self {
+            inner,
+            scheme_authority,
+            proxy_auth_hdr,
+            req_rewritten: false,
+            hdr_stash: Vec::with_capacity(512),
+            tx_buf: Vec::new(),
+            tx_pos: 0,
         }
-        stream.read_exact(&mut b).await?;
-        hdr.push(b[0]);
     }
-    let first_line = String::from_utf8_lossy(&hdr);
-    if !first_line.contains(" 200 ") {
-        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "HTTP CONNECT non-200 status"));
+}
+
+impl AsyncRead for HttpForwardProxyStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
-    Ok(stream)
+}
+
+impl AsyncWrite for HttpForwardProxyStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+        while self.tx_pos < self.tx_buf.len() {
+            let s = &mut *self;
+            match Pin::new(&mut s.inner).poll_write(cx, &s.tx_buf[s.tx_pos..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => s.tx_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+
+        if self.req_rewritten {
+            return Pin::new(&mut self.inner).poll_write(cx, src);
+        }
+
+        self.hdr_stash.extend_from_slice(src);
+        if let Some(lf_pos) = self.hdr_stash.windows(4).position(|w| w == b"\r\n\r\n") {
+            let stash = std::mem::take(&mut self.hdr_stash);
+            let hdr_end = lf_pos + 4;
+            let raw_head = String::from_utf8_lossy(&stash[..hdr_end]).into_owned();
+            let mut lines = raw_head.lines();
+            if let Some(first) = lines.next() {
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() >= 3 && parts[1].starts_with('/') {
+                    let mut out = format!("{} {}{} {}\r\n", parts[0], self.scheme_authority, parts[1], parts[2]);
+                    if let Some(ref auth) = self.proxy_auth_hdr {
+                        out.push_str(auth);
+                    }
+                    out.push_str("Proxy-Connection: close\r\n");
+                    for l in lines {
+                        if l.is_empty() {
+                            break;
+                        }
+                        if !l.to_ascii_lowercase().starts_with("proxy-authorization:") {
+                            out.push_str(l);
+                            out.push_str("\r\n");
+                        }
+                    }
+                    out.push_str("\r\n");
+                    self.tx_buf.extend_from_slice(out.as_bytes());
+                    self.tx_buf.extend_from_slice(&stash[hdr_end..]);
+                } else {
+                    self.tx_buf.extend_from_slice(&stash);
+                }
+            } else {
+                self.tx_buf.extend_from_slice(&stash);
+            }
+            self.req_rewritten = true;
+        } else if self.hdr_stash.len() > 8192 {
+            let stash = std::mem::take(&mut self.hdr_stash);
+            self.tx_buf.extend_from_slice(&stash);
+            self.req_rewritten = true;
+        } else {
+            return Poll::Ready(Ok(src.len()));
+        }
+
+        while self.tx_pos < self.tx_buf.len() {
+            let s = &mut *self;
+            match Pin::new(&mut s.inner).poll_write(cx, &s.tx_buf[s.tx_pos..]) {
+                Poll::Ready(Ok(0)) => break,
+                Poll::Ready(Ok(n)) => s.tx_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => break,
+            }
+        }
+        if self.tx_pos == self.tx_buf.len() {
+            self.tx_buf.clear();
+            self.tx_pos = 0;
+        }
+        Poll::Ready(Ok(src.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.tx_pos < self.tx_buf.len() {
+            let s = &mut *self;
+            match Pin::new(&mut s.inner).poll_write(cx, &s.tx_buf[s.tx_pos..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => s.tx_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]

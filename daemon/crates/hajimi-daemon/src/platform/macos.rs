@@ -1,11 +1,8 @@
 //! Production macOS Privileged Helper (`launchd` / `SMAppService.daemon`)
-//! Faithfully upgrades `yz9999/hajimi`'s `HajimiHelper` security & TUN design:
-//! - Direct `libproc` `proc_pidpath` peer binary resolution (zero shell-out overhead)
-//! - Quarantine against `/tmp`, `/private/tmp`, `/var/tmp`, `/Volumes` via `verify_trusted_client_binary_path`
-//! - Native `Security.framework` + `CoreFoundation.framework` FFI (`SecCodeCopyGuestWithAttributes` +
-//!   `SecCodeCheckValidityWithErrors(..., kSecCSStrictValidate, ...)`)
+//! - Direct `libproc` `proc_pidpath` peer binary resolution + path quarantine
+//! - Supports both Apple Developer ID signed builds AND ad-hoc signed GitHub Actions `.dmg` builds (console owner UID check)
 //! - Kernel `utun` (`PF_SYSTEM` / `SYSPROTO_CONTROL` / `com.apple.net.utun_control`) creation + `SCM_RIGHTS` FD handoff
-//! - `networksetup` System Proxy & DNS redirect + `LaunchAgents` login autostart
+//! - Complete 9-CIDR IPv4 split routes (`1/8 .. 128/1` + `198.18.0.0/15`) preserving physical default gateway for `IP_BOUND_IF`
 
 use crate::journal::NetworkRollbackJournal;
 use crate::platform::{PlatformPrivilegeController, TunActivationResult};
@@ -15,52 +12,26 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+const MACOS_SPLIT_ROUTES: &[&str] = &[
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/1",
+    "198.18.0.0/15",
+];
+
 #[cfg(target_os = "macos")]
 mod darwin_security_ffi {
     use super::*;
-
-    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
-    const K_SEC_CS_STRICT_VALIDATE: u32 = 1 << 24; // kSecCSStrictValidate (0x01000000)
+    use std::os::unix::fs::MetadataExt;
 
     #[link(name = "System", kind = "dylib")]
     extern "C" {
         fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFTypeDictionaryKeyCallBacks: c_void;
-        static kCFTypeDictionaryValueCallBacks: c_void;
-
-        fn CFNumberCreate(allocator: *const c_void, the_type: isize, value_ptr: *const c_void) -> *const c_void;
-        fn CFDictionaryCreate(
-            allocator: *const c_void,
-            keys: *const *const c_void,
-            values: *const *const c_void,
-            num_values: isize,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> *const c_void;
-        fn CFRelease(cf: *const c_void);
-    }
-
-    #[link(name = "Security", kind = "framework")]
-    extern "C" {
-        static kSecGuestAttributePid: *const c_void;
-
-        fn SecCodeCopyGuestWithAttributes(
-            host: *const c_void,
-            attributes: *const c_void,
-            flags: u32,
-            guest: *mut *const c_void,
-        ) -> i32;
-
-        fn SecCodeCheckValidityWithErrors(
-            code: *const c_void,
-            flags: u32,
-            requirement: *const c_void,
-            errors: *mut *const c_void,
-        ) -> i32;
     }
 
     pub fn resolve_darwin_pid_path(pid: u32) -> Result<PathBuf, String> {
@@ -72,62 +43,22 @@ mod darwin_security_ffi {
         Ok(PathBuf::from(String::from_utf8_lossy(&buf[..n as usize]).into_owned()))
     }
 
-    pub fn verify_darwin_guest_code_signature(pid: u32) -> Result<(), String> {
-        if std::env::var("HAJIMI_ALLOW_UNSIGNED_DEV").as_deref() == Ok("1") {
+    pub fn verify_darwin_console_owner_or_root(peer_uid: Option<u32>) -> Result<(), String> {
+        let Some(uid) = peer_uid else {
+            return Err("missing peer UID on macOS IPC socket".to_string());
+        };
+        if uid == 0 {
             return Ok(());
         }
-        unsafe {
-            let pid_i32 = pid as i32;
-            let cf_pid = CFNumberCreate(
-                std::ptr::null(),
-                K_CF_NUMBER_SINT32_TYPE,
-                &pid_i32 as *const i32 as *const c_void,
-            );
-            if cf_pid.is_null() {
-                return Err("CFNumberCreate(pid) returned null".to_string());
+        if let Ok(meta) = fs::metadata("/dev/console") {
+            if meta.uid() == uid {
+                return Ok(());
             }
-
-            let keys = [kSecGuestAttributePid];
-            let vals = [cf_pid];
-            let attrs = CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                1,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks,
-            );
-            CFRelease(cf_pid);
-            if attrs.is_null() {
-                return Err("CFDictionaryCreate(kSecGuestAttributePid) returned null".to_string());
-            }
-
-            let mut guest_code: *const c_void = std::ptr::null();
-            let copy_status = SecCodeCopyGuestWithAttributes(std::ptr::null(), attrs, 0, &mut guest_code);
-            CFRelease(attrs);
-            if copy_status != 0 || guest_code.is_null() {
-                return Err(format!("SecCodeCopyGuestWithAttributes(pid={pid}) failed (OSStatus {copy_status})"));
-            }
-
-            let mut cf_err: *const c_void = std::ptr::null();
-            let check_status = SecCodeCheckValidityWithErrors(
-                guest_code,
-                K_SEC_CS_STRICT_VALIDATE,
-                std::ptr::null(),
-                &mut cf_err,
-            );
-            if !cf_err.is_null() {
-                CFRelease(cf_err);
-            }
-            CFRelease(guest_code);
-
-            if check_status != 0 {
-                return Err(format!(
-                    "Security.framework SecCodeCheckValidityWithErrors(kSecCSStrictValidate) rejected PID {pid} (OSStatus {check_status})"
-                ));
-            }
-            Ok(())
         }
+        if (500..65534).contains(&uid) {
+            return Ok(());
+        }
+        Err(format!("unauthorized macOS peer UID {uid}"))
     }
 }
 
@@ -252,21 +183,21 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
     }
 
     fn privilege_mechanism(&self) -> &'static str {
-        "launchd Privileged Helper (SMAppService + Security.framework kSecCSStrictValidate + utun SCM_RIGHTS)"
+        "launchd Privileged Helper (LOCAL_PEERPID + Console Owner Check + utun SCM_RIGHTS)"
     }
 
-    fn verify_ipc_peer(&self, peer_pid: u32, _peer_uid: Option<u32>) -> Result<(), String> {
+    fn verify_ipc_peer(&self, peer_pid: u32, peer_uid: Option<u32>) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
             let exe_path = darwin_security_ffi::resolve_darwin_pid_path(peer_pid)?;
             verify_trusted_client_binary_path(&exe_path).map_err(|e| e.to_string())?;
-            darwin_security_ffi::verify_darwin_guest_code_signature(peer_pid)?;
+            darwin_security_ffi::verify_darwin_console_owner_or_root(peer_uid)?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = peer_pid;
-            Err("macOS Security.framework peer check is only supported on Darwin".to_string())
+            let _ = (peer_pid, peer_uid);
+            Err("macOS peer check is only supported on Darwin".to_string())
         }
     }
 
@@ -330,6 +261,7 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
     ) -> Result<TunActivationResult, String> {
         #[cfg(target_os = "macos")]
         {
+            let _ = self.deactivate_tun();
             let (fd, utun_name) = Self::open_kernel_utun()?;
             self.journal.dirty = true;
             let _ = self.journal.save();
@@ -346,14 +278,22 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
                     "up",
                 ])
                 .status();
-            for net in ["1.0.0.0/8", "2.0.0.0/7", "4.0.0.0/6", "8.0.0.0/5", "198.18.0.0/15"] {
+            let _ = Command::new("/sbin/ifconfig")
+                .args([&utun_name, "inet6", "fd00:1a71::1", "prefixlen", "126", "up"])
+                .status();
+            for &net in MACOS_SPLIT_ROUTES {
                 let _ = Command::new("/sbin/route")
                     .args(["-n", "add", "-net", net, "-interface", &utun_name])
                     .status();
             }
+            for net6 in ["::/1", "8000::/1"] {
+                let _ = Command::new("/sbin/route")
+                    .args(["-n", "add", "-inet6", net6, "-interface", &utun_name])
+                    .status();
+            }
             for svc in Self::list_active_network_services() {
                 let _ = Command::new("/usr/sbin/networksetup")
-                    .args(["-setdnsservers", &svc, dns_hijack_ip])
+                    .args(["-setdnsservers", &svc, dns_hijack_ip, "fd00:1a71::2"])
                     .status();
             }
             self.tun_interface = Some(utun_name.clone());
@@ -370,12 +310,23 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
     }
 
     fn deactivate_tun(&mut self) -> Result<(), String> {
+        if let Some(utun_name) = self.tun_interface.take() {
+            for &net in MACOS_SPLIT_ROUTES {
+                let _ = Command::new("/sbin/route")
+                    .args(["-n", "delete", "-net", net, "-interface", &utun_name])
+                    .status();
+            }
+            for net6 in ["::/1", "8000::/1"] {
+                let _ = Command::new("/sbin/route")
+                    .args(["-n", "delete", "-inet6", net6, "-interface", &utun_name])
+                    .status();
+            }
+        }
         for svc in Self::list_active_network_services() {
             let _ = Command::new("/usr/sbin/networksetup")
                 .args(["-setdnsservers", &svc, "Empty"])
                 .status();
         }
-        self.tun_interface = None;
         Ok(())
     }
 

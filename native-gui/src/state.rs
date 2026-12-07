@@ -4,7 +4,7 @@
 
 use eframe::egui::Color32;
 use hajimi_core::ffi::HajimiTelemetrySnapshot;
-use hajimi_core::{is_placeholder_demo_server, ConnectionRecord, RuntimeEngine, TrafficMorphMode};
+use hajimi_core::{is_placeholder_demo_server, ConnectionRecord, KernelLogLevel, RuntimeEngine, TrafficMorphMode};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,9 +68,12 @@ pub enum LogLevel {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct ParsedLogEntry {
+    pub seq: u64,
     pub time_hms: String,
     pub level: LogLevel,
+    pub category: String,
     pub message: String,
 }
 
@@ -91,7 +94,10 @@ pub struct UiRuntimeCache {
     pub active_conns: Vec<ConnectionRecord>,
     pub recent_conns: Vec<ConnectionRecord>,
     pub logs: Vec<ParsedLogEntry>,
-    pub cleared_log_count: usize,
+    pub last_log_revision: u64,
+    pub last_log_seq: u64,
+    pub log_clear_epoch: u64,
+    pub total_kernel_logs: usize,
 }
 
 impl UiRuntimeCache {
@@ -113,7 +119,10 @@ impl UiRuntimeCache {
             active_conns: Vec::new(),
             recent_conns: Vec::new(),
             logs: Vec::new(),
-            cleared_log_count: 0,
+            last_log_revision: 0,
+            last_log_seq: 0,
+            log_clear_epoch: 0,
+            total_kernel_logs: 0,
         };
         s.refresh_now(engine);
         s
@@ -129,10 +138,14 @@ impl UiRuntimeCache {
 
     pub fn refresh_if_due(&mut self, engine: &RuntimeEngine, active_page: NavPage) {
         let idle = self.is_traffic_idle();
+        if engine.log_revision() != self.last_log_revision {
+            self.dirty = true;
+        }
         let interval = match active_page {
-            NavPage::Connections | NavPage::Logs => {
+            NavPage::Logs => Duration::from_millis(350),
+            NavPage::Connections => {
                 if idle {
-                    Duration::from_millis(900)
+                    Duration::from_millis(800)
                 } else {
                     Duration::from_millis(450)
                 }
@@ -207,30 +220,16 @@ impl UiRuntimeCache {
         self.only_demo_nodes = nodes.is_empty() || nodes.iter().all(|n| n.is_demo);
         self.proxies = nodes;
 
-        let gval = engine.policy_groups_json();
-        let mut grps = Vec::new();
-        if let Some(obj) = gval.as_object() {
-            for (gname, spec) in obj {
-                let gtype = spec.get("type").and_then(|v| v.as_str()).unwrap_or("select").to_string();
-                let selected = spec.get("selected").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let members: Vec<String> = spec
-                    .get("members")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default();
-                grps.push(PolicyGroupItem {
-                    name: gname.clone(),
-                    group_type: gtype,
-                    selected,
-                    members,
-                });
-            }
-        }
-        grps.sort_by(|a, b| {
-            group_sort_rank(&a.name)
-                .cmp(&group_sort_rank(&b.name))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        let grps: Vec<PolicyGroupItem> = engine
+            .ordered_policy_groups()
+            .into_iter()
+            .map(|g| PolicyGroupItem {
+                name: g.name,
+                group_type: g.group_type,
+                selected: g.selected,
+                members: g.members,
+            })
+            .collect();
 
         self.active_node_label = match self.outbound_mode.as_str() {
             "direct" => "DIRECT · 全局直连".to_string(),
@@ -255,15 +254,35 @@ impl UiRuntimeCache {
         rec.reverse();
         self.recent_conns = rec;
 
-        let raw_logs = engine.recent_logs();
-        if self.cleared_log_count > raw_logs.len() {
-            self.cleared_log_count = 0;
+        let cur_rev = engine.log_revision();
+        if cur_rev != self.last_log_revision || self.log_clear_epoch != engine.log_clear_epoch() {
+            let batch = engine.pull_logs_incremental(self.last_log_seq, self.log_clear_epoch);
+            if batch.reset_required {
+                self.logs.clear();
+            }
+            for e in batch.entries {
+                let level = match e.level {
+                    KernelLogLevel::Error => LogLevel::Error,
+                    KernelLogLevel::Warn => LogLevel::Warn,
+                    KernelLogLevel::Info => LogLevel::Info,
+                };
+                self.logs.push(ParsedLogEntry {
+                    seq: e.seq,
+                    time_hms: e.local_time,
+                    level,
+                    category: e.category,
+                    message: e.message,
+                });
+            }
+            if self.logs.len() > 2000 {
+                let extra = self.logs.len() - 2000;
+                self.logs.drain(..extra);
+            }
+            self.last_log_seq = batch.latest_seq;
+            self.log_clear_epoch = batch.clear_epoch;
+            self.total_kernel_logs = batch.total_buffered;
+            self.last_log_revision = cur_rev;
         }
-        self.logs = raw_logs
-            .into_iter()
-            .skip(self.cleared_log_count)
-            .map(|line| parse_raw_log_line(&line))
-            .collect();
     }
 }
 
@@ -306,15 +325,6 @@ fn normalize_dual_stack_pair_key(name: &str) -> String {
     s
 }
 
-fn group_sort_rank(name: &str) -> u8 {
-    if name == "Proxy" || name.contains("节点选择") || name.contains("主策略") {
-        0
-    } else if name.starts_with("Auto") || name.contains("自动") {
-        1
-    } else {
-        2
-    }
-}
 
 pub fn short_protocol_badge(proto: &str) -> &'static str {
     let p = proto.to_ascii_lowercase().replace(['_', '-'], "");
@@ -376,38 +386,7 @@ pub fn protocol_badge_color(badge: &str, is_light: bool) -> Color32 {
     }
 }
 
-fn parse_raw_log_line(raw: &str) -> ParsedLogEntry {
-    let mut rest = raw.trim();
-    let mut time_hms = String::from("--:--:--");
-    if let Some(after_open) = rest.strip_prefix('[') {
-        if let Some((ts_str, tail)) = after_open.split_once(']') {
-            if let Ok(secs) = ts_str.trim().parse::<u64>() {
-                let day_s = secs % 86400;
-                let hh = (day_s / 3600) % 24;
-                let mm = (day_s % 3600) / 60;
-                let ss = day_s % 60;
-                time_hms = format!("{hh:02}:{mm:02}:{ss:02}");
-            }
-            rest = tail.trim();
-        }
-    }
-    let mut level = LogLevel::Info;
-    if let Some(after_lvl) = rest.strip_prefix('[') {
-        if let Some((lvl_s, tail)) = after_lvl.split_once(']') {
-            level = match lvl_s.trim().to_ascii_uppercase().as_str() {
-                "ERROR" | "ERR" => LogLevel::Error,
-                "WARN" | "WARNING" => LogLevel::Warn,
-                _ => LogLevel::Info,
-            };
-            rest = tail.trim();
-        }
-    }
-    ParsedLogEntry {
-        time_hms,
-        level,
-        message: rest.to_string(),
-    }
-}
+
 
 pub fn parse_rules_from_conf(conf: &str) -> Vec<RuleViewRow> {
     let mut out = Vec::new();
@@ -428,7 +407,11 @@ pub fn parse_rules_from_conf(conf: &str) -> Vec<RuleViewRow> {
         if !in_rule {
             continue;
         }
-        let clean = line.strip_prefix("- ").unwrap_or(line).trim();
+        let raw_clean = line.strip_prefix("- ").unwrap_or(line).trim();
+        let clean = match raw_clean.find(" //").or_else(|| raw_clean.find("\t//")).or_else(|| raw_clean.find(" #")) {
+            Some(pos) => raw_clean[..pos].trim(),
+            None => raw_clean,
+        };
         let cols: Vec<&str> = clean.split(',').map(|s| s.trim()).collect();
         if cols.len() >= 2
             && (cols[0].eq_ignore_ascii_case("FINAL") || cols[0].eq_ignore_ascii_case("MATCH"))

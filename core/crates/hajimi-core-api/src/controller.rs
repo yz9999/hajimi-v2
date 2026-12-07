@@ -327,9 +327,31 @@ async fn dispatch_v1_route(
             }
         }
         ("POST", "/v1/subscriptions/import") => {
-            let raw = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let count = engine.import_subscription_content(raw);
-            (200, json!({ "imported_nodes": count }))
+            if let Some(url) = body
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match engine.fetch_and_import_subscription(url).await {
+                    Ok(res) => (
+                        200,
+                        json!({
+                            "imported_nodes": res.proxy_count,
+                            "rule_count": res.rule_count,
+                            "format": res.format_label,
+                            "suggested_filename": res.suggested_filename,
+                            "user_agent": res.user_agent,
+                            "via_proxy": res.via_proxy,
+                        }),
+                    ),
+                    Err(e) => (502, json!({ "error": e })),
+                }
+            } else {
+                let raw = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let count = engine.import_subscription_content(raw);
+                (200, json!({ "imported_nodes": count }))
+            }
         }
         ("POST", "/v1/dns/flush") => {
             engine.flush_dns();
@@ -345,7 +367,19 @@ async fn dispatch_v1_route(
         }
         ("GET", "/v1/logs") => {
             let _ = query;
-            (200, json!({ "logs": engine.recent_logs() }))
+            (
+                200,
+                json!({
+                    "logs": engine.recent_logs(),
+                    "entries": engine.structured_logs(),
+                    "clear_epoch": engine.log_clear_epoch(),
+                    "revision": engine.log_revision(),
+                }),
+            )
+        }
+        ("POST", "/v1/logs/clear") => {
+            engine.clear_logs();
+            (200, json!({ "result": "cleared" }))
         }
         _ => (404, json!({ "error": "unknown endpoint" })),
     }

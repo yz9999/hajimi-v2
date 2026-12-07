@@ -1,16 +1,20 @@
 //! Safe Win32 Dynamic Loader & Session Wrapper for `wintun.dll` L3 Ring-Buffer Virtual Adapter.
-//! Uses `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`
-//! to defeat DLL search-order hijacking in SYSTEM-privileged service context.
+//! Hardened against Win32 Error 2 (`ERROR_FILE_NOT_FOUND` on stale `SuggestedInstanceId` / missing `%WINDIR%\Temp`).
 
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
 
+const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+const COINIT_MULTITHREADED: u32 = 0x0;
 const WINTUN_RING_CAPACITY: u32 = 0x0040_0000; // 4 MiB ring buffer
 
 type FnCreateAdapter = unsafe extern "system" fn(*const u16, *const u16, *const [u8; 16]) -> *mut c_void;
 type FnOpenAdapter = unsafe extern "system" fn(*const u16) -> *mut c_void;
 type FnCloseAdapter = unsafe extern "system" fn(*mut c_void);
+type FnDeleteDriver = unsafe extern "system" fn() -> i32;
 type FnStartSession = unsafe extern "system" fn(*mut c_void, u32) -> *mut c_void;
 type FnEndSession = unsafe extern "system" fn(*mut c_void);
 type FnGetReadWaitEvent = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
@@ -27,8 +31,20 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+}
+
 fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn ensure_windows_temp_dir() {
+    let windir = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let _ = std::fs::create_dir_all(PathBuf::from(windir).join("Temp"));
 }
 
 pub struct WintunActiveSession {
@@ -49,13 +65,28 @@ unsafe impl Sync for WintunActiveSession {}
 
 impl WintunActiveSession {
     pub fn create_and_start(adapter_name: &str) -> Result<Self, String> {
+        ensure_windows_temp_dir();
         unsafe {
-            let dll_w = to_wide_nul("wintun.dll");
-            let h_mod = LoadLibraryExW(
-                dll_w.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+            let _ = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+
+            let mut h_mod = null_mut();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let candidate = dir.join("wintun.dll");
+                    if candidate.is_file() {
+                        let cw = to_wide_nul(&candidate.to_string_lossy());
+                        h_mod = LoadLibraryExW(cw.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+                    }
+                }
+            }
+            if h_mod.is_null() {
+                let dll_w = to_wide_nul("wintun.dll");
+                h_mod = LoadLibraryExW(
+                    dll_w.as_ptr(),
+                    null_mut(),
+                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+            }
             if h_mod.is_null() {
                 return Err(format!("LoadLibraryExW(wintun.dll) failed (Win32 error {})", GetLastError()));
             }
@@ -81,18 +112,27 @@ impl WintunActiveSession {
             let fn_release_recv_pkt: FnReleaseReceivePacket = sym!("WintunReleaseReceivePacket", FnReleaseReceivePacket);
             let fn_alloc_send_pkt: FnAllocateSendPacket = sym!("WintunAllocateSendPacket", FnAllocateSendPacket);
             let fn_send_pkt: FnSendPacket = sym!("WintunSendPacket", FnSendPacket);
+            let fn_del_drv_ptr = GetProcAddress(h_mod, b"WintunDeleteDriver\0".as_ptr());
 
             let name_w = to_wide_nul(adapter_name);
-            let tunnel_w = to_wide_nul("Hajimi");
-            // Deterministic GUID for Hajimi virtual adapter
-            let guid: [u8; 16] = [
-                0x71, 0x1a, 0x99, 0x99, 0xca, 0xfe, 0x4b, 0x20,
-                0x9a, 0x11, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
-            ];
+            let tunnel_w = to_wide_nul("Wintun");
 
-            let mut adapter = fn_open(name_w.as_ptr());
+            // Close any orphaned adapter instance before creating a clean adapter with a fresh random GUID
+            let stale = fn_open(name_w.as_ptr());
+            if !stale.is_null() {
+                fn_close_adapter(stale);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+
+            let mut adapter = fn_create(name_w.as_ptr(), tunnel_w.as_ptr(), null());
             if adapter.is_null() {
-                adapter = fn_create(name_w.as_ptr(), tunnel_w.as_ptr(), &guid);
+                if !fn_del_drv_ptr.is_null() {
+                    let fn_del_drv: FnDeleteDriver = std::mem::transmute(fn_del_drv_ptr);
+                    let _ = fn_del_drv();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let alt_w = to_wide_nul(&format!("{adapter_name}0"));
+                adapter = fn_create(alt_w.as_ptr(), tunnel_w.as_ptr(), null());
             }
             if adapter.is_null() {
                 let err = GetLastError();
@@ -164,15 +204,15 @@ impl Drop for WintunActiveSession {
         unsafe {
             if !self.session.is_null() {
                 (self.fn_end_session)(self.session);
-                self.session = std::ptr::null_mut();
+                self.session = null_mut();
             }
             if !self.adapter.is_null() {
                 (self.fn_close_adapter)(self.adapter);
-                self.adapter = std::ptr::null_mut();
+                self.adapter = null_mut();
             }
             if !self.h_module.is_null() {
                 let _ = FreeLibrary(self.h_module);
-                self.h_module = std::ptr::null_mut();
+                self.h_module = null_mut();
             }
         }
     }

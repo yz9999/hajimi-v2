@@ -62,9 +62,24 @@ struct YamlLine {
 }
 
 pub fn looks_like_clash_yaml(text: &str) -> bool {
-    for raw in text.lines().take(120) {
+    let clean = text.trim_start_matches('\u{feff}').trim_start();
+    if clean.is_empty() {
+        return false;
+    }
+    let head_low: String = clean.chars().take(128).collect::<String>().to_ascii_lowercase();
+    if head_low.starts_with("<!doctype") || head_low.starts_with("<html") {
+        return false;
+    }
+    for raw in clean.lines().take(600) {
         let t = raw.trim();
-        if t.starts_with("proxies:") || t.starts_with("proxy-groups:") || t.starts_with("mixed-port:") {
+        if t.starts_with("proxies:")
+            || t.starts_with("proxy-groups:")
+            || t.starts_with("mixed-port:")
+            || t.starts_with("port:")
+            || t.starts_with("socks-port:")
+            || t.starts_with("allow-lan:")
+            || t.starts_with("rules:")
+        {
             return true;
         }
     }
@@ -82,7 +97,12 @@ pub fn parse_yaml_subset(text: &str) -> Result<YamlVal, String> {
 
 fn tokenize_yaml(text: &str) -> Result<Vec<YamlLine>, String> {
     let mut out = Vec::new();
-    for (line_no, raw) in text.lines().enumerate() {
+    for (line_no, raw_in) in text.lines().enumerate() {
+        let raw = if line_no == 0 {
+            raw_in.trim_start_matches('\u{feff}')
+        } else {
+            raw_in
+        };
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let stripped = strip_yaml_comment(line);
         let trimmed = stripped.trim();
@@ -94,7 +114,7 @@ fn tokenize_yaml(text: &str) -> Result<Vec<YamlLine>, String> {
             if ch == ' ' {
                 indent += 1;
             } else if ch == '\t' {
-                return Err(format!("YAML line {} uses tab indentation", line_no + 1));
+                indent += 2;
             } else {
                 break;
             }
@@ -390,6 +410,7 @@ pub fn parse_clash_yaml_profile(text: &str) -> Result<(HajimiProfile, HashMap<St
         general: GeneralConfig::default(),
         proxies: Vec::new(),
         groups: HashMap::new(),
+        group_order: Vec::new(),
         rules: Vec::new(),
         rule_providers: HashMap::new(),
     };
@@ -405,7 +426,14 @@ pub fn parse_clash_yaml_profile(text: &str) -> Result<(HajimiProfile, HashMap<St
         prof.general.socks_port = sp;
     }
     if let Some(ec) = root.get("external-controller").and_then(|v| v.as_str()) {
-        prof.general.http_api = Some(ec.to_string());
+        if !ec.trim().is_empty() {
+            prof.general.http_api = Some(ec.trim().to_string());
+        }
+    }
+    if let Some(sec) = root.get("secret").and_then(|v| v.as_str()) {
+        if !sec.is_empty() {
+            prof.general.http_api_key = Some(zeroize::Zeroizing::new(sec.to_string()));
+        }
     }
 
     if let Some(iv6) = root.get("ipv6") {
@@ -457,24 +485,60 @@ pub fn parse_clash_yaml_profile(text: &str) -> Result<(HajimiProfile, HashMap<St
             let Some(name) = g.get("name").and_then(|v| v.as_str()) else { continue };
             let raw_type = g.get("type").and_then(|v| v.as_str()).unwrap_or("select").to_ascii_lowercase();
             let gtype = match raw_type.as_str() {
-                "url-test" | "load-balance" | "fallback" => "ucb1".to_string(),
+                "url-test" | "urltest" => "url-test".to_string(),
+                "load-balance" | "loadbalance" => "load-balance".to_string(),
+                "fallback" => "fallback".to_string(),
+                "smart" | "ucb1" => "smart".to_string(),
                 _ => "select".to_string(),
             };
-            let members: Vec<String> = g
+            let mut members: Vec<String> = g
                 .get("proxies")
                 .map(|s| s.as_seq().iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
+            let include_all = g.get("include-all").map(|v| v.as_bool(false)).unwrap_or(false)
+                || g.get("include-all-proxies").map(|v| v.as_bool(false)).unwrap_or(false);
+            if include_all {
+                for p in &prof.proxies {
+                    if !members.iter().any(|m| m == &p.name) {
+                        members.push(p.name.clone());
+                    }
+                }
+            }
             if !members.is_empty() {
                 let test_url = g.get("url").and_then(|v| v.as_str()).map(|s| s.to_string());
-                prof.groups.insert(
-                    name.to_string(),
-                    PolicyGroupSpec {
-                        name: name.to_string(),
-                        group_type: gtype,
-                        members,
-                        test_url,
-                    },
-                );
+                let interval_secs = g
+                    .get("interval")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let timeout_ms = g
+                    .get("timeout")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let tolerance_ms = g
+                    .get("tolerance")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.trim().parse::<u32>().ok());
+                let mut extra_params = BTreeMap::new();
+                if include_all {
+                    extra_params.insert("include-all-proxies".to_string(), "true".to_string());
+                }
+                for ek in ["strategy", "filter", "exclude-filter", "hidden", "lazy"] {
+                    if let Some(ev) = g.get(ek).and_then(|v| v.as_str()) {
+                        if !ev.trim().is_empty() {
+                            extra_params.insert(ek.to_string(), ev.trim().to_string());
+                        }
+                    }
+                }
+                prof.insert_group_ordered(PolicyGroupSpec {
+                    name: name.to_string(),
+                    group_type: gtype,
+                    members,
+                    test_url,
+                    interval_secs,
+                    timeout_ms,
+                    tolerance_ms,
+                    extra_params,
+                });
             }
         }
     }
@@ -482,15 +546,7 @@ pub fn parse_clash_yaml_profile(text: &str) -> Result<(HajimiProfile, HashMap<St
     if prof.groups.is_empty() && !prof.proxies.is_empty() {
         let mut names: Vec<String> = prof.proxies.iter().map(|n| n.name.clone()).collect();
         names.push("DIRECT".to_string());
-        prof.groups.insert(
-            "Proxy".to_string(),
-            PolicyGroupSpec {
-                name: "Proxy".to_string(),
-                group_type: "select".to_string(),
-                members: names,
-                test_url: None,
-            },
-        );
+        prof.insert_group_ordered(PolicyGroupSpec::new_select("Proxy", names));
     }
 
     let mut providers = HashMap::new();
@@ -516,44 +572,98 @@ pub fn parse_clash_yaml_profile(text: &str) -> Result<(HajimiProfile, HashMap<St
     }
 
     if prof.rules.is_empty() {
-        prof.rules.push(RoutingRule {
-            kind: RuleKind::Final,
-            target_policy: "Proxy".to_string(),
-        });
+        prof.rules.push(RoutingRule::new(RuleKind::Final, "Proxy"));
     }
 
     Ok((prof, providers))
 }
 
-pub fn parse_clash_or_surge_rule_line(line: &str) -> Option<RoutingRule> {
+/// Strips inline `// ...` or `# ...` comments from a Surge/Clash rule line
+/// while preserving URLs such as `https://...` or `http://...`.
+pub fn strip_inline_rule_comment(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                let prev_is_colon = i > 0 && bytes[i - 1] == b':';
+                if !prev_is_colon {
+                    return trimmed[..i].trim();
+                }
+            }
+            if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                return trimmed[..i].trim();
+            }
+        }
+        i += 1;
+    }
+    trimmed
+}
+
+pub fn parse_clash_or_surge_rule_line(raw_line: &str) -> Option<RoutingRule> {
+    let line = strip_inline_rule_comment(raw_line);
+    if line.is_empty() || line.starts_with('#') || line.starts_with("//") || line.starts_with(';') {
+        return None;
+    }
     let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
     if cols.len() < 2 {
         return None;
     }
     let rtype = cols[0].to_ascii_uppercase();
     if rtype == "FINAL" || rtype == "MATCH" {
-        return Some(RoutingRule {
-            kind: RuleKind::Final,
-            target_policy: cols[1].to_string(),
-        });
+        let pol = cols[1].trim();
+        if pol.is_empty() {
+            return None;
+        }
+        return Some(RoutingRule::new(RuleKind::Final, pol));
     }
     if cols.len() < 3 {
         return None;
     }
-    let pat = cols[1];
-    let policy = cols[2].to_string();
+    let pat = cols[1].trim();
+    let policy = cols[2].trim().to_string();
+    if policy.is_empty() {
+        return None;
+    }
+    let no_resolve = cols
+        .iter()
+        .skip(3)
+        .any(|c| c.eq_ignore_ascii_case("no-resolve"));
     let kind = match rtype.as_str() {
         "DOMAIN" => RuleKind::Domain(pat.to_string()),
         "DOMAIN-SUFFIX" => RuleKind::DomainSuffix(pat.to_string()),
         "DOMAIN-KEYWORD" => RuleKind::DomainKeyword(pat.to_string()),
+        "GEOSITE" => RuleKind::GeoSite(pat.to_string()),
         "PROCESS-NAME" => RuleKind::ProcessName(pat.to_string()),
+        "PROCESS-PATH" => {
+            let base = pat.rsplit(['/', '\\']).next().unwrap_or(pat).trim();
+            if base.is_empty() {
+                return None;
+            }
+            RuleKind::ProcessName(base.to_string())
+        }
         "GEOIP" => RuleKind::GeoIp(pat.to_ascii_uppercase()),
-        "RULE-SET" => RuleKind::RuleSet(pat.to_string()),
-        "DST-PORT" => RuleKind::DstPort(pat.parse().ok()?),
+        "RULE-SET" | "DOMAIN-SET" => RuleKind::RuleSet(pat.to_string()),
+        "DST-PORT" | "DEST-PORT" => RuleKind::DstPort(pat.parse().ok()?),
+        "NETWORK" | "PROTOCOL" => RuleKind::NetworkProto(pat.to_ascii_lowercase()),
         "IP-CIDR" | "IP-CIDR6" => {
             let (ip_s, p_s) = pat.split_once('/')?;
-            let net: IpAddr = ip_s.parse().ok()?;
-            let plen: u8 = p_s.parse().ok()?;
+            let net: IpAddr = ip_s.trim().parse().ok()?;
+            let plen: u8 = p_s.trim().parse().ok()?;
             RuleKind::IpCidr {
                 network: net,
                 prefix_len: plen,
@@ -561,10 +671,7 @@ pub fn parse_clash_or_surge_rule_line(line: &str) -> Option<RoutingRule> {
         }
         _ => return None,
     };
-    Some(RoutingRule {
-        kind,
-        target_policy: policy,
-    })
+    Some(RoutingRule::with_no_resolve(kind, policy, no_resolve))
 }
 
 fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
@@ -597,8 +704,8 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
         "ssh" => OutboundProtocolKind::SshV2,
         "mieru" => OutboundProtocolKind::Mieru,
         "sudoku" => OutboundProtocolKind::Sudoku,
-        "socks5" => OutboundProtocolKind::Socks5Out,
-        "http" => OutboundProtocolKind::HttpOut,
+        "socks5" | "socks" | "socks4" | "socks4a" => OutboundProtocolKind::Socks5Out,
+        "http" | "https" => OutboundProtocolKind::HttpOut,
         _ => return None,
     };
 
@@ -665,7 +772,59 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
     }
     if let Some(gopts) = item.get("grpc-opts") {
         if let Some(sn) = gopts.get("grpc-service-name").and_then(|v| v.as_str()) {
+            extra.insert("grpc-service-name".to_string(), sn.to_string());
             extra.insert("path".to_string(), format!("/{sn}/Tun"));
+        }
+    }
+    if let Some(oopts) = item.get("obfs-opts") {
+        if let Some(m) = oopts.get("mode").and_then(|v| v.as_str()) {
+            extra.insert("obfs".to_string(), m.to_string());
+        }
+        if let Some(h) = oopts.get("host").and_then(|v| v.as_str()) {
+            extra.insert("obfs-host".to_string(), h.to_string());
+        }
+        if let Some(u) = oopts.get("uri").or_else(|| oopts.get("path")).and_then(|v| v.as_str()) {
+            extra.insert("obfs-uri".to_string(), u.to_string());
+        }
+    }
+    if let Some(popts) = item.get("plugin-opts") {
+        let plugin_name = item.get("plugin").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        if plugin_name.is_empty() || plugin_name.contains("obfs") {
+            if let Some(m) = popts.get("mode").and_then(|v| v.as_str()) {
+                extra.insert("obfs".to_string(), m.to_string());
+            }
+            if let Some(h) = popts.get("host").and_then(|v| v.as_str()) {
+                extra.insert("obfs-host".to_string(), h.to_string());
+            }
+        }
+    }
+    if ptype == "socks4" {
+        extra.insert("socks-version".to_string(), "4".to_string());
+    } else if ptype == "socks4a" {
+        extra.insert("socks-version".to_string(), "4a".to_string());
+    }
+    if let Some(hmopts) = item.get("http-mask-options").or_else(|| item.get("httpmask")) {
+        if let Some(dis) = hmopts.get("disable") {
+            let d = dis.as_bool(false);
+            extra.insert("disable-http-mask".to_string(), d.to_string());
+            extra.insert("http-mask".to_string(), (!d).to_string());
+        }
+        if let Some(htls) = hmopts.get("tls") {
+            if htls.as_bool(false) {
+                tls = true;
+            }
+        }
+        if let Some(m) = hmopts.get("mode").and_then(|v| v.as_str()) {
+            extra.insert("http-mask-mode".to_string(), m.to_string());
+        }
+        if let Some(h) = hmopts.get("host").and_then(|v| v.as_str()) {
+            extra.insert("http-mask-host".to_string(), h.to_string());
+        }
+        if let Some(pr) = hmopts.get("path-root").and_then(|v| v.as_str()) {
+            extra.insert("http-mask-path-root".to_string(), pr.to_string());
+        }
+        if let Some(mux) = hmopts.get("multiplex").and_then(|v| v.as_str()) {
+            extra.insert("http-mask-multiplex".to_string(), mux.to_string());
         }
     }
 
@@ -677,10 +836,22 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
         "ip",
         "ipv6",
         "self-ip-v6",
+        "alterId",
+        "alter-id",
+        "aead",
+        "vmess-aead",
+        "token",
+        "socks-version",
+        "ports",
         "protocol",
+        "protocol-param",
         "obfs",
+        "obfs-host",
+        "obfs-uri",
         "obfs-password",
         "obfs-param",
+        "udp-port",
+        "http-mask-path-root",
         "aead-method",
         "table-type",
         "custom-table",
@@ -710,6 +881,9 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
         "down",
         "version",
         "psk",
+        "userkey",
+        "user-key",
+        "fallback-endpoints",
         "auth-str",
         "short-id",
         "sid",
@@ -720,6 +894,10 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
         "hop_int",
         "hop-interval",
         "fec",
+        "dns",
+        "dns-server",
+        "dialer-proxy",
+        "underlying-proxy",
     ] {
         if let Some(raw_val) = item.get(k) {
             let val_opt = if let Some(s) = raw_val.as_str() {
@@ -741,9 +919,12 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
             if let Some(v) = val_opt {
                 let mapped = match k {
                     "public-key" if kind == OutboundProtocolKind::WireGuard => "peer-public-key",
+                    "pre-shared-key" if kind == OutboundProtocolKind::WireGuard => "preshared-key",
+                    "dns" if kind == OutboundProtocolKind::WireGuard => "dns-server",
                     "ip" if kind == OutboundProtocolKind::WireGuard => "self-ip",
                     "ipv6" if kind == OutboundProtocolKind::WireGuard => "self-ip-v6",
                     "udp" => "udp-relay",
+                    "dialer-proxy" => "underlying-proxy",
                     other => other,
                 };
                 extra.insert(mapped.to_string(), v);
@@ -758,6 +939,8 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
         .or_else(|| item.get("psk"))
         .or_else(|| item.get("auth-str"))
         .or_else(|| item.get("token"))
+        .or_else(|| item.get("key"))
+        .or_else(|| item.get("private-key"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .or_else(|| uuid.clone());

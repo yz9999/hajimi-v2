@@ -26,6 +26,7 @@ impl SurfaceCard {
         }
     }
 
+    #[allow(dead_code)]
     pub fn elevated(p: &Palette) -> Self {
         Self {
             fill: p.elevated,
@@ -138,7 +139,9 @@ pub fn signal_bars_compact(ui: &mut egui::Ui, latency_ms: Option<u32>, is_demo: 
     let (lit_bars, active_col) = if is_demo {
         (0u8, p.text_muted)
     } else if let Some(ms) = latency_ms {
-        if ms <= 85 {
+        if ms == hajimi_core::LATENCY_TIMEOUT_MS {
+            (0, p.danger)
+        } else if ms <= 85 {
             (4, p.success)
         } else if ms <= 165 {
             (3, p.accent)
@@ -173,14 +176,18 @@ pub fn latency_badge_compact(ui: &mut egui::Ui, latency_ms: Option<u32>, is_demo
     let (txt, col, is_mono) = if is_demo {
         ("演示".to_string(), p.text_muted, false)
     } else if let Some(ms) = latency_ms {
-        let c = if ms <= 120 {
-            p.success
-        } else if ms <= 300 {
-            p.warning
+        if ms == hajimi_core::LATENCY_TIMEOUT_MS {
+            ("超时".to_string(), p.danger, false)
         } else {
-            p.danger
-        };
-        (format!("{ms}ms"), c, true)
+            let c = if ms <= 120 {
+                p.success
+            } else if ms <= 300 {
+                p.warning
+            } else {
+                p.danger
+            };
+            (format!("{ms}ms"), c, true)
+        }
     } else {
         ("待测".to_string(), p.text_muted, false)
     };
@@ -239,42 +246,123 @@ pub fn page_header(
     right_slot: impl FnOnce(&mut egui::Ui),
 ) {
     let full_w = ui.available_width();
-    let left_max_w = (full_w - 310.0_f32).max(200.0_f32);
-    let hdr_h = if subtitle.trim().is_empty() { 30.0_f32 } else { 44.0_f32 };
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_max_w, hdr_h),
-            if subtitle.trim().is_empty() {
-                egui::Layout::left_to_right(egui::Align::Center)
-            } else {
-                egui::Layout::top_down(egui::Align::Min)
-            },
-            |ui| {
+    let has_sub = !subtitle.trim().is_empty();
+    if full_w < 610.0_f32 {
+        ui.vertical(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(18.5_f32)
+                        .strong()
+                        .color(p.text_primary),
+                )
+                .truncate(),
+            );
+            if has_sub {
+                ui.add_space(1.5_f32);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(title)
-                            .size(19.5_f32)
-                            .strong()
-                            .color(p.text_primary),
+                        RichText::new(subtitle)
+                            .size(11.4_f32)
+                            .color(p.text_secondary),
                     )
                     .truncate(),
                 );
-                if !subtitle.trim().is_empty() {
-                    ui.add_space(1.5_f32);
+            }
+            ui.add_space(5.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                right_slot(ui);
+            });
+        });
+        return;
+    }
+
+    let hdr_h = if has_sub { 44.0_f32 } else { 30.0_f32 };
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(4.0_f32);
+            right_slot(ui);
+            let rem_w = (ui.available_width() - 8.0_f32).max(120.0_f32);
+            ui.allocate_ui_with_layout(
+                Vec2::new(rem_w, hdr_h),
+                if has_sub {
+                    egui::Layout::top_down(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                },
+                |ui| {
+                    ui.set_max_width(rem_w);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(subtitle)
-                                .size(11.6_f32)
-                                .color(p.text_secondary),
+                            RichText::new(title)
+                                .size(19.5_f32)
+                                .strong()
+                                .color(p.text_primary),
                         )
                         .truncate(),
                     );
-                }
-            },
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(6.0_f32);
-            right_slot(ui);
+                    if has_sub {
+                        ui.add_space(1.5_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle)
+                                    .size(11.6_f32)
+                                    .color(p.text_secondary),
+                            )
+                            .truncate(),
+                        );
+                    }
+                },
+            );
         });
     });
+}
+
+pub fn modal_surface_color(p: &Palette) -> Color32 {
+    if p.is_light {
+        Color32::WHITE
+    } else {
+        // Lift dark modal surface cleanly above background panels so floating dialogs are bright & legible
+        let r = p.elevated.r().saturating_add(14).max(32);
+        let g = p.elevated.g().saturating_add(18).max(44);
+        let b = p.elevated.b().saturating_add(24).max(68);
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+pub fn modal_window_frame(p: &Palette, pad_x: f32, pad_y: f32) -> egui::Frame {
+    egui::Frame::none()
+        .fill(modal_surface_color(p))
+        .rounding(Rounding::same(p.rounding + 1.5_f32))
+        .stroke(Stroke::new(1.4_f32, p.accent.gamma_multiply(0.75_f32)))
+        .shadow(egui::epaint::Shadow {
+            offset: Vec2::new(0.0_f32, 10.0_f32),
+            blur: 28.0_f32,
+            spread: 1.0_f32,
+            color: Color32::from_black_alpha(if p.is_light { 38 } else { 115 }),
+        })
+        .inner_margin(Margin::symmetric(pad_x, pad_y))
+}
+
+/// Renders a dim backdrop strictly BELOW `Order::Middle` modals (`Order::PanelResizeLine`)
+/// and strictly ABOVE `Order::Background` panels, catching stray clicks outside the modal.
+pub fn render_modal_backdrop(ctx: &egui::Context, id_salt: &str, p: &Palette) -> bool {
+    let screen = ctx.screen_rect();
+    let alpha = if p.is_light { 68 } else { 105 };
+    let mut clicked_outside = false;
+    egui::Area::new(egui::Id::new(id_salt))
+        .order(egui::Order::PanelResizeLine)
+        .fixed_pos(Pos2::ZERO)
+        .constrain(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(alpha));
+            if resp.clicked() {
+                clicked_outside = true;
+            }
+        });
+    clicked_outside
 }

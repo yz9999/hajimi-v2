@@ -9,7 +9,7 @@
 //!   `pending_tx` with exact `pop_tx_drained` byte accounting for async `Poll::Pending` backpressure)
 //! - Full IPv4 (`198.18.0.1/15`) + IPv6 (`fd00:1a71::1/126`) dual-stack TCP, UDP, and DNS interception
 
-use crate::packet::{rfc1071_checksum, IpPacketView, IpVersion, L4Protocol, TransportHeaderView};
+use crate::packet::{IpPacketView, IpVersion, L4Protocol, TransportHeaderView};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
@@ -18,8 +18,8 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-const MAX_TRACKED_TCP_FLOWS: usize = 512;
-const PER_SOCKET_BUF_BYTES: usize = 256 * 1024;
+const MAX_TRACKED_TCP_FLOWS: usize = 768;
+const PER_SOCKET_BUF_BYTES: usize = 512 * 1024;
 const CLOSING_REAP_MS: i64 = 3_500;
 const UNANNOUNCED_SYN_REAP_MS: i64 = 4_000;
 const IDLE_FLOW_REAP_MS: i64 = 180_000;
@@ -304,6 +304,8 @@ impl VirtualTunStack {
             let rx_buf = TcpSocketBuffer::new(vec![0u8; PER_SOCKET_BUF_BYTES]);
             let tx_buf = TcpSocketBuffer::new(vec![0u8; PER_SOCKET_BUF_BYTES]);
             let mut sock = TcpSocket::new(rx_buf, tx_buf);
+            sock.set_nagle_enabled(false);
+            sock.set_ack_delay(None);
             sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
             let listen_ip = match t_sa.ip() {
                 IpAddr::V4(v4) => IpAddress::Ipv4(v4.into()),
@@ -453,7 +455,7 @@ impl VirtualTunStack {
             .iface
             .poll(SmolInstant::from_millis(now_ms), &mut self.phy, &mut self.sockets);
 
-        let mut scratch = [0u8; 32768];
+        let mut scratch = [0u8; 65536];
         let mut dead_ids = Vec::new();
         let mut flushed_pending = false;
 
@@ -643,8 +645,21 @@ impl VirtualTunStack {
     pub fn inject_udp_response(&mut self, remote_src: SocketAddr, client_dst: SocketAddr, payload: &[u8]) {
         match (remote_src.ip(), client_dst.ip()) {
             (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) => {
-                let pkt = build_ipv4_udp_packet(src_v4, remote_src.port(), dst_v4, client_dst.port(), payload);
-                self.phy.tx_queue.push_back(pkt);
+                if 28 + payload.len() <= self.phy.mtu {
+                    let pkt = build_ipv4_udp_packet(src_v4, remote_src.port(), dst_v4, client_dst.port(), payload);
+                    self.phy.tx_queue.push_back(pkt);
+                } else {
+                    for frag in build_ipv4_udp_fragments(
+                        src_v4,
+                        remote_src.port(),
+                        dst_v4,
+                        client_dst.port(),
+                        payload,
+                        self.phy.mtu,
+                    ) {
+                        self.phy.tx_queue.push_back(frag);
+                    }
+                }
             }
             (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
                 let pkt = build_ipv6_udp_packet(src_v6, remote_src.port(), dst_v6, client_dst.port(), payload);
@@ -683,31 +698,87 @@ impl VirtualTunStack {
     pub fn pop_outbound_l3(&mut self) -> Option<Vec<u8>> {
         self.phy.pop_outbound_l3()
     }
+
+    pub fn poll_delay_ms(&mut self, now_ms: i64) -> Option<u64> {
+        self.iface
+            .poll_delay(SmolInstant::from_millis(now_ms), &self.sockets)
+            .map(|d| d.total_millis())
+    }
 }
 
 fn build_icmpv4_echo_reply(client_ip: Ipv4Addr, target_ip: Ipv4Addr, icmp_req: &[u8]) -> Option<Vec<u8>> {
-    if icmp_req.len() < 8 {
-        return None;
-    }
-    let total_len = 20 + icmp_req.len();
-    let mut pkt = vec![0u8; total_len];
-    pkt[0] = 0x45;
-    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-    pkt[6] = 0x40;
-    pkt[8] = 64;
-    pkt[9] = 1;
-    pkt[12..16].copy_from_slice(&target_ip.octets());
-    pkt[16..20].copy_from_slice(&client_ip.octets());
-    let ip_csum = rfc1071_checksum(&pkt[..20], 0);
-    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Packet, Ipv4Repr};
 
-    pkt[20..].copy_from_slice(icmp_req);
-    pkt[20] = 0;
-    pkt[22] = 0;
-    pkt[23] = 0;
-    let icmp_csum = rfc1071_checksum(&pkt[20..], 0);
-    pkt[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
+    let req_pkt = Icmpv4Packet::new_checked(icmp_req).ok()?;
+    let csum = ChecksumCapabilities::default();
+    let req_repr = Icmpv4Repr::parse(&req_pkt, &ChecksumCapabilities::ignored()).ok()?;
+    let Icmpv4Repr::EchoRequest { ident, seq_no, data } = req_repr else {
+        return None;
+    };
+    let reply_repr = Icmpv4Repr::EchoReply { ident, seq_no, data };
+    let ip_repr = Ipv4Repr {
+        src_addr: target_ip.into(),
+        dst_addr: client_ip.into(),
+        next_header: IpProtocol::Icmp,
+        payload_len: reply_repr.buffer_len(),
+        hop_limit: 64,
+    };
+    let mut pkt = vec![0u8; ip_repr.buffer_len() + reply_repr.buffer_len()];
+    let mut ip_pkt = Ipv4Packet::new_unchecked(&mut pkt);
+    ip_repr.emit(&mut ip_pkt, &csum);
+    let mut icmp_pkt = Icmpv4Packet::new_unchecked(ip_pkt.payload_mut());
+    reply_repr.emit(&mut icmp_pkt, &csum);
     Some(pkt)
+}
+
+
+fn build_ipv4_udp_fragments(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+    mtu: usize,
+) -> Vec<Vec<u8>> {
+    use crate::packet::rfc1071_checksum;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    static FRAG_ID: AtomicU16 = AtomicU16::new(0x1a71);
+    let full = build_ipv4_udp_packet(src_ip, src_port, dst_ip, dst_port, payload);
+    if full.len() <= mtu || full.len() < 28 {
+        return vec![full];
+    }
+    let l4 = &full[20..];
+    let max_data = ((mtu.saturating_sub(20)) & !7).max(8);
+    let ip_id = FRAG_ID.fetch_add(1, Ordering::Relaxed);
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < l4.len() {
+        let is_last = off + max_data >= l4.len();
+        let take = if is_last { l4.len() - off } else { max_data };
+        let total_len = (20 + take) as u16;
+        let frag_units = (off / 8) as u16;
+        let flags_frag = if is_last { frag_units } else { 0x2000 | frag_units };
+
+        let mut pkt = Vec::with_capacity(20 + take);
+        pkt.push(0x45);
+        pkt.push(0x00);
+        pkt.extend_from_slice(&total_len.to_be_bytes());
+        pkt.extend_from_slice(&ip_id.to_be_bytes());
+        pkt.extend_from_slice(&flags_frag.to_be_bytes());
+        pkt.push(64);
+        pkt.push(17); // UDP
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&src_ip.octets());
+        pkt.extend_from_slice(&dst_ip.octets());
+        let csum = rfc1071_checksum(&pkt[..20], 0);
+        pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        pkt.extend_from_slice(&l4[off..off + take]);
+        out.push(pkt);
+        off += take;
+    }
+    out
 }
 
 pub fn build_ipv4_udp_packet(
@@ -717,34 +788,26 @@ pub fn build_ipv4_udp_packet(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let udp_len = (8 + payload.len()) as u16;
-    let total_len = 20 + (udp_len as usize);
-    let mut pkt = vec![0u8; total_len];
-    pkt[0] = 0x45;
-    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-    pkt[6] = 0x40;
-    pkt[8] = 64;
-    pkt[9] = 17;
-    pkt[12..16].copy_from_slice(&src_ip.octets());
-    pkt[16..20].copy_from_slice(&dst_ip.octets());
-    let ip_csum = rfc1071_checksum(&pkt[..20], 0);
-    pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr};
 
-    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
-    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
-    pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
-    pkt[28..].copy_from_slice(payload);
-
-    let mut pseudo_sum: u32 = 0;
-    for pair in src_ip.octets().chunks_exact(2).chain(dst_ip.octets().chunks_exact(2)) {
-        pseudo_sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
-    }
-    pseudo_sum += 17u32 + (udp_len as u32);
-    let mut udp_csum = rfc1071_checksum(&pkt[20..], pseudo_sum);
-    if udp_csum == 0 {
-        udp_csum = 0xffff;
-    }
-    pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
+    let csum = ChecksumCapabilities::default();
+    let udp_repr = UdpRepr { src_port, dst_port };
+    let udp_len = udp_repr.header_len() + payload.len();
+    let ip_repr = Ipv4Repr {
+        src_addr: src_ip.into(),
+        dst_addr: dst_ip.into(),
+        next_header: IpProtocol::Udp,
+        payload_len: udp_len,
+        hop_limit: 64,
+    };
+    let mut pkt = vec![0u8; ip_repr.buffer_len() + udp_len];
+    let mut ip_pkt = Ipv4Packet::new_unchecked(&mut pkt);
+    ip_repr.emit(&mut ip_pkt, &csum);
+    let src_addr = IpAddress::Ipv4(src_ip.into());
+    let dst_addr = IpAddress::Ipv4(dst_ip.into());
+    let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
+    udp_repr.emit(&mut udp_pkt, &src_addr, &dst_addr, payload.len(), |buf| buf.copy_from_slice(payload), &csum);
     pkt
 }
 
@@ -755,31 +818,28 @@ pub fn build_ipv6_udp_packet(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let udp_len = (8 + payload.len()) as u16;
-    let total_len = 40 + (udp_len as usize);
-    let mut pkt = vec![0u8; total_len];
-    pkt[0] = 0x60;
-    pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
-    pkt[6] = 17; // Next Header = UDP
-    pkt[7] = 64;
-    pkt[8..24].copy_from_slice(&src_ip.octets());
-    pkt[24..40].copy_from_slice(&dst_ip.octets());
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{IpProtocol, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr};
 
-    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
-    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
-    pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
-    pkt[48..].copy_from_slice(payload);
-
-    let mut pseudo_sum: u32 = 0;
-    for pair in src_ip.octets().chunks_exact(2).chain(dst_ip.octets().chunks_exact(2)) {
-        pseudo_sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
-    }
-    pseudo_sum += 17u32 + (udp_len as u32);
-    let mut udp_csum = rfc1071_checksum(&pkt[40..], pseudo_sum);
-    if udp_csum == 0 {
-        udp_csum = 0xffff;
-    }
-    pkt[46..48].copy_from_slice(&udp_csum.to_be_bytes());
+    let csum = ChecksumCapabilities::default();
+    let udp_repr = UdpRepr { src_port, dst_port };
+    let udp_len = udp_repr.header_len() + payload.len();
+    let src_v6 = Ipv6Address::from_bytes(&src_ip.octets());
+    let dst_v6 = Ipv6Address::from_bytes(&dst_ip.octets());
+    let ip_repr = Ipv6Repr {
+        src_addr: src_v6,
+        dst_addr: dst_v6,
+        next_header: IpProtocol::Udp,
+        payload_len: udp_len,
+        hop_limit: 64,
+    };
+    let mut pkt = vec![0u8; ip_repr.buffer_len() + udp_len];
+    let mut ip_pkt = Ipv6Packet::new_unchecked(&mut pkt);
+    ip_repr.emit(&mut ip_pkt);
+    let src_addr = IpAddress::Ipv6(src_v6);
+    let dst_addr = IpAddress::Ipv6(dst_v6);
+    let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
+    udp_repr.emit(&mut udp_pkt, &src_addr, &dst_addr, payload.len(), |buf| buf.copy_from_slice(payload), &csum);
     pkt
 }
 

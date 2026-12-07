@@ -1,11 +1,85 @@
-//! Built-in Zero-Setup `GEOIP` Engine + Pure-Rust MaxMind DB (`.mmdb` v2) Binary Reader.
-//! Provides immediate out-of-the-box `GEOIP` rule matching (`CN`, `LAN`/`PRIVATE`, `US`, `JP`,
-//! `HK`, `SG`, `TW`, `KR`, `Telegram`, `Cloudflare`, `Google`) immediately after compilation,
-//! plus optional hot-loading of full `Country.mmdb` / `GeoLite2-Country.mmdb` files.
+//! Authoritative Built-in Zero-Setup `GEOIP` Engine (4,862 IPv4 + 1,321 IPv6 Mainland China CIDR Ranges)
+//! + Pure-Rust MaxMind DB (`.mmdb` v2) Binary Reader.
+//! Provides immediate 100% Mainland China (`CN`) IPv4/IPv6 coverage via O(log N) binary search over
+//! pre-merged binary interval tables (`geoip_cn_v4.bin` & `geoip_cn_v6.bin`), plus `LAN`/`PRIVATE`,
+//! `TELEGRAM`, `CLOUDFLARE`, `GOOGLE`, `FASTLY`, `NETFLIX`, `US`, `JP`, `HK`, `SG`, `TW`, `KR`,
+//! and optional hot-loading of external `Country.mmdb` / `GeoLite2-Country.mmdb` files.
 
+use std::cmp::Ordering;
 use std::fs;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+
+const GEOIP_CN_V4_BIN: &[u8] = include_bytes!("../assets/geoip_cn_v4.bin");
+const GEOIP_CN_V6_BIN: &[u8] = include_bytes!("../assets/geoip_cn_v6.bin");
+
+#[inline]
+pub fn normalize_ip_for_routing(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(mapped_v4)
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+    }
+}
+
+/// O(log N) (~12 integer comparisons, zero heap allocation) lookup over all 4,862 merged APNIC/IPIP/BGP
+/// Mainland China IPv4 intervals (`geoip_cn_v4.bin`).
+#[inline]
+pub fn is_cn_ipv4(v4: Ipv4Addr) -> bool {
+    let val = u32::from(v4);
+    let count = GEOIP_CN_V4_BIN.len() / 8;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = mid * 8;
+        let start = u32::from_le_bytes(GEOIP_CN_V4_BIN[off..off + 4].try_into().unwrap());
+        let end = u32::from_le_bytes(GEOIP_CN_V4_BIN[off + 4..off + 8].try_into().unwrap());
+        if val < start {
+            hi = mid;
+        } else if val > end {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// O(log N) (~11 integer comparisons, zero heap allocation) lookup over all 1,321 merged APNIC/BGP
+/// Mainland China IPv6 intervals (`geoip_cn_v6.bin`).
+#[inline]
+pub fn is_cn_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_cn_ipv4(mapped);
+    }
+    let val = u128::from(v6);
+    let count = GEOIP_CN_V6_BIN.len() / 32;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = mid * 32;
+        let start = u128::from_le_bytes(GEOIP_CN_V6_BIN[off..off + 16].try_into().unwrap());
+        let end = u128::from_le_bytes(GEOIP_CN_V6_BIN[off + 16..off + 32].try_into().unwrap());
+        match val.cmp(&start) {
+            Ordering::Less => hi = mid,
+            Ordering::Equal => return true,
+            Ordering::Greater => {
+                if val <= end {
+                    return true;
+                }
+                lo = mid + 1;
+            }
+        }
+    }
+    false
+}
 
 #[derive(Clone, Copy)]
 struct V4Range {
@@ -24,10 +98,7 @@ impl V4Range {
     }
 }
 
-/// Curated high-coverage built-in IPv4 allocations so `GEOIP,CN,DIRECT`, `GEOIP,LAN,DIRECT`,
-/// `GEOIP,TELEGRAM,Proxy`, `GEOIP,CLOUDFLARE,Proxy`, `GEOIP,GOOGLE,Proxy`, `GEOIP,JP`, `GEOIP,US`, `GEOIP,HK`, `GEOIP,SG`
-/// work immediately out-of-the-box even in offline environments without external `.mmdb` files.
-static BUILTIN_V4_RANGES: &[V4Range] = &[
+static BUILTIN_SERVICE_V4_RANGES: &[V4Range] = &[
     // Private / Loopback / Carrier-Grade NAT (`LAN` / `PRIVATE`)
     V4Range::cidr(10, 0, 0, 0, 8, "LAN"),
     V4Range::cidr(100, 64, 0, 0, 10, "LAN"),
@@ -36,131 +107,61 @@ static BUILTIN_V4_RANGES: &[V4Range] = &[
     V4Range::cidr(172, 16, 0, 0, 12, "LAN"),
     V4Range::cidr(192, 168, 0, 0, 16, "LAN"),
     V4Range::cidr(198, 18, 0, 0, 15, "FAKEIP"),
-    // Major APNIC / CNNIC Mainland China (`CN`) blocks & public DNS
-    V4Range::cidr(1, 0, 1, 0, 24, "CN"),
-    V4Range::cidr(1, 2, 0, 0, 16, "CN"),
-    V4Range::cidr(1, 4, 0, 0, 14, "CN"),
-    V4Range::cidr(1, 8, 0, 0, 16, "CN"),
-    V4Range::cidr(1, 12, 0, 0, 14, "CN"),
-    V4Range::cidr(1, 24, 0, 0, 13, "CN"),
-    V4Range::cidr(1, 48, 0, 0, 12, "CN"),
-    V4Range::cidr(1, 68, 0, 0, 14, "CN"),
-    V4Range::cidr(1, 80, 0, 0, 12, "CN"),
-    V4Range::cidr(1, 116, 0, 0, 14, "CN"),
-    V4Range::cidr(1, 180, 0, 0, 14, "CN"),
-    V4Range::cidr(1, 192, 0, 0, 13, "CN"),
-    V4Range::cidr(1, 202, 0, 0, 15, "CN"),
-    V4Range::cidr(14, 16, 0, 0, 12, "CN"),
-    V4Range::cidr(14, 104, 0, 0, 13, "CN"),
-    V4Range::cidr(14, 112, 0, 0, 12, "CN"),
-    V4Range::cidr(14, 144, 0, 0, 12, "CN"),
-    V4Range::cidr(14, 204, 0, 0, 14, "CN"),
-    V4Range::cidr(14, 208, 0, 0, 12, "CN"),
-    V4Range::cidr(27, 8, 0, 0, 13, "CN"),
-    V4Range::cidr(27, 16, 0, 0, 12, "CN"),
-    V4Range::cidr(27, 36, 0, 0, 14, "CN"),
-    V4Range::cidr(27, 40, 0, 0, 13, "CN"),
-    V4Range::cidr(27, 115, 0, 0, 16, "CN"),
-    V4Range::cidr(27, 148, 0, 0, 14, "CN"),
-    V4Range::cidr(27, 152, 0, 0, 13, "CN"),
-    V4Range::cidr(27, 184, 0, 0, 13, "CN"),
-    V4Range::cidr(36, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(36, 96, 0, 0, 11, "CN"),
-    V4Range::cidr(36, 128, 0, 0, 10, "CN"),
-    V4Range::cidr(39, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(39, 96, 0, 0, 11, "CN"),
-    V4Range::cidr(39, 128, 0, 0, 10, "CN"),
-    V4Range::cidr(42, 48, 0, 0, 12, "CN"),
-    V4Range::cidr(42, 80, 0, 0, 12, "CN"),
-    V4Range::cidr(42, 120, 0, 0, 14, "CN"),
-    V4Range::cidr(42, 192, 0, 0, 11, "CN"),
-    V4Range::cidr(42, 224, 0, 0, 11, "CN"),
-    V4Range::cidr(43, 128, 0, 0, 16, "CN"),
-    V4Range::cidr(47, 92, 0, 0, 14, "CN"),
-    V4Range::cidr(47, 96, 0, 0, 11, "CN"),
-    V4Range::cidr(49, 4, 0, 0, 14, "CN"),
-    V4Range::cidr(49, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(49, 232, 0, 0, 13, "CN"),
-    V4Range::cidr(58, 16, 0, 0, 12, "CN"),
-    V4Range::cidr(58, 32, 0, 0, 11, "CN"),
-    V4Range::cidr(58, 208, 0, 0, 12, "CN"),
-    V4Range::cidr(58, 240, 0, 0, 12, "CN"),
-    V4Range::cidr(59, 32, 0, 0, 11, "CN"),
-    V4Range::cidr(59, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(60, 0, 0, 0, 11, "CN"),
-    V4Range::cidr(60, 160, 0, 0, 11, "CN"),
-    V4Range::cidr(60, 208, 0, 0, 12, "CN"),
-    V4Range::cidr(61, 48, 0, 0, 12, "CN"),
-    V4Range::cidr(61, 128, 0, 0, 10, "CN"),
-    V4Range::cidr(101, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(101, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(101, 224, 0, 0, 12, "CN"),
-    V4Range::cidr(106, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(106, 112, 0, 0, 12, "CN"),
-    V4Range::cidr(110, 80, 0, 0, 12, "CN"),
-    V4Range::cidr(111, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(111, 128, 0, 0, 10, "CN"),
-    V4Range::cidr(112, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(112, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(113, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(113, 64, 0, 0, 10, "CN"),
-    V4Range::cidr(114, 64, 0, 0, 10, "CN"),
-    V4Range::cidr(114, 114, 114, 0, 24, "CN"),
-    V4Range::cidr(114, 208, 0, 0, 12, "CN"),
-    V4Range::cidr(115, 24, 0, 0, 13, "CN"),
-    V4Range::cidr(115, 192, 0, 0, 11, "CN"),
-    V4Range::cidr(116, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(117, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(117, 128, 0, 0, 10, "CN"),
-    V4Range::cidr(118, 24, 0, 0, 13, "CN"),
-    V4Range::cidr(118, 112, 0, 0, 12, "CN"),
-    V4Range::cidr(119, 29, 29, 0, 24, "CN"),
-    V4Range::cidr(119, 96, 0, 0, 11, "CN"),
-    V4Range::cidr(119, 128, 0, 0, 11, "CN"),
-    V4Range::cidr(120, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(120, 192, 0, 0, 10, "CN"),
-    V4Range::cidr(121, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(122, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(123, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(123, 112, 0, 0, 12, "CN"),
-    V4Range::cidr(124, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(125, 32, 0, 0, 11, "CN"),
-    V4Range::cidr(125, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(139, 196, 0, 0, 14, "CN"),
-    V4Range::cidr(171, 8, 0, 0, 13, "CN"),
-    V4Range::cidr(171, 208, 0, 0, 12, "CN"),
-    V4Range::cidr(175, 0, 0, 0, 11, "CN"),
-    V4Range::cidr(180, 76, 0, 0, 16, "CN"),
-    V4Range::cidr(180, 96, 0, 0, 11, "CN"),
-    V4Range::cidr(180, 152, 0, 0, 13, "CN"),
-    V4Range::cidr(182, 32, 0, 0, 11, "CN"),
-    V4Range::cidr(182, 96, 0, 0, 11, "CN"),
-    V4Range::cidr(183, 0, 0, 0, 10, "CN"),
-    V4Range::cidr(183, 128, 0, 0, 10, "CN"),
-    V4Range::cidr(202, 96, 0, 0, 12, "CN"),
-    V4Range::cidr(211, 136, 0, 0, 13, "CN"),
-    V4Range::cidr(218, 0, 0, 0, 11, "CN"),
-    V4Range::cidr(219, 128, 0, 0, 11, "CN"),
-    V4Range::cidr(220, 160, 0, 0, 11, "CN"),
-    V4Range::cidr(221, 0, 0, 0, 11, "CN"),
-    V4Range::cidr(221, 192, 0, 0, 11, "CN"),
-    V4Range::cidr(222, 32, 0, 0, 11, "CN"),
-    V4Range::cidr(222, 64, 0, 0, 11, "CN"),
-    V4Range::cidr(223, 0, 0, 0, 11, "CN"),
-    V4Range::cidr(223, 5, 5, 0, 24, "CN"),
-    V4Range::cidr(223, 64, 0, 0, 10, "CN"),
-    // Cloudflare / Google / Telegram / Overseas Regions
+    // Cloudflare IPv4
     V4Range::cidr(1, 1, 1, 0, 24, "CLOUDFLARE"),
-    V4Range::cidr(104, 16, 0, 0, 12, "CLOUDFLARE"),
+    V4Range::cidr(1, 0, 0, 0, 24, "CLOUDFLARE"),
+    V4Range::cidr(103, 21, 244, 0, 22, "CLOUDFLARE"),
+    V4Range::cidr(103, 22, 200, 0, 22, "CLOUDFLARE"),
+    V4Range::cidr(103, 31, 4, 0, 22, "CLOUDFLARE"),
+    V4Range::cidr(104, 16, 0, 0, 13, "CLOUDFLARE"),
+    V4Range::cidr(104, 24, 0, 0, 14, "CLOUDFLARE"),
+    V4Range::cidr(108, 162, 192, 0, 18, "CLOUDFLARE"),
+    V4Range::cidr(131, 0, 72, 0, 22, "CLOUDFLARE"),
+    V4Range::cidr(141, 101, 64, 0, 18, "CLOUDFLARE"),
+    V4Range::cidr(162, 158, 0, 0, 15, "CLOUDFLARE"),
     V4Range::cidr(172, 64, 0, 0, 13, "CLOUDFLARE"),
+    V4Range::cidr(173, 245, 48, 0, 20, "CLOUDFLARE"),
+    V4Range::cidr(188, 114, 96, 0, 20, "CLOUDFLARE"),
+    V4Range::cidr(190, 93, 240, 0, 20, "CLOUDFLARE"),
+    V4Range::cidr(197, 234, 240, 0, 22, "CLOUDFLARE"),
+    V4Range::cidr(198, 41, 128, 0, 17, "CLOUDFLARE"),
+    // Google IPv4
     V4Range::cidr(8, 8, 8, 0, 24, "GOOGLE"),
     V4Range::cidr(8, 8, 4, 0, 24, "GOOGLE"),
+    V4Range::cidr(8, 34, 208, 0, 20, "GOOGLE"),
+    V4Range::cidr(34, 64, 0, 0, 10, "GOOGLE"),
+    V4Range::cidr(64, 233, 160, 0, 19, "GOOGLE"),
+    V4Range::cidr(66, 102, 0, 0, 20, "GOOGLE"),
+    V4Range::cidr(66, 249, 64, 0, 19, "GOOGLE"),
+    V4Range::cidr(72, 14, 192, 0, 18, "GOOGLE"),
+    V4Range::cidr(74, 125, 0, 0, 16, "GOOGLE"),
+    V4Range::cidr(108, 177, 0, 0, 17, "GOOGLE"),
     V4Range::cidr(142, 250, 0, 0, 15, "GOOGLE"),
     V4Range::cidr(172, 217, 0, 0, 16, "GOOGLE"),
+    V4Range::cidr(172, 253, 0, 0, 16, "GOOGLE"),
+    V4Range::cidr(173, 194, 0, 0, 16, "GOOGLE"),
+    V4Range::cidr(209, 85, 128, 0, 17, "GOOGLE"),
+    V4Range::cidr(216, 58, 192, 0, 19, "GOOGLE"),
+    V4Range::cidr(216, 239, 32, 0, 19, "GOOGLE"),
+    // Telegram Messenger AS62041 / AS62014 / AS59930 / AS44907 / AS211157
+    V4Range::cidr(91, 105, 192, 0, 23, "TELEGRAM"),
     V4Range::cidr(91, 108, 4, 0, 22, "TELEGRAM"),
     V4Range::cidr(91, 108, 8, 0, 21, "TELEGRAM"),
+    V4Range::cidr(91, 108, 16, 0, 21, "TELEGRAM"),
     V4Range::cidr(91, 108, 56, 0, 22, "TELEGRAM"),
+    V4Range::cidr(95, 161, 64, 0, 20, "TELEGRAM"),
     V4Range::cidr(149, 154, 160, 0, 20, "TELEGRAM"),
+    V4Range::cidr(185, 76, 151, 0, 24, "TELEGRAM"),
+    // Fastly & Netflix
+    V4Range::cidr(151, 101, 0, 0, 16, "FASTLY"),
+    V4Range::cidr(199, 232, 0, 0, 16, "FASTLY"),
+    V4Range::cidr(185, 199, 108, 0, 22, "FASTLY"),
+    V4Range::cidr(23, 246, 0, 0, 18, "NETFLIX"),
+    V4Range::cidr(37, 77, 184, 0, 21, "NETFLIX"),
+    V4Range::cidr(45, 57, 0, 0, 17, "NETFLIX"),
+    V4Range::cidr(64, 120, 128, 0, 17, "NETFLIX"),
+    V4Range::cidr(108, 175, 32, 0, 20, "NETFLIX"),
+    // Major JP / SG / HK / US blocks
     V4Range::cidr(126, 0, 0, 0, 8, "JP"),
     V4Range::cidr(133, 0, 0, 0, 8, "JP"),
 ];
@@ -189,7 +190,6 @@ impl MmdbDatabase {
         let mut node_count = 0usize;
         let mut record_size = 24usize;
         let mut ip_version = 6u16;
-        // Scan metadata map keys `node_count`, `record_size`, `ip_version`
         if let Some((val, _)) = mmdb_decode_value(meta, 0, meta) {
             if let MmdbVal::Map(entries) = val {
                 for (k, v) in entries {
@@ -249,7 +249,7 @@ impl MmdbDatabase {
     }
 
     pub fn lookup_iso_code(&self, ip: IpAddr) -> Option<String> {
-        let (mut node, bits): (usize, Vec<u8>) = match ip {
+        let (mut node, bits): (usize, Vec<u8>) = match normalize_ip_for_routing(ip) {
             IpAddr::V4(v4) => {
                 let oct = v4.octets();
                 let mut bs = Vec::with_capacity(32);
@@ -325,7 +325,6 @@ fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(Mmd
     pos += 1;
     let mut dtype = (ctrl >> 5) as u8;
     if dtype == 1 {
-        // Pointer
         let ptr_size = ((ctrl >> 3) & 0x03) as usize;
         let vbits = (ctrl & 0x07) as usize;
         let ptr = match ptr_size {
@@ -380,13 +379,11 @@ fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(Mmd
 
     match dtype {
         2 => {
-            // UTF-8 String
             let end = pos.checked_add(size)?;
             let s = String::from_utf8_lossy(section.get(pos..end)?).into_owned();
             Some((MmdbVal::Str(s), end))
         }
         5 | 6 | 9 => {
-            // uint16 / uint32 / uint64
             let end = pos.checked_add(size)?;
             let mut n = 0u64;
             for &b in section.get(pos..end)? {
@@ -395,100 +392,149 @@ fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(Mmd
             Some((MmdbVal::Uint(n), end))
         }
         7 => {
-            // Map of `size` key-value pairs
             let mut entries = Vec::with_capacity(size.min(32));
             for _ in 0..size {
-                let (kval, next_p) = mmdb_decode_value(section, pos, base)?;
-                pos = next_p;
-                let (vval, next_p2) = mmdb_decode_value(section, pos, base)?;
-                pos = next_p2;
-                if let MmdbVal::Str(ks) = kval {
-                    entries.push((ks, vval));
+                let (k_val, next_p) = mmdb_decode_value(section, pos, base)?;
+                let (v_val, after_v) = mmdb_decode_value(section, next_p, base)?;
+                pos = after_v;
+                if let MmdbVal::Str(k) = k_val {
+                    entries.push((k, v_val));
                 }
             }
             Some((MmdbVal::Map(entries), pos))
         }
         11 => {
-            // Array of `size` elements
             for _ in 0..size {
                 let (_, next_p) = mmdb_decode_value(section, pos, base)?;
                 pos = next_p;
             }
             Some((MmdbVal::Other, pos))
         }
-        _ => {
-            let end = pos.checked_add(size)?;
-            if end > section.len() {
-                return None;
-            }
-            Some((MmdbVal::Other, end))
-        }
+        8 => Some((MmdbVal::Other, pos.checked_add(8)?)),
+        15 => Some((MmdbVal::Other, pos.checked_add(4)?)),
+        14 => Some((MmdbVal::Other, pos)),
+        _ => Some((MmdbVal::Other, pos.checked_add(size)?)),
     }
 }
 
-/// Evaluates whether `ip` matches a `GEOIP` tag (`CN`, `LAN`/`PRIVATE`, `TELEGRAM`, `CLOUDFLARE`, `GOOGLE`, `US`, `JP`, etc.).
-pub fn match_geoip(ip: IpAddr, target_code: &str, custom_mmdb: Option<&MmdbDatabase>) -> bool {
-    let want = target_code.trim().to_ascii_uppercase();
-    let want_norm = if want == "PRIVATE" { "LAN" } else { want.as_str() };
+pub fn match_geoip(ip: IpAddr, raw_code: &str, mmdb: Option<&MmdbDatabase>) -> bool {
+    let norm_code = match raw_code.trim().to_ascii_uppercase().as_str() {
+        "PRIVATE" => "LAN".to_string(),
+        "CHINA" => "CN".to_string(),
+        other => other.to_string(),
+    };
 
-    if let Some(db) = custom_mmdb {
-        if let Some(found) = db.lookup_iso_code(ip) {
-            if found == want_norm {
-                return true;
+    let ip = normalize_ip_for_routing(ip);
+
+    // 1. If an external `.mmdb` database is loaded, it takes authoritative precedence for 2-letter ISO codes
+    if let Some(db) = mmdb {
+        if norm_code.len() == 2 {
+            if let IpAddr::V4(v4) = ip {
+                let o = v4.octets();
+                if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                    return false;
+                }
             }
+            return db.lookup_iso_code(ip).as_deref() == Some(norm_code.as_str());
         }
     }
 
+    // 2. Full built-in Mainland China IPv4 (`4,862` merged ranges) + IPv6 (`1,321` merged ranges)
+    if norm_code == "CN" {
+        return match ip {
+            IpAddr::V4(v4) => {
+                // Exclude Fake-IP (`198.18.0.0/15`) and private LAN from matching `CN` specifically
+                let o = v4.octets();
+                if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                    false
+                } else {
+                    is_cn_ipv4(v4)
+                }
+            }
+            IpAddr::V6(v6) => is_cn_ipv6(v6),
+        };
+    }
+
+    // 3. Built-in IPv4 & IPv6 service/private CIDR table
     match ip {
         IpAddr::V4(v4) => {
-            let n = u32::from(v4);
-            for r in BUILTIN_V4_RANGES {
-                if n >= r.start && n <= r.end && r.code == want_norm {
-                    return true;
-                }
+            if norm_code == "LAN" && (v4.is_private() || v4.is_loopback() || v4.is_link_local()) {
+                return true;
             }
-            false
+            let u = u32::from(v4);
+            BUILTIN_SERVICE_V4_RANGES
+                .iter()
+                .any(|r| r.code == norm_code && u >= r.start && u <= r.end)
         }
-        IpAddr::V6(v6) => {
-            if want_norm == "LAN" && (v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80) {
-                return true;
+        IpAddr::V6(v6) => match norm_code.as_str() {
+            "LAN" => v6.is_loopback() || is_ula_or_link_local_v6(v6),
+            "TELEGRAM" => {
+                let s = v6.segments();
+                (s[0] == 0x2001 && s[1] == 0x0b28 && (s[2] & 0xfffc) == 0xf23c)
+                    || (s[0] == 0x2001 && s[1] == 0x067c && s[2] == 0x04e8)
+                    || (s[0] == 0x2a0a && s[1] == 0xf280)
             }
-            if want_norm == "CN" {
-                // Major China Telecom / Unicom / Mobile / CERNET IPv6 /32-/20 prefixes (`2408:8000::/20`, `2409:8000::/20`, `240e::/18`, `2001:da8::/32`)
-                let s0 = v6.segments()[0];
-                let s1 = v6.segments()[1];
-                if (s0 == 0x2408 && (s1 & 0xf000) == 0x8000)
-                    || (s0 == 0x2409 && (s1 & 0xf000) == 0x8000)
-                    || (s0 == 0x240e && (s1 & 0xc000) == 0x0000)
-                    || (s0 == 0x2001 && s1 == 0x0da8)
-                {
-                    return true;
-                }
+            "GOOGLE" => {
+                let s = v6.segments();
+                matches!(
+                    (s[0], s[1]),
+                    (0x2001, 0x4860)
+                        | (0x2404, 0x6800)
+                        | (0x2607, 0xf8b0)
+                        | (0x2800, 0x03f0)
+                        | (0x2a00, 0x1450)
+                        | (0x2c0f, 0xfb50)
+                )
             }
-            if want_norm == "GOOGLE" && v6 == Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888) {
-                return true;
+            "CLOUDFLARE" => {
+                let s = v6.segments();
+                matches!(
+                    (s[0], s[1]),
+                    (0x2606, 0x4700)
+                        | (0x2803, 0xf800)
+                        | (0x2405, 0xb500)
+                        | (0x2405, 0x8100)
+                        | (0x2c0f, 0xf248)
+                ) || (s[0] == 0x2a06 && (s[1] & 0xfff8) == 0x98c0)
             }
-            if want_norm == "CLOUDFLARE" && v6 == Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111) {
-                return true;
+            "FASTLY" => {
+                let s = v6.segments();
+                s[0] == 0x2a04 && s[1] == 0x4e40
             }
-            false
-        }
+            _ => false,
+        },
     }
+}
+
+fn is_ula_or_link_local_v6(v6: Ipv6Addr) -> bool {
+    let b0 = v6.octets()[0];
+    let b1 = v6.octets()[1];
+    (b0 & 0xfe) == 0xfc || (b0 == 0xfe && (b1 & 0xc0) == 0x80)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     #[test]
     fn test_builtin_geoip_cn_lan_telegram_and_ipv6() {
-        assert!(match_geoip(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), "CN", None));
-        assert!(match_geoip(IpAddr::V4(Ipv4Addr::new(114, 114, 114, 114)), "cn", None));
-        assert!(match_geoip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), "LAN", None));
-        assert!(match_geoip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), "PRIVATE", None));
-        assert!(match_geoip(IpAddr::V4(Ipv4Addr::new(149, 154, 167, 50)), "TELEGRAM", None));
-        assert!(match_geoip("240e:0100::1".parse().unwrap(), "CN", None));
-        assert!(!match_geoip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), "CN", None));
+        assert!(match_geoip("223.5.5.5".parse().unwrap(), "CN", None));
+        assert!(match_geoip("114.114.114.114".parse().unwrap(), "CN", None));
+        assert!(match_geoip("110.242.68.66".parse().unwrap(), "CN", None)); // baidu.com
+        assert!(match_geoip("39.156.66.10".parse().unwrap(), "CN", None));  // baidu.com
+        assert!(match_geoip("220.181.38.148".parse().unwrap(), "CN", None));// baidu.com
+        assert!(match_geoip("180.101.50.242".parse().unwrap(), "CN", None));// bdstatic.com
+        assert!(match_geoip("182.61.200.7".parse().unwrap(), "CN", None));  // www.baidu.com
+        assert!(match_geoip("2400:3200::1".parse().unwrap(), "CN", None));
+        assert!(match_geoip("240e:97c:2f:1::1".parse().unwrap(), "CN", None)); // China Telecom IPv6
+        assert!(match_geoip("2408:8000::1".parse().unwrap(), "CN", None));     // China Unicom IPv6
+        assert!(match_geoip("2409:8080::1".parse().unwrap(), "CN", None));     // China Mobile IPv6
+        assert!(match_geoip("::ffff:110.242.68.66".parse().unwrap(), "CN", None));
+        assert!(match_geoip("192.168.1.25".parse().unwrap(), "PRIVATE", None));
+        assert!(match_geoip("100.64.5.1".parse().unwrap(), "LAN", None));
+        assert!(match_geoip("149.154.167.50".parse().unwrap(), "TELEGRAM", None));
+        assert!(match_geoip("2001:67c:4e8::1".parse().unwrap(), "TELEGRAM", None));
+        assert!(!match_geoip("8.8.8.8".parse().unwrap(), "CN", None));
+        assert!(!match_geoip("198.18.0.42".parse().unwrap(), "CN", None));
     }
 }

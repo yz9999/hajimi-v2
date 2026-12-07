@@ -1,11 +1,12 @@
-//! Anti-Loop Physical Socket Dialer & Full Transport Carrier Suite:
-//! - TCP (`SO_MARK = 0x1a71` anti-loop on Linux, `IP_UNICAST_IF` on Windows)
-//! - TLS 1.2 / 1.3 (`tokio-rustls`)
-//! - WebSocket (`SwarWebSocketStream` with 32-byte SWAR single-pass XOR masking)
-//! - HTTP/2 (`h2::client` multiplexed bidirectional stream carrier)
-//! - gRPC `GunService/Tun` (`content-type: application/grpc` + 5B gRPC frame + Protobuf `0x0a` varint `Hunk`)
-//! - XHTTP / SplitHTTP (dual-request streaming GET downlink + packetized POST uplink)
-//! - mKCP (UDP ARQ KCP segment stream carrier)
+//! Anti-Loop Physical Socket Dialer & Full Standard Transport Carrier Suite:
+//! - TCP (`SO_MARK = 0x1a71` anti-loop on Linux, `IP_UNICAST_IF` on Windows, `IP_BOUND_IF` on macOS)
+//! - TLS 1.2 / 1.3 (`tokio-rustls` with 256-slot session resumption cache)
+//! - WebSocket (`SwarWebSocketStream` — full RFC 6455 `Ping -> Pong` auto-reply, `Close` EOF, fragmentation,
+//!   32-byte SWAR XOR masking, and `O(1)` cursor-compacted 32 KiB read buffers)
+//! - HTTP/2 & gRPC `GunService/Tun` (`CARRIER_H2_POOL` multiplexed HTTP/2 connection pooling + 256 KiB frames)
+//! - XHTTP / SplitHTTP (`XMUX` HTTP/2 & HTTP/1.1 keep-alive streaming carrier)
+//! - Standard KCP ARQ (`skywind3000/kcp` wire-compatible sliding window, SRTT/RTTVAR RTO retransmission,
+//!   fast-retransmit, compound UDP datagram parsing, and `BTreeMap` out-of-order segment reassembly)
 
 use crate::swar_ws::ws_encode_masked_frame;
 use base64::Engine;
@@ -13,21 +14,31 @@ use bytes::Bytes;
 use rand::Rng;
 use rustls::pki_types::ServerName;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio_rustls::TlsConnector;
 
 static WINDOWS_OUTBOUND_IFINDEX: AtomicU32 = AtomicU32::new(0);
 static WINDOWS_OUTBOUND_IPV4_BITS: AtomicU32 = AtomicU32::new(0);
+
+type CarrierH2Key = (SocketAddr, String, bool);
+static CARRIER_H2_POOL: OnceLock<AsyncMutex<HashMap<CarrierH2Key, h2::client::SendRequest<Bytes>>>> = OnceLock::new();
+
+pub async fn shutdown_carrier_h2_pool() {
+    if let Some(pool) = CARRIER_H2_POOL.get() {
+        pool.lock().await.clear();
+    }
+}
 
 /// Sets the physical Windows network interface index (`IP_UNICAST_IF`) and physical IPv4 address
 /// so all outbound proxy/direct TCP & UDP sockets strictly bind to the physical NIC and never loop into Wintun.
@@ -62,6 +73,36 @@ fn tune_socket_buffers(sock: &Socket, recv_bytes: usize, send_bytes: usize) {
     }
     if sock.set_send_buffer_size(send_bytes).is_err() {
         let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_ip_bound_if(sock: &Socket, is_ipv6: bool, is_loopback: bool) {
+    use std::os::fd::AsRawFd;
+    let idx = get_windows_outbound_ifindex();
+    if idx == 0 || is_loopback {
+        return;
+    }
+    unsafe {
+        let raw = sock.as_raw_fd();
+        let idx_val: libc::c_uint = idx;
+        if !is_ipv6 {
+            let _ = libc::setsockopt(
+                raw,
+                0,
+                25,
+                &idx_val as *const libc::c_uint as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        } else {
+            let _ = libc::setsockopt(
+                raw,
+                41,
+                125,
+                &idx_val as *const libc::c_uint as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
     }
 }
 
@@ -101,7 +142,7 @@ pub fn parse_tls_server_name(raw_sni: &str) -> io::Result<ServerName<'static>> {
 }
 
 pub fn shared_root_cert_store() -> Arc<rustls::RootCertStore> {
-    static ROOTS: std::sync::OnceLock<Arc<rustls::RootCertStore>> = std::sync::OnceLock::new();
+    static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {
             let mut roots = rustls::RootCertStore::empty();
@@ -125,10 +166,10 @@ pub async fn dial_protected_tcp(addr: SocketAddr, fwmark: Option<u32>) -> io::Re
     #[cfg(not(target_os = "linux"))]
     let _ = fwmark;
 
-    #[cfg(windows)]
-    {
-        let is_loop = addr.ip().is_loopback();
-        if !is_loop {
+    let is_loop = addr.ip().is_loopback();
+    if !is_loop {
+        #[cfg(windows)]
+        {
             let bind_sa: SocketAddr = if addr.is_ipv6() {
                 "[::]:0".parse().unwrap()
             } else if let Some(phys_v4) = get_windows_outbound_ipv4() {
@@ -136,8 +177,22 @@ pub async fn dial_protected_tcp(addr: SocketAddr, fwmark: Option<u32>) -> io::Re
             } else {
                 "0.0.0.0:0".parse().unwrap()
             };
-            let _ = sock.bind(&bind_sa.into());
+            if sock.bind(&bind_sa.into()).is_err() {
+                let fb: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+                let _ = sock.bind(&fb.into());
+            }
             apply_windows_ip_unicast_if_after_bind(&sock, addr.is_ipv6(), false);
+        }
+        #[cfg(not(windows))]
+        {
+            if !addr.is_ipv6() {
+                if let Some(phys_v4) = get_windows_outbound_ipv4() {
+                    let bind_sa = SocketAddr::new(std::net::IpAddr::V4(phys_v4), 0);
+                    let _ = sock.bind(&bind_sa.into());
+                }
+            }
+            #[cfg(target_os = "macos")]
+            apply_macos_ip_bound_if(&sock, addr.is_ipv6(), false);
         }
     }
 
@@ -161,6 +216,14 @@ pub async fn dial_protected_tcp(addr: SocketAddr, fwmark: Option<u32>) -> io::Re
 }
 
 pub fn dial_protected_udp(is_ipv6: bool, fwmark: Option<u32>) -> io::Result<UdpSocket> {
+    dial_protected_udp_ext(is_ipv6, false, fwmark)
+}
+
+pub fn dial_protected_udp_for_peer(peer_sa: SocketAddr, fwmark: Option<u32>) -> io::Result<UdpSocket> {
+    dial_protected_udp_ext(peer_sa.is_ipv6(), peer_sa.ip().is_loopback(), fwmark)
+}
+
+pub fn dial_protected_udp_ext(is_ipv6: bool, is_loopback: bool, fwmark: Option<u32>) -> io::Result<UdpSocket> {
     let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
@@ -175,8 +238,12 @@ pub fn dial_protected_udp(is_ipv6: bool, fwmark: Option<u32>) -> io::Result<UdpS
 
     let bind_sa: SocketAddr = if is_ipv6 {
         "[::]:0".parse().unwrap()
-    } else if let Some(phys_v4) = get_windows_outbound_ipv4() {
-        SocketAddr::new(std::net::IpAddr::V4(phys_v4), 0)
+    } else if !is_loopback {
+        if let Some(phys_v4) = get_windows_outbound_ipv4() {
+            SocketAddr::new(std::net::IpAddr::V4(phys_v4), 0)
+        } else {
+            "0.0.0.0:0".parse().unwrap()
+        }
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
@@ -185,7 +252,9 @@ pub fn dial_protected_udp(is_ipv6: bool, fwmark: Option<u32>) -> io::Result<UdpS
         sock.bind(&fallback_sa.into())?;
     }
     #[cfg(windows)]
-    apply_windows_ip_unicast_if_after_bind(&sock, is_ipv6, false);
+    apply_windows_ip_unicast_if_after_bind(&sock, is_ipv6, is_loopback);
+    #[cfg(target_os = "macos")]
+    apply_macos_ip_bound_if(&sock, is_ipv6, is_loopback);
 
     let std_udp: std::net::UdpSocket = sock.into();
     UdpSocket::from_std(std_udp)
@@ -193,8 +262,6 @@ pub fn dial_protected_udp(is_ipv6: bool, fwmark: Option<u32>) -> io::Result<UdpS
 
 pub fn build_tls_connector(skip_cert_verify: bool, alpn: Vec<Vec<u8>>) -> TlsConnector {
     use parking_lot::Mutex;
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
 
     type CacheKey = (bool, Vec<Vec<u8>>);
     static TLS_CONNECTOR_CACHE: OnceLock<Mutex<HashMap<CacheKey, TlsConnector>>> = OnceLock::new();
@@ -294,101 +361,195 @@ pub async fn upgrade_websocket_client<S: AsyncByteStream + 'static>(
     inner.flush().await?;
 
     let mut hdr_buf = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while !hdr_buf.ends_with(b"\r\n\r\n") {
-        if hdr_buf.len() > 8192 {
+    let mut tmp = [0u8; 1024];
+    let hdr_end = loop {
+        let n = inner.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WS handshake EOF"));
+        }
+        hdr_buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if hdr_buf.len() > 16384 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "WS handshake header overflow"));
         }
-        inner.read_exact(&mut byte).await?;
-        hdr_buf.push(byte[0]);
-    }
-    let status_line = String::from_utf8_lossy(&hdr_buf);
-    if !status_line.starts_with("HTTP/1.1 101") {
-        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "WebSocket 101 Switching Protocols rejected"));
+    };
+    let status_line = String::from_utf8_lossy(&hdr_buf[..hdr_end]);
+    if !status_line.starts_with("HTTP/1.1 101") && !status_line.starts_with("HTTP/1.0 101") {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "WebSocket 101 Switching Protocols rejected",
+        ));
     }
 
-    Ok(Box::new(SwarWebSocketStream::new(inner)))
+    let mut ws = SwarWebSocketStream::new(inner);
+    if hdr_end < hdr_buf.len() {
+        ws.rx_raw.extend_from_slice(&hdr_buf[hdr_end..]);
+    }
+    Ok(Box::new(ws))
 }
 
 pub struct SwarWebSocketStream<S> {
     inner: S,
     rx_raw: Vec<u8>,
+    rx_raw_pos: usize,
     rx_decoded: Vec<u8>,
     rx_cursor: usize,
     tx_framed: Vec<u8>,
     tx_cursor: usize,
+    pending_pong: Vec<u8>,
+    peer_closed: bool,
 }
 
 impl<S> SwarWebSocketStream<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            rx_raw: Vec::with_capacity(16384),
-            rx_decoded: Vec::new(),
+            rx_raw: Vec::with_capacity(32768),
+            rx_raw_pos: 0,
+            rx_decoded: Vec::with_capacity(32768),
             rx_cursor: 0,
-            tx_framed: Vec::new(),
+            tx_framed: Vec::with_capacity(65550),
             tx_cursor: 0,
+            pending_pong: Vec::new(),
+            peer_closed: false,
+        }
+    }
+
+    pub fn with_initial_rx(inner: S, initial_rx: &[u8]) -> Self {
+        let mut s = Self::new(inner);
+        if !initial_rx.is_empty() {
+            s.rx_raw.extend_from_slice(initial_rx);
+        }
+        s
+    }
+
+    fn compact_rx_raw(&mut self) {
+        if self.rx_raw_pos == 0 {
+            return;
+        }
+        if self.rx_raw_pos >= self.rx_raw.len() {
+            self.rx_raw.clear();
+            self.rx_raw_pos = 0;
+        } else if self.rx_raw_pos >= 32768 {
+            { let p = self.rx_raw_pos; self.rx_raw.drain(..p); }
+            self.rx_raw_pos = 0;
         }
     }
 
     fn try_decode_frame(&mut self) -> io::Result<bool> {
-        if self.rx_raw.len() < 2 {
+        let avail = &self.rx_raw[self.rx_raw_pos..];
+        if avail.len() < 2 {
             return Ok(false);
         }
-        let b1 = self.rx_raw[1];
+        let b0 = avail[0];
+        let b1 = avail[1];
         let masked = (b1 & 0x80) != 0;
         let mut len = (b1 & 0x7f) as usize;
         let mut hdr_len = 2usize;
 
         if len == 126 {
-            if self.rx_raw.len() < 4 {
+            if avail.len() < 4 {
                 return Ok(false);
             }
-            len = u16::from_be_bytes([self.rx_raw[2], self.rx_raw[3]]) as usize;
+            len = u16::from_be_bytes([avail[2], avail[3]]) as usize;
             hdr_len = 4;
         } else if len == 127 {
-            if self.rx_raw.len() < 10 {
+            if avail.len() < 10 {
                 return Ok(false);
             }
-            len = u64::from_be_bytes(self.rx_raw[2..10].try_into().unwrap()) as usize;
+            let raw_u64 = u64::from_be_bytes(avail[2..10].try_into().unwrap());
+            if raw_u64 > 16 * 1024 * 1024 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "WS frame exceeds 16 MiB"));
+            }
+            len = raw_u64 as usize;
             hdr_len = 10;
         }
         let mask_len = if masked { 4 } else { 0 };
-        if self.rx_raw.len() < hdr_len + mask_len + len {
+        let frame_total = hdr_len + mask_len + len;
+        if avail.len() < frame_total {
             return Ok(false);
         }
-        let opcode = self.rx_raw[0] & 0x0f;
+
+        let opcode = b0 & 0x0f;
         let payload_start = hdr_len + mask_len;
-        if opcode == 0x08 {
-            self.rx_raw.drain(..payload_start + len);
-            return Ok(false);
+
+        match opcode {
+            0x08 => {
+                // RFC 6455 Close frame: mark clean EOF immediately!
+                self.rx_raw_pos += frame_total;
+                self.compact_rx_raw();
+                self.peer_closed = true;
+                return Ok(true);
+            }
+            0x09 => {
+                // RFC 6455 Ping frame: reply with masked Pong (0x0a) echoing payload (<= 125B)!
+                let mut ping_body = avail[payload_start..payload_start + len.min(125)].to_vec();
+                if masked && !ping_body.is_empty() {
+                    let mut key = [0u8; 4];
+                    key.copy_from_slice(&avail[hdr_len..hdr_len + 4]);
+                    let mut unmasked = vec![0u8; ping_body.len()];
+                    crate::swar_ws::swar_copy_and_mask(&ping_body, &mut unmasked, key);
+                    ping_body = unmasked;
+                }
+                if self.pending_pong.len() < 1024 {
+                    let pong_mask: [u8; 4] = rand::thread_rng().gen();
+                    ws_encode_masked_frame(0x0a, true, pong_mask, &ping_body, &mut self.pending_pong);
+                }
+                self.rx_raw_pos += frame_total;
+                self.compact_rx_raw();
+                return Ok(true);
+            }
+            0x0a => {
+                // Pong frame
+                self.rx_raw_pos += frame_total;
+                self.compact_rx_raw();
+                return Ok(true);
+            }
+            0x00 | 0x01 | 0x02 => {
+                // Continuation (0x00), Text (0x01), or Binary (0x02) data frame
+                if len > 0 {
+                    if masked {
+                        let mut key = [0u8; 4];
+                        key.copy_from_slice(&avail[hdr_len..hdr_len + 4]);
+                        let old_len = self.rx_decoded.len();
+                        self.rx_decoded.resize(old_len + len, 0);
+                        crate::swar_ws::swar_copy_and_mask(
+                            &avail[payload_start..payload_start + len],
+                            &mut self.rx_decoded[old_len..old_len + len],
+                            key,
+                        );
+                    } else {
+                        self.rx_decoded
+                            .extend_from_slice(&avail[payload_start..payload_start + len]);
+                    }
+                }
+                self.rx_raw_pos += frame_total;
+                self.compact_rx_raw();
+                return Ok(true);
+            }
+            _ => {
+                self.rx_raw_pos += frame_total;
+                self.compact_rx_raw();
+                return Ok(true);
+            }
         }
-        if opcode == 0x09 || opcode == 0x0a {
-            // Ping/Pong control frame: consume without polluting application payload
-            self.rx_raw.drain(..payload_start + len);
-            return Ok(true);
-        }
-        if masked {
-            let mut key = [0u8; 4];
-            key.copy_from_slice(&self.rx_raw[hdr_len..hdr_len + 4]);
-            let old_len = self.rx_decoded.len();
-            self.rx_decoded.resize(old_len + len, 0);
-            crate::swar_ws::swar_copy_and_mask(
-                &self.rx_raw[payload_start..payload_start + len],
-                &mut self.rx_decoded[old_len..old_len + len],
-                key,
-            );
-        } else {
-            self.rx_decoded.extend_from_slice(&self.rx_raw[payload_start..payload_start + len]);
-        }
-        self.rx_raw.drain(..payload_start + len);
-        Ok(true)
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for SwarWebSocketStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SwarWebSocketStream<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         loop {
+            if !self.pending_pong.is_empty() && self.tx_cursor == self.tx_framed.len() {
+                let s = &mut *self;
+                if let Poll::Ready(Ok(n)) = Pin::new(&mut s.inner).poll_write(cx, &s.pending_pong) {
+                    if n > 0 {
+                        s.pending_pong.drain(..n);
+                        let _ = Pin::new(&mut s.inner).poll_flush(cx);
+                    }
+                }
+            }
             if self.rx_cursor < self.rx_decoded.len() {
                 let avail = &self.rx_decoded[self.rx_cursor..];
                 let to_copy = avail.len().min(buf.remaining());
@@ -400,15 +561,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for SwarWebSocketStream<S> {
                 }
                 return Poll::Ready(Ok(()));
             }
+            if self.peer_closed {
+                return Poll::Ready(Ok(()));
+            }
             if self.try_decode_frame()? {
                 continue;
             }
-            let mut tmp = [0u8; 8192];
+            let mut tmp = [0u8; 32768];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut self.inner).poll_read(cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
+                        self.peer_closed = true;
                         return Poll::Ready(Ok(()));
                     }
                     self.rx_raw.extend_from_slice(filled);
@@ -435,11 +600,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SwarWebSocketStream<S> {
             self.tx_framed.clear();
             self.tx_cursor = 0;
         }
-        let chunk_len = src.len().min(32 * 1024);
+        if !self.pending_pong.is_empty() {
+            let pong = std::mem::take(&mut self.pending_pong);
+            self.tx_framed.extend_from_slice(&pong);
+        }
+        if src.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let chunk_len = src.len().min(64 * 1024);
         let mask_key: [u8; 4] = rand::thread_rng().gen();
-        let mut frame = Vec::with_capacity(14 + chunk_len);
-        ws_encode_masked_frame(0x02, true, mask_key, &src[..chunk_len], &mut frame);
-        self.tx_framed = frame;
+        ws_encode_masked_frame(0x02, true, mask_key, &src[..chunk_len], &mut self.tx_framed);
         self.tx_cursor = 0;
         while self.tx_cursor < self.tx_framed.len() {
             let s = &mut *self;
@@ -458,6 +628,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SwarWebSocketStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.pending_pong.is_empty() && self.tx_cursor == self.tx_framed.len() {
+            let pong = std::mem::take(&mut self.pending_pong);
+            self.tx_framed = pong;
+            self.tx_cursor = 0;
+        }
         while self.tx_cursor < self.tx_framed.len() {
             let s = &mut *self;
             match Pin::new(&mut s.inner).poll_write(cx, &s.tx_framed[s.tx_cursor..]) {
@@ -478,7 +653,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SwarWebSocketStream<S> {
 }
 
 // ============================================================================
-// HTTP/2 Bidirectional Stream Carrier & gRPC `GunService/Tun` Protobuf Carrier
+// HTTP/2 Bidirectional Stream Carrier & Pooled gRPC `GunService/Tun` Carrier
 // ============================================================================
 pub struct H2DataStream {
     send: h2::SendStream<Bytes>,
@@ -515,7 +690,7 @@ impl AsyncRead for H2DataStream {
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Some(Err(e))) => Poll::Ready(Err(io::Error::new(io::ErrorKind::Other, e.to_string()))),
-            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(None) => Poll::Ready(Ok(()),),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -562,6 +737,100 @@ fn format_authority_host(host: &str) -> String {
     }
 }
 
+async fn get_or_dial_pooled_h2_client(
+    server_sa: SocketAddr,
+    sni_host: &str,
+    skip_verify: bool,
+    fwmark: Option<u32>,
+) -> io::Result<h2::client::SendRequest<Bytes>> {
+    let key: CarrierH2Key = (server_sa, sni_host.to_string(), skip_verify);
+    let pool = CARRIER_H2_POOL.get_or_init(|| AsyncMutex::new(HashMap::new()));
+    let cached = { pool.lock().await.get(&key).cloned() };
+    if let Some(cli) = cached {
+        if let Ok(ready_cli) = cli.ready().await {
+            return Ok(ready_cli);
+        }
+        pool.lock().await.remove(&key);
+    }
+
+    let tcp = dial_protected_tcp(server_sa, fwmark).await?;
+    let tls = build_tls_connector(skip_verify, vec![b"h2".to_vec()]);
+    let sni = parse_tls_server_name(sni_host)?;
+    let tls_s = tls.connect(sni, tcp).await?;
+
+    let (client, h2_conn) = h2::client::Builder::new()
+        .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(32 * 1024 * 1024)
+        .max_frame_size(256 * 1024)
+        .max_send_buffer_size(2 * 1024 * 1024)
+        .handshake(Box::new(tls_s) as BoxedByteStream)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Pooled H2 handshake failed: {e}")))?;
+
+    let key_cleanup = key.clone();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+        if let Some(p) = CARRIER_H2_POOL.get() {
+            p.lock().await.remove(&key_cleanup);
+        }
+    });
+    let client = client
+        .ready()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+    {
+        let mut g = pool.lock().await;
+        if g.len() >= 48 {
+            g.clear();
+        }
+        g.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
+pub async fn dial_pooled_h2_tls_carrier(
+    server_sa: SocketAddr,
+    sni_host: &str,
+    path: &str,
+    skip_verify: bool,
+    fwmark: Option<u32>,
+) -> io::Result<BoxedByteStream> {
+    let mut client = get_or_dial_pooled_h2_client(server_sa, sni_host, skip_verify, fwmark).await?;
+    let auth = format_authority_host(sni_host);
+    let norm_path = if path.is_empty() {
+        "/".to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let uri = format!("https://{auth}{norm_path}");
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .version(http::Version::HTTP_2)
+        .body(())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let (resp_fut, send_stream) = client
+        .send_request(req, false)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let resp = resp_fut
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string()))?;
+    Ok(Box::new(H2DataStream::new(send_stream, resp.into_body())))
+}
+
+pub async fn dial_pooled_grpc_gun_tls_carrier(
+    server_sa: SocketAddr,
+    sni_host: &str,
+    path: &str,
+    skip_verify: bool,
+    fwmark: Option<u32>,
+) -> io::Result<BoxedByteStream> {
+    let mut client = get_or_dial_pooled_h2_client(server_sa, sni_host, skip_verify, fwmark).await?;
+    open_grpc_gun_on_h2_client(&mut client, sni_host, path)
+}
+
 pub async fn upgrade_h2_carrier(
     stream: BoxedByteStream,
     host: &str,
@@ -569,8 +838,9 @@ pub async fn upgrade_h2_carrier(
 ) -> io::Result<BoxedByteStream> {
     let (mut client, h2_conn) = h2::client::Builder::new()
         .initial_window_size(4 * 1024 * 1024)
-        .initial_connection_window_size(16 * 1024 * 1024)
-        .max_frame_size(64 * 1024)
+        .initial_connection_window_size(32 * 1024 * 1024)
+        .max_frame_size(256 * 1024)
+        .max_send_buffer_size(2 * 1024 * 1024)
         .handshake(stream)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("H2 handshake failed: {e}")))?;
@@ -629,7 +899,7 @@ pub fn encode_grpc_gun_hunk(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn try_decode_grpc_gun_hunk(rx_wire: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+pub fn try_decode_grpc_gun_hunk_slice(rx_wire: &[u8]) -> io::Result<Option<(&[u8], usize)>> {
     if rx_wire.len() < 5 {
         return Ok(None);
     }
@@ -641,15 +911,16 @@ pub fn try_decode_grpc_gun_hunk(rx_wire: &mut Vec<u8>) -> io::Result<Option<Vec<
     if frame_len > 4 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "gRPC Gun frame exceeds 4 MiB"));
     }
-    if rx_wire.len() < 5 + frame_len {
+    let total = 5 + frame_len;
+    if rx_wire.len() < total {
         return Ok(None);
     }
-    let body: Vec<u8> = rx_wire.drain(..5 + frame_len).skip(5).collect();
+    let body = &rx_wire[5..total];
     if body.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((&[], total)));
     }
     if body[0] != 0x0a {
-        return Ok(Some(body));
+        return Ok(Some((body, total)));
     }
     let mut pos = 1usize;
     let mut shift = 0u32;
@@ -667,7 +938,17 @@ pub fn try_decode_grpc_gun_hunk(rx_wire: &mut Vec<u8>) -> io::Result<Option<Vec<
         }
     }
     let end = (pos + plen).min(body.len());
-    Ok(Some(body[pos..end].to_vec()))
+    Ok(Some((&body[pos..end], total)))
+}
+
+pub fn try_decode_grpc_gun_hunk(rx_wire: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+    if let Some((slice, consumed)) = try_decode_grpc_gun_hunk_slice(rx_wire)? {
+        let out = slice.to_vec();
+        rx_wire.drain(..consumed);
+        Ok(Some(out))
+    } else {
+        Ok(None)
+    }
 }
 
 pub struct GrpcGunStream {
@@ -675,6 +956,7 @@ pub struct GrpcGunStream {
     resp_fut: Option<Pin<Box<h2::client::ResponseFuture>>>,
     recv: Option<h2::RecvStream>,
     rx_wire: Vec<u8>,
+    rx_wire_pos: usize,
     rx_plain: Vec<u8>,
     rx_pos: usize,
     eof: bool,
@@ -697,9 +979,27 @@ impl AsyncRead for GrpcGunStream {
             if self.eof {
                 return Poll::Ready(Ok(()));
             }
-            if let Some(chunk) = try_decode_grpc_gun_hunk(&mut self.rx_wire)? {
-                if !chunk.is_empty() {
-                    self.rx_plain.extend_from_slice(&chunk);
+            {
+                let this = &mut *self;
+                let mut decoded_any = false;
+                while let Some((slice, consumed)) = try_decode_grpc_gun_hunk_slice(&this.rx_wire[this.rx_wire_pos..])? {
+                    if !slice.is_empty() {
+                        this.rx_plain.extend_from_slice(slice);
+                        decoded_any = true;
+                    }
+                    this.rx_wire_pos += consumed;
+                }
+                if this.rx_wire_pos > 0 {
+                    if this.rx_wire_pos >= this.rx_wire.len() {
+                        this.rx_wire.clear();
+                        this.rx_wire_pos = 0;
+                    } else if this.rx_wire_pos >= 32768 {
+                        let p = this.rx_wire_pos;
+                        this.rx_wire.drain(..p);
+                        this.rx_wire_pos = 0;
+                    }
+                }
+                if decoded_any {
                     continue;
                 }
             }
@@ -755,7 +1055,7 @@ impl AsyncWrite for GrpcGunStream {
         if src.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = src.len().min(32 * 1024);
+        let take = src.len().min(64 * 1024);
         let framed = encode_grpc_gun_hunk(&src[..take]);
         self.send.reserve_capacity(framed.len());
         match self.send.poll_capacity(cx) {
@@ -781,25 +1081,11 @@ impl AsyncWrite for GrpcGunStream {
     }
 }
 
-/// Upgrades a TLS/REALITY connection into an Xray/sing-box-compatible gRPC `GunService/Tun` stream!
-/// Note: Unlike plain H2, gRPC servers often send response headers ONLY after receiving the first
-/// `Hunk` message (`VLESS`/`VMess`/`Trojan` header), so we MUST NOT block awaiting `resp_fut` before returning!
-pub async fn upgrade_grpc_gun_carrier(
-    stream: BoxedByteStream,
+fn open_grpc_gun_on_h2_client(
+    client: &mut h2::client::SendRequest<Bytes>,
     host: &str,
     path: &str,
 ) -> io::Result<BoxedByteStream> {
-    let (mut client, h2_conn) = h2::client::Builder::new()
-        .initial_window_size(4 * 1024 * 1024)
-        .initial_connection_window_size(16 * 1024 * 1024)
-        .max_frame_size(64 * 1024)
-        .handshake(stream)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("gRPC H2 handshake failed: {e}")))?;
-    tokio::spawn(async move {
-        let _ = h2_conn.await;
-    });
-
     let auth = format_authority_host(host);
     let clean_p = path.trim();
     let gun_path = if clean_p.is_empty() || clean_p == "/" {
@@ -832,11 +1118,31 @@ pub async fn upgrade_grpc_gun_carrier(
         send: send_stream,
         resp_fut: Some(Box::pin(resp_fut)),
         recv: None,
-        rx_wire: Vec::with_capacity(16384),
-        rx_plain: Vec::new(),
+        rx_wire: Vec::with_capacity(32768),
+        rx_wire_pos: 0,
+        rx_plain: Vec::with_capacity(32768),
         rx_pos: 0,
         eof: false,
     }))
+}
+
+pub async fn upgrade_grpc_gun_carrier(
+    stream: BoxedByteStream,
+    host: &str,
+    path: &str,
+) -> io::Result<BoxedByteStream> {
+    let (mut client, h2_conn) = h2::client::Builder::new()
+        .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(32 * 1024 * 1024)
+        .max_frame_size(256 * 1024)
+        .max_send_buffer_size(2 * 1024 * 1024)
+        .handshake(stream)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("gRPC H2 handshake failed: {e}")))?;
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+    open_grpc_gun_on_h2_client(&mut client, host, path)
 }
 
 // ============================================================================
@@ -856,9 +1162,6 @@ fn build_xhttp_padding_referer(host: &str, path: &str) -> String {
     s
 }
 
-/// Upgrades an already-established TLS 1.3 or REALITY stream into an Xray-core `XHTTP` (`XMUX` HTTP/2)
-/// split carrier: 1 streaming `GET /{root}/{session_id}` downlink + sequenced `POST /{root}/{session_id}/{seq}`
-/// uplinks multiplexed over the SAME HTTP/2 connection with `Referer: ...?x_padding=XXX...` anti-DPI header padding!
 pub async fn upgrade_xhttp_h2_xmux_carrier(
     stream: BoxedByteStream,
     host: &str,
@@ -866,8 +1169,8 @@ pub async fn upgrade_xhttp_h2_xmux_carrier(
 ) -> io::Result<BoxedByteStream> {
     let (mut client, h2_conn) = h2::client::Builder::new()
         .initial_window_size(4 * 1024 * 1024)
-        .initial_connection_window_size(16 * 1024 * 1024)
-        .max_frame_size(64 * 1024)
+        .initial_connection_window_size(32 * 1024 * 1024)
+        .max_frame_size(256 * 1024)
         .handshake(stream)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("XHTTP H2 XMUX handshake failed: {e}")))?;
@@ -1112,7 +1415,6 @@ pub async fn dial_xhttp_split_carrier(
                 keepalive_conn = None;
                 continue;
             }
-            // Drain HTTP 200 response headers so keep-alive socket stays clean without TCP RST!
             let mut rhdr = Vec::with_capacity(128);
             let mut rb = [0u8; 1];
             let mut ok_resp = true;
@@ -1203,7 +1505,7 @@ impl AsyncRead for XhttpSplitStream {
             if self.try_decode_chunked()? && !self.plain_rx.is_empty() {
                 continue;
             }
-            let mut tmp = [0u8; 8192];
+            let mut tmp = [0u8; 32768];
             let mut rbuf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut self.down).poll_read(cx, &mut rbuf) {
                 Poll::Ready(Ok(())) => {
@@ -1243,64 +1545,334 @@ impl AsyncWrite for XhttpSplitStream {
 }
 
 // ============================================================================
-// mKCP UDP ARQ Segment Carrier (Bounded Channels & Zero Task/Socket Leak on Drop!)
+// Standard KCP ARQ Protocol Stack (`skywind3000/kcp` wire-compatible)
 // ============================================================================
-pub async fn dial_mkcp_carrier(server_sa: SocketAddr, fwmark: Option<u32>) -> io::Result<BoxedByteStream> {
-    let udp = Arc::new(dial_protected_udp(server_sa.is_ipv6(), fwmark)?);
-    udp.connect(server_sa).await?;
-    let conv: u32 = rand::thread_rng().gen();
-    let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(256);
-    let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(256);
-    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+const IKCP_CMD_PUSH: u8 = 81;
+const IKCP_CMD_ACK: u8 = 82;
+const IKCP_CMD_WASK: u8 = 83;
+const IKCP_CMD_WINS: u8 = 84;
+const IKCP_OVERHEAD: usize = 24;
+const IKCP_MSS: usize = 1350;
+const IKCP_WND_SND: u32 = 256;
+const IKCP_WND_RCV: u16 = 256;
+const IKCP_RTO_MIN: u32 = 30;
+const IKCP_RTO_DEF: u32 = 200;
+const IKCP_RTO_MAX: u32 = 60_000;
 
-    let udp_rx = udp.clone();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        loop {
-            tokio::select! {
-                _ = close_rx.changed() => break,
-                res = udp_rx.recv(&mut buf) => {
-                    let Ok(n) = res else { break };
-                    if n >= 24 {
-                        let cmd = buf[4];
-                        let ts = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                        let sn = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-                        let seg_len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
-                        if cmd == 81 && 24 + seg_len <= n {
-                            let mut ack = [0u8; 24];
-                            ack[0..4].copy_from_slice(&conv.to_le_bytes());
-                            ack[4] = 82;
-                            ack[6..8].copy_from_slice(&128u16.to_le_bytes());
-                            ack[8..12].copy_from_slice(&ts.to_le_bytes());
-                            ack[12..16].copy_from_slice(&sn.to_le_bytes());
-                            ack[16..20].copy_from_slice(&(sn.wrapping_add(1)).to_le_bytes());
-                            let _ = udp_rx.send(&ack).await;
-                            if tx_in.send(buf[24..24 + seg_len].to_vec()).await.is_err() {
-                                break;
+struct KcpTxSeg {
+    sn: u32,
+    frg: u8,
+    ts: u32,
+    resend_ts: u32,
+    rto: u32,
+    fastack: u32,
+    xmit: u32,
+    data: Vec<u8>,
+}
+
+struct KcpArqState {
+    conv: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    rmt_wnd: u32,
+    rx_srtt: i32,
+    rx_rttval: i32,
+    rx_rto: u32,
+    snd_queue: VecDeque<Vec<u8>>,
+    snd_buf: VecDeque<KcpTxSeg>,
+    rcv_buf: BTreeMap<u32, (u8, Vec<u8>)>,
+    ack_list: Vec<(u32, u32)>,
+    probe_wins_reply: bool,
+}
+
+impl KcpArqState {
+    fn new(conv: u32) -> Self {
+        Self {
+            conv,
+            snd_una: 0,
+            snd_nxt: 0,
+            rcv_nxt: 0,
+            rmt_wnd: IKCP_WND_RCV as u32,
+            rx_srtt: 0,
+            rx_rttval: 0,
+            rx_rto: IKCP_RTO_DEF,
+            snd_queue: VecDeque::new(),
+            snd_buf: VecDeque::new(),
+            rcv_buf: BTreeMap::new(),
+            ack_list: Vec::new(),
+            probe_wins_reply: false,
+        }
+    }
+
+    fn wnd_unused(&self) -> u16 {
+        let used = self.rcv_buf.len() as u16;
+        IKCP_WND_RCV.saturating_sub(used)
+    }
+
+    fn update_ack_rtt(&mut self, rtt: i32) {
+        if rtt < 0 {
+            return;
+        }
+        if self.rx_srtt == 0 {
+            self.rx_srtt = rtt;
+            self.rx_rttval = rtt / 2;
+        } else {
+            let delta = (rtt - self.rx_srtt).abs();
+            self.rx_rttval = (3 * self.rx_rttval + delta) / 4;
+            self.rx_srtt = ((7 * self.rx_srtt + rtt) / 8).max(1);
+        }
+        let rto = self.rx_srtt + (4 * self.rx_rttval).max(10);
+        self.rx_rto = (rto as u32).clamp(IKCP_RTO_MIN, IKCP_RTO_MAX);
+    }
+
+    fn shrink_snd_una(&mut self) {
+        self.snd_una = self.snd_buf.front().map(|s| s.sn).unwrap_or(self.snd_nxt);
+    }
+
+    fn enqueue_send(&mut self, payload: &[u8]) {
+        for chunk in payload.chunks(IKCP_MSS) {
+            self.snd_queue.push_back(chunk.to_vec());
+        }
+    }
+
+    /// Parses a compound UDP datagram containing one or more 24-byte KCP headers + segments.
+    fn input_udp_datagram(&mut self, mut wire: &[u8], now_ms: u32, delivered: &mut Vec<Vec<u8>>) {
+        let mut max_ack: Option<u32> = None;
+        while wire.len() >= IKCP_OVERHEAD {
+            let conv = u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]);
+            let cmd = wire[4];
+            let frg = wire[5];
+            let wnd = u16::from_le_bytes([wire[6], wire[7]]);
+            let ts = u32::from_le_bytes([wire[8], wire[9], wire[10], wire[11]]);
+            let sn = u32::from_le_bytes([wire[12], wire[13], wire[14], wire[15]]);
+            let una = u32::from_le_bytes([wire[16], wire[17], wire[18], wire[19]]);
+            let seg_len = u32::from_le_bytes([wire[20], wire[21], wire[22], wire[23]]) as usize;
+
+            if wire.len() < IKCP_OVERHEAD + seg_len {
+                break;
+            }
+            let seg_data = &wire[IKCP_OVERHEAD..IKCP_OVERHEAD + seg_len];
+            wire = &wire[IKCP_OVERHEAD + seg_len..];
+
+            if conv != self.conv {
+                continue;
+            }
+            self.rmt_wnd = (wnd as u32).max(1);
+
+            // Retire all segments `< una`
+            while let Some(front) = self.snd_buf.front() {
+                if (una.wrapping_sub(front.sn) as i32) > 0 {
+                    self.snd_buf.pop_front();
+                } else {
+                    break;
+                }
+            }
+            self.shrink_snd_una();
+
+            match cmd {
+                IKCP_CMD_ACK => {
+                    let rtt = now_ms.wrapping_sub(ts) as i32;
+                    if rtt >= 0 {
+                        self.update_ack_rtt(rtt);
+                    }
+                    if let Some(pos) = self.snd_buf.iter().position(|s| s.sn == sn) {
+                        self.snd_buf.remove(pos);
+                        self.shrink_snd_una();
+                    }
+                    max_ack = Some(match max_ack {
+                        Some(m) if (sn.wrapping_sub(m) as i32) <= 0 => m,
+                        _ => sn,
+                    });
+                }
+                IKCP_CMD_PUSH => {
+                    if (sn.wrapping_sub(self.rcv_nxt.wrapping_add(IKCP_WND_RCV as u32)) as i32) < 0 {
+                        self.ack_list.push((sn, ts));
+                        if (sn.wrapping_sub(self.rcv_nxt) as i32) >= 0 {
+                            self.rcv_buf
+                                .entry(sn)
+                                .or_insert_with(|| (frg, seg_data.to_vec()));
+                            while let Some((_seg_frg, seg_bytes)) = self.rcv_buf.remove(&self.rcv_nxt) {
+                                self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                                if !seg_bytes.is_empty() {
+                                    delivered.push(seg_bytes);
+                                }
                             }
                         }
                     }
                 }
+                IKCP_CMD_WASK => {
+                    self.probe_wins_reply = true;
+                }
+                IKCP_CMD_WINS => {}
+                _ => break,
             }
         }
-    });
+
+        if let Some(mack) = max_ack {
+            for seg in &mut self.snd_buf {
+                if (mack.wrapping_sub(seg.sn) as i32) > 0 {
+                    seg.fastack = seg.fastack.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn flush_outbound(&mut self, now_ms: u32, out_datagrams: &mut Vec<Vec<u8>>) -> bool {
+        let mut cur_pkt = Vec::with_capacity(1400);
+        let wnd_unused = self.wnd_unused();
+
+        let push_hdr = |buf: &mut Vec<u8>, conv: u32, cmd: u8, frg: u8, wnd: u16, ts: u32, sn: u32, una: u32, len: u32| {
+            buf.extend_from_slice(&conv.to_le_bytes());
+            buf.push(cmd);
+            buf.push(frg);
+            buf.extend_from_slice(&wnd.to_le_bytes());
+            buf.extend_from_slice(&ts.to_le_bytes());
+            buf.extend_from_slice(&sn.to_le_bytes());
+            buf.extend_from_slice(&una.to_le_bytes());
+            buf.extend_from_slice(&len.to_le_bytes());
+        };
+
+        // 1. Flush queued ACKs
+        for &(sn, ts) in &self.ack_list {
+            if cur_pkt.len() + IKCP_OVERHEAD > 1400 {
+                out_datagrams.push(std::mem::replace(&mut cur_pkt, Vec::with_capacity(1400)));
+            }
+            push_hdr(&mut cur_pkt, self.conv, IKCP_CMD_ACK, 0, wnd_unused, ts, sn, self.rcv_nxt, 0);
+        }
+        self.ack_list.clear();
+
+        // 2. Reply to remote window probe if requested
+        if self.probe_wins_reply {
+            self.probe_wins_reply = false;
+            if cur_pkt.len() + IKCP_OVERHEAD > 1400 {
+                out_datagrams.push(std::mem::replace(&mut cur_pkt, Vec::with_capacity(1400)));
+            }
+            push_hdr(&mut cur_pkt, self.conv, IKCP_CMD_WINS, 0, wnd_unused, 0, 0, self.rcv_nxt, 0);
+        }
+
+        // 3. Move queued application chunks into `snd_buf` within sliding window
+        let cwnd = IKCP_WND_SND.min(self.rmt_wnd);
+        while (self.snd_nxt.wrapping_sub(self.snd_una) as u32) < cwnd {
+            let Some(data) = self.snd_queue.pop_front() else { break };
+            let sn = self.snd_nxt;
+            self.snd_nxt = self.snd_nxt.wrapping_add(1);
+            self.snd_buf.push_back(KcpTxSeg {
+                sn,
+                frg: 0,
+                ts: now_ms,
+                resend_ts: now_ms,
+                rto: self.rx_rto,
+                fastack: 0,
+                xmit: 0,
+                data,
+            });
+        }
+
+        // 4. Transmit new segments + RTO / Fast-Retransmit segments
+        for seg in &mut self.snd_buf {
+            let mut need_send = false;
+            if seg.xmit == 0 {
+                need_send = true;
+                seg.xmit = 1;
+                seg.rto = self.rx_rto;
+                seg.resend_ts = now_ms.wrapping_add(seg.rto);
+            } else if (now_ms.wrapping_sub(seg.resend_ts) as i32) >= 0 {
+                need_send = true;
+                seg.xmit += 1;
+                seg.rto = (seg.rto + (seg.rto / 2).max(IKCP_RTO_MIN)).min(IKCP_RTO_MAX);
+                seg.resend_ts = now_ms.wrapping_add(seg.rto);
+            } else if seg.fastack >= 2 {
+                need_send = true;
+                seg.xmit += 1;
+                seg.fastack = 0;
+                seg.resend_ts = now_ms.wrapping_add(seg.rto);
+            }
+            if seg.xmit > 20 {
+                return false; // Dead link
+            }
+            if need_send {
+                seg.ts = now_ms;
+                let need_bytes = IKCP_OVERHEAD + seg.data.len();
+                if !cur_pkt.is_empty() && cur_pkt.len() + need_bytes > 1400 {
+                    out_datagrams.push(std::mem::replace(&mut cur_pkt, Vec::with_capacity(1400)));
+                }
+                push_hdr(
+                    &mut cur_pkt,
+                    self.conv,
+                    IKCP_CMD_PUSH,
+                    seg.frg,
+                    wnd_unused,
+                    seg.ts,
+                    seg.sn,
+                    self.rcv_nxt,
+                    seg.data.len() as u32,
+                );
+                cur_pkt.extend_from_slice(&seg.data);
+            }
+        }
+
+        if !cur_pkt.is_empty() {
+            out_datagrams.push(cur_pkt);
+        }
+        true
+    }
+}
+
+pub async fn dial_mkcp_carrier(server_sa: SocketAddr, fwmark: Option<u32>) -> io::Result<BoxedByteStream> {
+    let udp = Arc::new(dial_protected_udp(server_sa.is_ipv6(), fwmark)?);
+    udp.connect(server_sa).await?;
+    let conv: u32 = rand::thread_rng().gen::<u32>().max(1);
+    let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(256);
+    let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(256);
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
 
     tokio::spawn(async move {
-        let mut sn = 0u32;
-        while let Some(data) = rx_out.recv().await {
-            for chunk in data.chunks(1350) {
-                let ts = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() & 0xffff_ffff) as u32;
-                let mut pkt = Vec::with_capacity(24 + chunk.len());
-                pkt.extend_from_slice(&conv.to_le_bytes());
-                pkt.push(81);
-                pkt.push(0);
-                pkt.extend_from_slice(&128u16.to_le_bytes());
-                pkt.extend_from_slice(&ts.to_le_bytes());
-                pkt.extend_from_slice(&sn.to_le_bytes());
-                pkt.extend_from_slice(&0u32.to_le_bytes());
-                pkt.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-                pkt.extend_from_slice(chunk);
-                sn = sn.wrapping_add(1);
+        let boot = Instant::now();
+        let mut kcp = KcpArqState::new(conv);
+        let mut ubuf = [0u8; 4096];
+        let mut delivered = Vec::new();
+        let mut out_pkts = Vec::new();
+
+        loop {
+            let has_inflight = !kcp.snd_buf.is_empty() || !kcp.snd_queue.is_empty() || !kcp.ack_list.is_empty();
+            let tick_dur = if has_inflight {
+                Duration::from_millis(15)
+            } else {
+                Duration::from_millis(200)
+            };
+
+            tokio::select! {
+                _ = close_rx.changed() => break,
+                recv_res = udp.recv(&mut ubuf) => {
+                    let Ok(n) = recv_res else { break };
+                    let now_ms = (boot.elapsed().as_millis() & 0xffff_ffff) as u32;
+                    kcp.input_udp_datagram(&ubuf[..n], now_ms, &mut delivered);
+                    while let Ok(more_n) = udp.try_recv(&mut ubuf) {
+                        if more_n == 0 { break; }
+                        kcp.input_udp_datagram(&ubuf[..more_n], now_ms, &mut delivered);
+                    }
+                    for chunk in delivered.drain(..) {
+                        if tx_in.send(chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                maybe_out = rx_out.recv() => {
+                    let Some(data) = maybe_out else { break };
+                    kcp.enqueue_send(&data);
+                    while let Ok(more) = rx_out.try_recv() {
+                        kcp.enqueue_send(&more);
+                    }
+                }
+                _ = tokio::time::sleep(tick_dur) => {}
+            }
+
+            let now_ms = (boot.elapsed().as_millis() & 0xffff_ffff) as u32;
+            if !kcp.flush_outbound(now_ms, &mut out_pkts) {
+                break;
+            }
+            for pkt in out_pkts.drain(..) {
                 if udp.send(&pkt).await.is_err() {
                     return;
                 }
@@ -1355,13 +1927,16 @@ impl AsyncRead for MkcpStream {
 }
 
 impl AsyncWrite for MkcpStream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, src: &[u8]) -> Poll<io::Result<usize>> {
         if src.is_empty() {
             return Poll::Ready(Ok(0));
         }
         match self.tx.try_send(src.to_vec()) {
             Ok(()) => Poll::Ready(Ok(src.len())),
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "mKCP closed")))
             }
@@ -1375,5 +1950,56 @@ impl AsyncWrite for MkcpStream {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let _ = self._close_tx.send(true);
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_standard_kcp_arq_out_of_order_reassembly_and_retransmit() {
+        let mut sender = KcpArqState::new(0x1234_5678);
+        let mut receiver = KcpArqState::new(0x1234_5678);
+        sender.enqueue_send(&vec![0xaa; 3000]); // 3 segments (1350 + 1350 + 300)
+
+        let mut pkts = Vec::new();
+        assert!(sender.flush_outbound(100, &mut pkts));
+        assert!(!pkts.is_empty());
+
+        // Simulate packet loss on first datagram, then RTO retransmission at t = 350ms
+        let mut retry_pkts = Vec::new();
+        assert!(sender.flush_outbound(350, &mut retry_pkts));
+        assert!(!retry_pkts.is_empty());
+
+        let mut delivered = Vec::new();
+        for p in retry_pkts.iter().rev() {
+            receiver.input_udp_datagram(p, 360, &mut delivered);
+        }
+        let total: usize = delivered.iter().map(|c| c.len()).sum();
+        assert_eq!(total, 3000);
+    }
+
+    #[tokio::test]
+    async fn test_websocket_rfc6455_ping_pong_and_close_eof() {
+        let (c_io, mut s_io) = tokio::io::duplex(65536);
+        let mut ws = SwarWebSocketStream::new(c_io);
+
+        let srv = tokio::spawn(async move {
+            // Server sends unmasked Ping ("hb") + unmasked Binary ("OK") + unmasked Close (0x88, 0x00)
+            s_io.write_all(&[0x89, 0x02, b'h', b'b', 0x82, 0x02, b'O', b'K', 0x88, 0x00])
+                .await
+                .unwrap();
+            let mut pong_hdr = [0u8; 8];
+            s_io.read_exact(&mut pong_hdr).await.unwrap();
+            assert_eq!(pong_hdr[0], 0x8a); // FIN + Pong opcode
+            assert_eq!(pong_hdr[1] & 0x80, 0x80); // Client Pong MUST be masked per RFC 6455 §5.1
+            assert_eq!(pong_hdr[1] & 0x7f, 2);
+        });
+
+        let mut out = Vec::new();
+        ws.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"OK");
+        srv.await.unwrap();
     }
 }

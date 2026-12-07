@@ -1,17 +1,17 @@
-name: Build & Release Hajimi Desktop (Win + Linux Priority)
+name: Build & Release Hajimi Desktop (macOS Default on GitHub)
 
 on:
   push:
     branches: ["main"]
   workflow_dispatch:
     inputs:
-      include_arm64:
-        description: "Also build Windows ARM64 & Linux ARM64"
+      include_macos:
+        description: "Build macOS 14+ Universal / arm64 / Intel .dmg"
         required: false
         default: true
         type: boolean
-      include_macos:
-        description: "Also build macOS 14+ Universal .dmg (10x Actions minutes)"
+      include_win_linux:
+        description: "Also build Windows & Linux x64/ARM64 on GitHub"
         required: false
         default: false
         type: boolean
@@ -31,6 +31,7 @@ permissions:
 jobs:
   build-linux-x64:
     name: Build linux-x64
+    if: github.event.inputs.include_win_linux == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -111,7 +112,7 @@ jobs:
 
   build-windows-x64:
     name: Build windows-x64
-    needs: [build-linux-x64]
+    if: github.event.inputs.include_win_linux == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -326,8 +327,7 @@ jobs:
 
   build-macos-14-plus:
     name: Build macOS 14+
-    needs: [build-linux-x64]
-    if: github.event.inputs.include_macos == 'true'
+    if: github.event_name == 'push' || github.event.inputs.include_macos != 'false'
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -418,10 +418,11 @@ jobs:
     needs: [build-linux-x64, build-windows-x64, build-arm64, build-macos-14-plus]
     if: >-
       always() &&
-      needs.build-linux-x64.result == 'success' &&
-      needs.build-windows-x64.result == 'success' &&
-      (needs.build-arm64.result == 'success' || needs.build-arm64.result == 'skipped') &&
-      (needs.build-macos-14-plus.result == 'success' || needs.build-macos-14-plus.result == 'skipped') &&
+      (needs.build-macos-14-plus.result == 'success' || needs.build-linux-x64.result == 'success' || needs.build-windows-x64.result == 'success') &&
+      needs.build-macos-14-plus.result != 'failure' &&
+      needs.build-linux-x64.result != 'failure' &&
+      needs.build-windows-x64.result != 'failure' &&
+      needs.build-arm64.result != 'failure' &&
       github.event.inputs.publish_release != 'false'
     runs-on: ubuntu-24.04
     steps:
@@ -436,6 +437,6 @@ jobs:
         with:
           tag_name: v0.9.4
           target_commitish: ${{ github.sha }}
-          name: "Hajimi Desktop v0.9.4 — Windows & Linux Multi-Arch Release"
+          name: "Hajimi Desktop v0.9.4 Release"
           generate_release_notes: true
           files: dist-all/*

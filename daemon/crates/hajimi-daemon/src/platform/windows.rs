@@ -364,11 +364,38 @@ impl PlatformPrivilegeController for WindowsScmServiceController {
                 &format!("name={ifname}"), "static", dns_hijack_ip, "validate=no",
             ])
             .status();
+        let _ = Command::new("netsh.exe")
+            .args(["interface", "ipv4", "set", "interface", ifname, "metric=1", "store=active"])
+            .status();
         for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
             let _ = Command::new("netsh.exe")
                 .args([
                     "interface", "ipv4", "add", "route",
-                    prefix, ifname, "198.18.0.1", "metric=2", "store=active",
+                    prefix, ifname, "198.18.0.1", "metric=1", "store=active",
+                ])
+                .status();
+        }
+        let _ = Command::new("netsh.exe")
+            .args([
+                "interface", "ipv6", "set", "address",
+                &format!("interface={ifname}"), "address=fd00:1a71::1/126", "store=active",
+            ])
+            .status();
+        let _ = Command::new("netsh.exe")
+            .args(["interface", "ipv6", "set", "interface", ifname, "metric=1", "store=active"])
+            .status();
+        let _ = Command::new("netsh.exe")
+            .args([
+                "interface", "ipv6", "set", "dnsservers",
+                &format!("name={ifname}"), "source=static",
+                "address=fd00:1a71::2", "register=none", "validate=no",
+            ])
+            .status();
+        for prefix6 in ["::/1", "8000::/1"] {
+            let _ = Command::new("netsh.exe")
+                .args([
+                    "interface", "ipv6", "add", "route",
+                    prefix6, ifname, "fd00:1a71::1", "metric=1", "store=active",
                 ])
                 .status();
         }
@@ -386,6 +413,11 @@ impl PlatformPrivilegeController for WindowsScmServiceController {
             for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
                 let _ = Command::new("netsh.exe")
                     .args(["interface", "ipv4", "delete", "route", prefix, &ifname, "store=active"])
+                    .status();
+            }
+            for prefix6 in ["::/1", "8000::/1"] {
+                let _ = Command::new("netsh.exe")
+                    .args(["interface", "ipv6", "delete", "route", prefix6, &ifname, "store=active"])
                     .status();
             }
         }

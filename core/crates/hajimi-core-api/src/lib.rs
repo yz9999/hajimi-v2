@@ -26,7 +26,7 @@ use hajimi_routing::process_matcher::resolve_local_socket_owner;
 use hajimi_protocol::AsyncUdpSession;
 use hajimi_routing::{CompiledRouter, RuleKind, RuleSetCompiled};
 use parking_lot::{Mutex, RwLock};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -66,6 +66,25 @@ pub struct DnsSettingsView {
     pub dns_servers: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderedPolicyGroup {
+    pub name: String,
+    pub group_type: String,
+    pub selected: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchedSubscriptionResult {
+    pub raw_content: String,
+    pub proxy_count: usize,
+    pub rule_count: usize,
+    pub format_label: String,
+    pub suggested_filename: String,
+    pub user_agent: String,
+    pub via_proxy: Option<String>,
+}
+
 pub fn is_lan_or_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -89,7 +108,203 @@ pub fn is_lan_or_private_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub fn is_lan_or_private_target(target: &ProxyTargetAddr) -> bool {
+pub fn is_known_dns_leak_endpoint(target: &ProxyTargetAddr) -> bool {
+    let p = target.port();
+    if p == 53 || p == 853 {
+        return true;
+    }
+    if p == 443 {
+        match target {
+            ProxyTargetAddr::Domain(d, _) => {
+                let dl = d.trim_end_matches('.').to_ascii_lowercase();
+                if matches!(
+                    dl.as_str(),
+                    "dns.alidns.com"
+                        | "alidns.com"
+                        | "doh.pub"
+                        | "dot.pub"
+                        | "dns.pub"
+                        | "sm2.doh.pub"
+                        | "doh.360.cn"
+                        | "dot.360.cn"
+                ) {
+                    return true;
+                }
+            }
+            ProxyTargetAddr::Ip(sa) => {
+                if let IpAddr::V4(v4) = sa.ip() {
+                    let o = v4.octets();
+                    if matches!(
+                        o,
+                        [223, 5, 5, 5]
+                            | [223, 6, 6, 6]
+                            | [119, 29, 29, 29]
+                            | [119, 28, 28, 28]
+                            | [1, 12, 12, 12]
+                            | [120, 53, 53, 53]
+                            | [114, 114, 114, 114]
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn build_servfail_dns_reply(query_wire: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(query_wire.len().max(12));
+    if query_wire.len() >= 12 {
+        out.extend_from_slice(&query_wire[0..2]); // TxID
+        out.extend_from_slice(&0x8182u16.to_be_bytes()); // QR=1, RD=1, RA=1, RCODE=2 (SERVFAIL)
+        out.extend_from_slice(&query_wire[4..6]); // QDCOUNT
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/AR = 0
+        out.extend_from_slice(&query_wire[12..]);
+    } else {
+        out.extend_from_slice(&[0, 0, 0x81, 0x82, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    out
+}
+
+struct ZeroLockCopyDir {
+    buf: Box<[u8]>,
+    pos: usize,
+    cap: usize,
+    read_done: bool,
+    amt_dirty: bool,
+    shutting_down: bool,
+}
+
+impl ZeroLockCopyDir {
+    fn new(buf_size: usize) -> Self {
+        Self {
+            buf: vec![0u8; buf_size].into_boxed_slice(),
+            pos: 0,
+            cap: 0,
+            read_done: false,
+            amt_dirty: false,
+            shutting_down: false,
+        }
+    }
+
+    fn poll_transfer<R, W>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        mut reader: std::pin::Pin<&mut R>,
+        mut writer: std::pin::Pin<&mut W>,
+        flow_ctr: &AtomicU64,
+        global_ctr: &AtomicU64,
+    ) -> std::task::Poll<std::io::Result<()>>
+    where
+        R: tokio::io::AsyncRead + ?Sized,
+        W: tokio::io::AsyncWrite + ?Sized,
+    {
+        use std::task::Poll;
+        loop {
+            if self.pos == self.cap && !self.read_done {
+                let mut rbuf = tokio::io::ReadBuf::new(&mut self.buf);
+                match reader.as_mut().poll_read(cx, &mut rbuf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = rbuf.filled().len();
+                        if n == 0 {
+                            self.read_done = true;
+                        } else {
+                            self.pos = 0;
+                            self.cap = n;
+                        }
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {
+                        if self.amt_dirty {
+                            match writer.as_mut().poll_flush(cx) {
+                                Poll::Ready(Ok(())) => self.amt_dirty = false,
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Pending => {}
+                            }
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            while self.pos < self.cap {
+                match writer.as_mut().poll_write(cx, &self.buf[self.pos..self.cap]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "zero-length relay write",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.pos += n;
+                        self.amt_dirty = true;
+                        flow_ctr.fetch_add(n as u64, Ordering::Relaxed);
+                        global_ctr.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+
+            if self.pos == self.cap && self.read_done {
+                if self.amt_dirty {
+                    match writer.as_mut().poll_flush(cx) {
+                        Poll::Ready(Ok(())) => self.amt_dirty = false,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                if !self.shutting_down {
+                    self.shutting_down = true;
+                }
+                return writer.as_mut().poll_shutdown(cx);
+            }
+        }
+    }
+}
+
+async fn relay_bidirectional_zero_lock(
+    client: &mut BoxedByteStream,
+    remote: &mut BoxedByteStream,
+    up_ctr: &AtomicU64,
+    down_ctr: &AtomicU64,
+    global_up: &AtomicU64,
+    global_down: &AtomicU64,
+) {
+    let mut c_to_r = ZeroLockCopyDir::new(128 * 1024);
+    let mut r_to_c = ZeroLockCopyDir::new(128 * 1024);
+    let mut up_done = false;
+    let mut down_done = false;
+
+    let _ = std::future::poll_fn(|cx| {
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        if !up_done {
+            match c_to_r.poll_transfer(cx, Pin::new(&mut **client), Pin::new(&mut **remote), up_ctr, global_up) {
+                Poll::Ready(Ok(())) => up_done = true,
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Pending => {}
+            }
+        }
+        if !down_done {
+            match r_to_c.poll_transfer(cx, Pin::new(&mut **remote), Pin::new(&mut **client), down_ctr, global_down) {
+                Poll::Ready(Ok(())) => down_done = true,
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Pending => {}
+            }
+        }
+        if up_done && down_done {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+fn is_lan_or_private_target(target: &ProxyTargetAddr) -> bool {
     match target {
         ProxyTargetAddr::Ip(sa) => is_lan_or_private_ip(sa.ip()),
         ProxyTargetAddr::Domain(d, _) => {
@@ -128,6 +343,258 @@ struct ActiveConnSlot {
     kill_tx: watch::Sender<bool>,
 }
 
+/// Sentinel value in `node_latencies_ms` & `policies_json` indicating the node timed out / failed probe.
+pub const LATENCY_TIMEOUT_MS: u32 = u32::MAX;
+
+pub const KERNEL_LOG_CAPACITY: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KernelLogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+impl KernelLogLevel {
+    pub fn from_tag(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "ERROR" | "ERR" => Self::Error,
+            "WARN" | "WARNING" => Self::Warn,
+            _ => Self::Info,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelLogEntry {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub local_time: String,
+    pub level: KernelLogLevel,
+    pub category: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelLogPullBatch {
+    pub clear_epoch: u64,
+    pub latest_seq: u64,
+    pub total_buffered: usize,
+    pub reset_required: bool,
+    pub entries: Vec<KernelLogEntry>,
+}
+
+fn format_local_time_hms_ms(unix_ms: u64) -> String {
+    #[cfg(unix)]
+    {
+        let secs = (unix_ms / 1000) as libc::time_t;
+        let ms = (unix_ms % 1000) as u32;
+        let mut tm_out: libc::tm = unsafe { std::mem::zeroed() };
+        let ptr = unsafe { libc::localtime_r(&secs, &mut tm_out) };
+        if !ptr.is_null() {
+            return format!(
+                "{:02}:{:02}:{:02}.{ms:03}",
+                tm_out.tm_hour, tm_out.tm_min, tm_out.tm_sec
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = unix_ms;
+        #[repr(C)]
+        struct WinSystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+        }
+        let mut st = WinSystemTime {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        return format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            st.w_hour, st.w_minute, st.w_second, st.w_milliseconds
+        );
+    }
+    #[allow(unreachable_code)]
+    {
+        let secs = unix_ms / 1000;
+        let ms = unix_ms % 1000;
+        let day_s = secs % 86400;
+        let hh = (day_s / 3600) % 24;
+        let mm = (day_s % 3600) / 60;
+        let ss = day_s % 60;
+        format!("{hh:02}:{mm:02}:{ss:02}.{ms:03}")
+    }
+}
+
+fn infer_log_category(msg: &str) -> &'static str {
+    let m = msg.trim();
+    if m.starts_with("[tun") || m.contains("TUN ") || m.contains("Wintun") {
+        "TUN"
+    } else if m.contains("DNS") || m.contains("Fake-IP") {
+        "DNS"
+    } else if m.starts_with("Latency") || m.contains("probe ") {
+        "PROBE"
+    } else if m.starts_with('[') || m.starts_with("Outbound '") || m.starts_with("Killed active") {
+        "PROXY"
+    } else if m.contains("rule")
+        || m.contains("RULE-SET")
+        || m.contains("mode switched")
+        || m.contains("policy")
+        || m.contains("Policy group")
+    {
+        "ROUTE"
+    } else {
+        "CORE"
+    }
+}
+
+pub struct KernelLogHub {
+    entries: RwLock<VecDeque<KernelLogEntry>>,
+    next_seq: AtomicU64,
+    clear_epoch: AtomicU64,
+    revision: AtomicU64,
+    last_wakeup_ms: AtomicU64,
+    wakeup_cb: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl KernelLogHub {
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(VecDeque::with_capacity(KERNEL_LOG_CAPACITY)),
+            next_seq: AtomicU64::new(1),
+            clear_epoch: AtomicU64::new(1),
+            revision: AtomicU64::new(1),
+            last_wakeup_ms: AtomicU64::new(0),
+            wakeup_cb: RwLock::new(None),
+        }
+    }
+
+    pub fn set_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.wakeup_cb.write() = Some(cb);
+    }
+
+    pub fn push(&self, level_str: &str, msg: &str) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let local_time = format_local_time_hms_ms(now_ms);
+        let level = KernelLogLevel::from_tag(level_str);
+        let category = infer_log_category(msg).to_string();
+        let q_len = {
+            let mut q = self.entries.write();
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            while q.len() >= KERNEL_LOG_CAPACITY {
+                q.pop_front();
+            }
+            q.push_back(KernelLogEntry {
+                seq,
+                timestamp_ms: now_ms,
+                local_time,
+                level,
+                category,
+                message: msg.to_string(),
+            });
+            q.len()
+        };
+        self.revision.fetch_add(1, Ordering::Release);
+
+        let urgent = level != KernelLogLevel::Info || q_len <= 4;
+        let prev_wake = self.last_wakeup_ms.load(Ordering::Relaxed);
+        if urgent || now_ms.saturating_sub(prev_wake) >= 80 {
+            self.last_wakeup_ms.store(now_ms, Ordering::Relaxed);
+            if let Some(cb) = self.wakeup_cb.read().clone() {
+                cb();
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        {
+            let mut q = self.entries.write();
+            q.clear();
+        }
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        self.revision.fetch_add(1, Ordering::Release);
+        self.last_wakeup_ms.store(0, Ordering::Relaxed);
+        if let Some(cb) = self.wakeup_cb.read().clone() {
+            cb();
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn pull_incremental(&self, after_seq: u64, client_clear_epoch: u64) -> KernelLogPullBatch {
+        let q = self.entries.read();
+        let cur_epoch = self.clear_epoch.load(Ordering::Acquire);
+        let latest_seq = q
+            .back()
+            .map(|e| e.seq)
+            .unwrap_or_else(|| self.next_seq.load(Ordering::Relaxed).saturating_sub(1));
+        let gap_evicted = after_seq > 0
+            && q.front()
+                .map(|first| first.seq > after_seq.saturating_add(1))
+                .unwrap_or(false);
+        let reset_required = client_clear_epoch != cur_epoch || gap_evicted;
+        let entries = if reset_required {
+            q.iter().cloned().collect()
+        } else {
+            q.iter().filter(|e| e.seq > after_seq).cloned().collect()
+        };
+        KernelLogPullBatch {
+            clear_epoch: cur_epoch,
+            latest_seq,
+            total_buffered: q.len(),
+            reset_required,
+            entries,
+        }
+    }
+
+    pub fn recent_formatted(&self) -> Vec<String> {
+        let q = self.entries.read();
+        q.iter()
+            .map(|e| format!("[{}] [{}] [{}] {}", e.local_time, e.level.as_str(), e.category, e.message))
+            .collect()
+    }
+
+    pub fn snapshot_entries(&self) -> Vec<KernelLogEntry> {
+        self.entries.read().iter().cloned().collect()
+    }
+}
+
 pub struct RuntimeEngine {
     state: AtomicU32,
     outbound_mode: RwLock<String>, // "rule" | "global" | "direct"
@@ -146,19 +613,178 @@ pub struct RuntimeEngine {
     total_down: AtomicU64,
     window_up_bps: AtomicU64,
     window_down_bps: AtomicU64,
+    route_epoch: AtomicU64,
     next_conn_id: AtomicU64,
     active_conns: Mutex<HashMap<u64, ActiveConnSlot>>,
     recent_conns: Mutex<VecDeque<ConnectionRecord>>,
-    logs: Mutex<VecDeque<String>>,
+    log_hub: KernelLogHub,
     compiled_rulesets: RwLock<HashMap<String, Arc<RuleSetCompiled>>>,
+    custom_mmdb: RwLock<Option<Arc<hajimi_routing::geoip::MmdbDatabase>>>,
+    ruleset_refresh_trigger: Arc<tokio::sync::Notify>,
+    route_ip_cache: Mutex<HashMap<String, (Option<IpAddr>, Instant)>>,
     net_env: RwLock<crate::net_monitor::NetworkEnvironmentSnapshot>,
     udp_nat_table: tokio::sync::Mutex<HashMap<(SocketAddr, String), Arc<dyn AsyncUdpSession>>>,
+    udp_inflight: Mutex<HashMap<(SocketAddr, String), Arc<tokio::sync::Notify>>>,
     bg_runtime: Mutex<Option<tokio::runtime::Runtime>>,
     inbound_handle: Mutex<Option<InboundServersHandle>>,
     ctrl_shutdown: Mutex<Option<watch::Sender<bool>>>,
     bound_socks_addr: Mutex<Option<SocketAddr>>,
     bound_http_addr: Mutex<Option<SocketAddr>>,
     bound_ctrl_addr: Mutex<Option<SocketAddr>>,
+}
+
+pub fn link_wireguard_sibling_fallbacks(proxies: &mut [OutboundNodeSpec]) {
+    let mut groups: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for n in proxies.iter() {
+        if n.kind == OutboundProtocolKind::WireGuard {
+            let pk = n.opt("private-key").or(n.credential.as_deref()).unwrap_or("").trim().to_string();
+            let spk = n.opt("peer-public-key").or_else(|| n.opt("public-key")).unwrap_or("").trim().to_string();
+            if !pk.is_empty() && !spk.is_empty() {
+                let host_clean = n.server.trim().trim_matches(['[', ']']);
+                if let Ok(ip) = host_clean.parse::<IpAddr>() {
+                    let ep = SocketAddr::new(ip, n.port).to_string();
+                    let list = groups.entry((pk, spk)).or_default();
+                    if !list.contains(&ep) {
+                        list.push(ep);
+                    }
+                }
+            }
+        }
+    }
+    for n in proxies.iter_mut() {
+        if n.kind == OutboundProtocolKind::WireGuard && !n.extra.contains_key("fallback-endpoints") {
+            let pk = n.opt("private-key").or(n.credential.as_deref()).unwrap_or("").trim().to_string();
+            let spk = n.opt("peer-public-key").or_else(|| n.opt("public-key")).unwrap_or("").trim().to_string();
+            if let Some(all_eps) = groups.get(&(pk, spk)) {
+                let self_ep_opt = n
+                    .server
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| SocketAddr::new(ip, n.port).to_string());
+                let others: Vec<String> = all_eps
+                    .iter()
+                    .filter(|ep| Some((*ep).as_str()) != self_ep_opt.as_deref())
+                    .cloned()
+                    .collect();
+                if !others.is_empty() {
+                    n.extra.insert("fallback-endpoints".to_string(), others.join(","));
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_profile_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches(['.', '_', '-']);
+    if trimmed.is_empty() {
+        "subscription".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn derive_subscription_filename(
+    initial_url: &crate::ruleset::ParsedHttpUrl,
+    resp: &crate::ruleset::RawHttpFetchResponse,
+    format_label: &str,
+) -> String {
+    let ext = if format_label.contains("YAML") {
+        "yaml"
+    } else if format_label.contains(".conf") {
+        "conf"
+    } else {
+        "txt"
+    };
+
+    let mut candidate_stem: Option<String> = None;
+
+    if let Some(cd) = resp.header("content-disposition") {
+        for part in cd.split(';') {
+            let p = part.trim();
+            if let Some(utf8_v) = p
+                .strip_prefix("filename*=UTF-8''")
+                .or_else(|| p.strip_prefix("filename*=utf-8''"))
+            {
+                let dec = percent_decode_simple(utf8_v.trim_matches('"'));
+                if !dec.is_empty() {
+                    candidate_stem = Some(dec);
+                    break;
+                }
+            } else if let Some(fn_v) = p.strip_prefix("filename=") {
+                let clean = fn_v.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() {
+                    candidate_stem = Some(clean.to_string());
+                }
+            }
+        }
+    }
+
+    if candidate_stem.is_none() {
+        if let Some(pt) = resp.header("profile-title") {
+            let raw_pt = pt.trim();
+            if let Some(b64_s) = raw_pt.strip_prefix("base64:").or_else(|| raw_pt.strip_prefix("BASE64:")) {
+                if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_s.trim()) {
+                    if let Ok(s) = String::from_utf8(bytes) {
+                        if !s.trim().is_empty() {
+                            candidate_stem = Some(s);
+                        }
+                    }
+                }
+            } else if !raw_pt.is_empty() {
+                candidate_stem = Some(raw_pt.to_string());
+            }
+        }
+    }
+
+    if candidate_stem.is_none() {
+        if let Some(ref frag) = initial_url.fragment {
+            let dec = percent_decode_simple(frag);
+            if !dec.is_empty() {
+                candidate_stem = Some(dec);
+            }
+        }
+    }
+
+    let raw_stem = candidate_stem.unwrap_or_else(|| initial_url.host.clone());
+    let without_known_ext = raw_stem
+        .strip_suffix(".yaml")
+        .or_else(|| raw_stem.strip_suffix(".yml"))
+        .or_else(|| raw_stem.strip_suffix(".conf"))
+        .or_else(|| raw_stem.strip_suffix(".txt"))
+        .unwrap_or(&raw_stem);
+    let safe_stem = sanitize_profile_stem(without_known_ext);
+    format!("{safe_stem}.{ext}")
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn is_placeholder_demo_server(server: &str) -> bool {
@@ -195,13 +821,18 @@ impl RuntimeEngine {
             total_down: AtomicU64::new(0),
             window_up_bps: AtomicU64::new(0),
             window_down_bps: AtomicU64::new(0),
+            route_epoch: AtomicU64::new(1),
             next_conn_id: AtomicU64::new(1),
             active_conns: Mutex::new(HashMap::new()),
             recent_conns: Mutex::new(VecDeque::with_capacity(128)),
-            logs: Mutex::new(VecDeque::with_capacity(256)),
+            log_hub: KernelLogHub::new(),
             compiled_rulesets: RwLock::new(HashMap::new()),
+            custom_mmdb: RwLock::new(None),
+            ruleset_refresh_trigger: Arc::new(tokio::sync::Notify::new()),
+            route_ip_cache: Mutex::new(HashMap::new()),
             net_env: RwLock::new(crate::net_monitor::NetworkEnvironmentSnapshot::default()),
             udp_nat_table: tokio::sync::Mutex::new(HashMap::new()),
+            udp_inflight: Mutex::new(HashMap::new()),
             bg_runtime: Mutex::new(None),
             inbound_handle: Mutex::new(None),
             ctrl_shutdown: Mutex::new(None),
@@ -212,17 +843,90 @@ impl RuntimeEngine {
     }
 
     pub fn push_log(&self, level: &str, msg: impl AsRef<str>) {
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let mut q = self.logs.lock();
-        if q.len() >= 250 {
-            q.pop_front();
-        }
-        q.push_back(format!("[{ts}] [{level}] {}", msg.as_ref()));
+        self.log_hub.push(level, msg.as_ref());
+    }
+
+    pub fn clear_logs(&self) {
+        self.log_hub.clear();
+    }
+
+    pub fn log_revision(&self) -> u64 {
+        self.log_hub.revision()
+    }
+
+    pub fn log_clear_epoch(&self) -> u64 {
+        self.log_hub.clear_epoch()
+    }
+
+    pub fn set_log_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.log_hub.set_wakeup(cb);
+    }
+
+    pub fn pull_logs_incremental(&self, after_seq: u64, client_clear_epoch: u64) -> KernelLogPullBatch {
+        self.log_hub.pull_incremental(after_seq, client_clear_epoch)
+    }
+
+    pub fn structured_logs(&self) -> Vec<KernelLogEntry> {
+        self.log_hub.snapshot_entries()
     }
 
     pub fn load_config(&self, text: &str) -> Result<(), String> {
-        let parsed = HajimiProfile::parse_conf(text)?;
-        let compiled = CompiledRouter::compile_full(&parsed.rules, self.compiled_rulesets.read().clone(), None);
+        let trimmed = text.trim().trim_start_matches('\u{feff}');
+        let mut parsed: HajimiProfile = if trimmed.starts_with('{') {
+            if let Ok(json_prof) = serde_json::from_str::<HajimiProfile>(trimmed) {
+                json_prof
+            } else {
+                let nodes = HajimiProfile::parse_subscription_uris(trimmed);
+                if nodes.is_empty() {
+                    return Err("无法解析 JSON 配置文件".to_string());
+                }
+                let mut p = HajimiProfile::default();
+                let members: Vec<String> = nodes
+                    .iter()
+                    .map(|n| n.name.clone())
+                    .chain(std::iter::once("DIRECT".to_string()))
+                    .collect();
+                p.proxies = nodes;
+                if let Some(g) = p.groups.get_mut("Proxy") {
+                    g.members = members;
+                } else {
+                    p.insert_group_ordered(crate::config::PolicyGroupSpec::new_select("Proxy", members));
+                }
+                p
+            }
+        } else if crate::clash_yaml::looks_like_clash_yaml(trimmed) {
+            let (yaml_prof, _) = crate::clash_yaml::parse_clash_yaml_profile(trimmed)?;
+            yaml_prof
+        } else if trimmed.contains("[General]")
+            || trimmed.contains("[Proxy]")
+            || trimmed.contains("[Rule]")
+            || trimmed.contains("[WireGuard")
+        {
+            HajimiProfile::parse_conf(trimmed)?
+        } else {
+            let nodes = HajimiProfile::parse_subscription_uris(trimmed);
+            if !nodes.is_empty() {
+                let mut p = HajimiProfile::default();
+                let members: Vec<String> = nodes
+                    .iter()
+                    .map(|n| n.name.clone())
+                    .chain(std::iter::once("DIRECT".to_string()))
+                    .collect();
+                p.proxies = nodes;
+                if let Some(g) = p.groups.get_mut("Proxy") {
+                    g.members = members;
+                } else {
+                    p.insert_group_ordered(crate::config::PolicyGroupSpec::new_select("Proxy", members));
+                }
+                p
+            } else {
+                HajimiProfile::parse_conf(trimmed)?
+            }
+        };
+
+        link_wireguard_sibling_fallbacks(&mut parsed.proxies);
+        self.preload_disk_cached_rulesets(&parsed);
+        let compiled = CompiledRouter::compile_full(&parsed.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
 
         let mut upstreams = Vec::new();
         for s in parsed.general.encrypted_dns_servers.iter().chain(parsed.general.dns_servers.iter()) {
@@ -240,13 +944,22 @@ impl RuntimeEngine {
         }
 
         let node_names: Vec<String> = parsed.proxies.iter().map(|n| n.name.clone()).collect();
+        let node_cnt = node_names.len();
+        let rule_cnt = parsed.rules.len();
         *self.ucb1.lock() = Ucb1NodeScorer::new(node_names, 1.2);
 
         let mut grp_sel = self.group_selections.write();
+        grp_sel.retain(|gname, sel| {
+            parsed
+                .groups
+                .get(gname)
+                .map(|g| g.members.contains(sel))
+                .unwrap_or(false)
+        });
         for (gname, gspec) in &parsed.groups {
             if !grp_sel.contains_key(gname) {
-                if let Some(first) = gspec.members.first() {
-                    grp_sel.insert(gname.clone(), first.clone());
+                if let Some(first_member) = gspec.members.first() {
+                    grp_sel.insert(gname.clone(), first_member.clone());
                 }
             }
         }
@@ -254,7 +967,18 @@ impl RuntimeEngine {
 
         self.profile.store(Arc::new(parsed));
         self.router.store(Arc::new(compiled));
-        self.push_log("INFO", "Configuration profile loaded and compiled cleanly");
+        self.route_ip_cache.lock().clear();
+        self.ruleset_refresh_trigger.notify_one();
+        self.route_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+            nat.clear();
+        }
+        let next_global = self.resolve_global_outbound();
+        *self.global_policy.write() = next_global;
+        self.push_log(
+            "INFO",
+            format!("Configuration profile loaded cleanly ({node_cnt} nodes, {rule_cnt} rules)"),
+        );
         Ok(())
     }
 
@@ -331,14 +1055,18 @@ impl RuntimeEngine {
                 }
             }
 
-            // Spawn background RULE-SET initial load & 30-min refresh + 3s Host Network / Captive Portal monitor
+            // Spawn background RULE-SET initial load, on-demand import trigger & 30-min refresh
             let rs_eng = eng_clone.clone();
+            let rs_trig = eng_clone.ruleset_refresh_trigger.clone();
             let mut rs_rx = c_rx.clone();
             tokio::spawn(async move {
                 let _ = rs_eng.refresh_remote_rulesets_now().await;
                 loop {
                     tokio::select! {
                         _ = rs_rx.changed() => break,
+                        _ = rs_trig.notified() => {
+                            let _ = rs_eng.refresh_remote_rulesets_now().await;
+                        }
                         _ = tokio::time::sleep(Duration::from_secs(1800)) => {
                             let _ = rs_eng.refresh_remote_rulesets_now().await;
                         }
@@ -445,21 +1173,22 @@ impl RuntimeEngine {
         {
             let dll_opt = crate::tun_pump::windows_wintun_pump::locate_wintun_dll(data_dir);
             let driver_ready = dll_opt.is_some();
-            let driver_detail = match dll_opt {
-                Some(p) => format!("已就绪 ({})", p.display()),
-                None => "缺失 wintun.dll（点击下方按钮可离线一键释放内置 WHQL 驱动）".to_string(),
+            let driver_detail = if driver_ready {
+                "Wintun 驱动已加载".to_string()
+            } else {
+                "未检测到 wintun.dll（可一键释放）".to_string()
             };
             let privilege_ready = crate::tun_pump::windows_wintun_pump::is_windows_process_elevated();
             let privilege_detail = if privilege_ready {
-                "当前进程已具备 Windows 管理员网络配置权限".to_string()
+                "已具备管理员权限".to_string()
             } else {
-                "当前为普通用户权限（创建虚拟网卡需点击下方「一键提权并开启 TUN」）".to_string()
+                "需管理员权限（可一键提权）".to_string()
             };
             let if_opt = crate::tun_pump::windows_wintun_pump::detect_windows_physical_ifindex();
             let egress_ready = if_opt.is_some();
             let egress_detail = match if_opt {
-                Some(idx) => format!("已锁定物理出口网卡接口 #{}（IP_UNICAST_IF 防环路已就绪）", idx),
-                None => "未检测到活动物理外网路由，请检查网线或 Wi-Fi 连接".to_string(),
+                Some(idx) => format!("已绑定物理网卡 #{idx}"),
+                None => "未检测到外网连接".to_string(),
             };
             return TunReadinessStatus {
                 driver_ready,
@@ -475,43 +1204,46 @@ impl RuntimeEngine {
         {
             let _ = data_dir;
             let euid_root = unsafe { libc::geteuid() == 0 };
-            let helper_sock = if cfg!(target_os = "macos") {
+            let default_sock = if cfg!(target_os = "macos") {
                 "/var/run/hajimi-helper.sock"
             } else {
                 "/run/hajimi/helper.sock"
             };
-            let sock_ok = std::path::Path::new(helper_sock).exists();
+            let helper_sock = std::env::var("HAJIMI_IPC_SOCK").unwrap_or_else(|_| default_sock.to_string());
+            let sock_ok = std::path::Path::new(&helper_sock).exists();
             let driver_ready = if cfg!(target_os = "linux") {
                 std::path::Path::new("/dev/net/tun").exists()
             } else {
                 true
             };
             let driver_detail = if cfg!(target_os = "linux") {
-                if driver_ready { "内核 /dev/net/tun 设备已就绪".to_string() } else { "未检测到 /dev/net/tun 内核模块".to_string() }
+                if driver_ready { "/dev/net/tun 已就绪".to_string() } else { "缺少 /dev/net/tun 模块".to_string() }
             } else {
-                "macOS 内核 utun 驱动已内置就绪".to_string()
+                "utun 驱动已就绪".to_string()
             };
             let privilege_ready = euid_root || sock_ok;
             let privilege_detail = if euid_root {
-                "当前进程具备 root CAP_NET_ADMIN 权限".to_string()
+                "已具备 Root 权限".to_string()
             } else if sock_ok {
-                format!("特权守护服务在线 ({helper_sock})")
+                "特权守护服务已就绪".to_string()
             } else {
-                "尚未安装特权守护服务（可在向导中一键授权安装）".to_string()
+                "需授权启用守护服务".to_string()
             };
-            let egress_ip = self
-                .net_env
-                .read()
-                .primary_egress_ip
-                .clone()
-                .unwrap_or_else(|| "自动绑定 SO_MARK 0x1a71".to_string());
+            let (phys_idx, phys_v4) = crate::tun_pump::unix_fd_pump::detect_unix_physical_binding();
+            let egress_ready = phys_idx != 0 || phys_v4.is_some();
+            let egress_detail = match (phys_idx, phys_v4) {
+                (idx, Some(ip)) if idx != 0 => format!("已绑定网卡 #{idx} ({ip})"),
+                (_, Some(ip)) => format!("已绑定物理出口 {ip}"),
+                (idx, None) if idx != 0 => format!("已绑定物理网卡 #{idx}"),
+                _ => "未检测到外网连接".to_string(),
+            };
             TunReadinessStatus {
                 driver_ready,
                 driver_detail,
                 privilege_ready,
                 privilege_detail,
-                egress_ready: true,
-                egress_detail: format!("物理出口已就绪 ({egress_ip})"),
+                egress_ready,
+                egress_detail,
                 tun_active,
             }
         }
@@ -542,20 +1274,39 @@ impl RuntimeEngine {
             )?;
             *self.tun_shutdown.lock() = Some(tx);
             *self.tun_handle.lock() = Some((1, 1500));
+            self.push_log("INFO", format!("TUN virtual adapter activated ({msg})"));
             return Ok(msg);
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
             let _ = data_dir;
-            Err("NEED_DAEMON: 请通过系统特权守护服务开启 Unix TUN 虚拟网卡".to_string())
+            let (tx, rx) = watch::channel(false);
+            let guard = self.bg_runtime.lock();
+            let Some(rt) = guard.as_ref() else {
+                return Err("代理引擎尚未启动".to_string());
+            };
+            let _enter = rt.enter();
+            let msg = crate::tun_pump::unix_fd_pump::start_unix_tun_full(
+                self.clone(),
+                1500,
+                "198.18.0.2",
+                rx,
+            )?;
+            *self.tun_shutdown.lock() = Some(tx);
+            *self.tun_handle.lock() = Some((1, 1500));
+            self.push_log("INFO", format!("TUN virtual adapter activated ({msg})"));
+            return Ok(msg);
         }
     }
 
     pub fn stop_tun_native(&self) {
         if let Some(tx) = self.tun_shutdown.lock().take() {
             let _ = tx.send(true);
+            self.push_log("INFO", "TUN virtual adapter stopped");
         }
         *self.tun_handle.lock() = None;
+        #[cfg(unix)]
+        crate::tun_pump::unix_fd_pump::stop_unix_tun_full();
         hajimi_protocol::carriers::set_windows_outbound_ifindex(0);
         hajimi_dns::resolver::set_dns_windows_outbound_ifindex(0);
         hajimi_dns::resolver::set_dns_tun_active(false);
@@ -571,10 +1322,7 @@ impl RuntimeEngine {
 
     /// Prevents recursive self-loops when OS services (e.g. Windows `svchost.exe` `Dnscache` `#258`)
     /// attempt to reach a configured proxy server's own domain/IP or send raw DNS TCP port 53 through TUN.
-    fn is_proxy_server_or_tun_dns_bypass(&self, target: &ProxyTargetAddr, inbound_proto: &str) -> Option<&'static str> {
-        if inbound_proto.starts_with("tun") && target.port() == 53 {
-            return Some("TUN-DNS-DIRECT");
-        }
+    fn is_proxy_server_or_tun_dns_bypass(&self, target: &ProxyTargetAddr, _inbound_proto: &str) -> Option<&'static str> {
         let prof = self.profile.load();
         match target {
             ProxyTargetAddr::Domain(d, _) => {
@@ -629,6 +1377,10 @@ impl RuntimeEngine {
                 return;
             }
         }
+        if ctx.inbound_proto == "tun-tcp" && ctx.target.port() == 53 {
+            self.handle_tun_tcp_dns_session(client, ctx.initial_payload).await;
+            return;
+        }
         let proc_name = owner_info.map(|(_, n)| n);
         let mut orig_ip_for_rule: Option<IpAddr> = match &ctx.target {
             ProxyTargetAddr::Ip(sa) => Some(sa.ip()),
@@ -637,30 +1389,37 @@ impl RuntimeEngine {
 
         // Zero-RTT Non-Destructive TLS ClientHello SNI & HTTP Host Sniffing (+ 0.5-RTT payload coalescing!):
         // Recovers real domain when browser DoH or Telegram/Discord connects to a raw IP literal.
-        if let ProxyTargetAddr::Ip(sa) = ctx.target.clone() {
-            let p = sa.port();
-            let sniffable_port = matches!(p, 80 | 443 | 8080 | 8443 | 2053 | 2083 | 2087 | 2096);
-            if sniffable_port && !sa.ip().is_loopback() && !is_lan_or_private_target(&ctx.target) {
-                if ctx.initial_payload.is_empty() {
+        match ctx.target.clone() {
+            ProxyTargetAddr::Ip(sa) => {
+                let p = sa.port();
+                let sniffable_port = matches!(p, 80 | 443 | 8080 | 8443 | 2053 | 2083 | 2087 | 2096);
+                if sniffable_port && !sa.ip().is_loopback() && !is_lan_or_private_target(&ctx.target) {
+                    if ctx.initial_payload.is_empty() {
+                        let mut peek_buf = [0u8; 2048];
+                        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(24), client.read(&mut peek_buf)).await {
+                            if n > 0 {
+                                ctx.initial_payload.extend_from_slice(&peek_buf[..n]);
+                            }
+                        }
+                    }
+                    if let Some(sniffed_dom) = hajimi_dataplane::sniff_domain_from_initial_payload(&ctx.initial_payload) {
+                        orig_ip_for_rule = Some(sa.ip());
+                        ctx.target = ProxyTargetAddr::Domain(sniffed_dom, p);
+                    }
+                }
+            }
+            ProxyTargetAddr::Domain(_, p) => {
+                let client_first_port = matches!(p, 80 | 443 | 8080 | 8443 | 2053 | 2083 | 2087 | 2096);
+                if client_first_port && ctx.initial_payload.is_empty() && !is_lan_or_private_target(&ctx.target) {
                     let mut peek_buf = [0u8; 2048];
-                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(24), client.read(&mut peek_buf)).await {
+                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(12), client.read(&mut peek_buf)).await {
                         if n > 0 {
                             ctx.initial_payload.extend_from_slice(&peek_buf[..n]);
                         }
                     }
                 }
-                if let Some(sniffed_dom) = hajimi_dataplane::sniff_domain_from_initial_payload(&ctx.initial_payload) {
-                    orig_ip_for_rule = Some(sa.ip());
-                    ctx.target = ProxyTargetAddr::Domain(sniffed_dom, p);
-                }
             }
         }
-
-        let host_opt = match &ctx.target {
-            ProxyTargetAddr::Domain(d, _) => Some(d.as_str()),
-            ProxyTargetAddr::Ip(_) => None,
-        };
-        let ip_opt = orig_ip_for_rule;
 
         let mode = self.outbound_mode.read().clone();
         let (resolved_node_name, matched_rule) = if let Some(bypass_tag) = self.is_proxy_server_or_tun_dns_bypass(&ctx.target, ctx.inbound_proto) {
@@ -676,17 +1435,13 @@ impl RuntimeEngine {
                     }
                 }
                 _ => {
-                    if is_lan_or_private_target(&ctx.target) {
-                        ("DIRECT".to_string(), "LAN-DIRECT".to_string())
-                    } else {
-                        let dec = self.router.load().evaluate_ext(
-                            host_opt,
-                            ip_opt,
-                            Some(ctx.target.port()),
-                            proc_name.as_deref(),
-                        );
-                        (self.resolve_policy_chain(&dec.policy), dec.matched_rule)
-                    }
+                    self.evaluate_rule_mode_outbound(
+                        &ctx.target,
+                        orig_ip_for_rule,
+                        false,
+                        proc_name.as_deref(),
+                    )
+                    .await
                 }
             }
         };
@@ -730,59 +1485,41 @@ impl RuntimeEngine {
                 self.node_latencies_ms
                     .write()
                     .insert(resolved_node_name.clone(), rtt_ms.round() as u32);
+                self.push_log(
+                    "INFO",
+                    format!(
+                        "[{}] #{conn_id} {target_label} -> {resolved_node_name} ({}, {:.0}ms)",
+                        ctx.inbound_proto, record.matched_rule, rtt_ms
+                    ),
+                );
 
                 if !ctx.initial_payload.is_empty() {
                     let n = ctx.initial_payload.len() as u64;
                     if init_already_sent {
+                        let _ = remote.flush().await;
                         up_ctr.fetch_add(n, Ordering::Relaxed);
                         self.total_up.fetch_add(n, Ordering::Relaxed);
                     } else if remote.write_all(&ctx.initial_payload).await.is_ok() {
+                        let _ = remote.flush().await;
                         up_ctr.fetch_add(n, Ordering::Relaxed);
                         self.total_up.fetch_add(n, Ordering::Relaxed);
                     }
                 }
 
-                // Bidirectional 64KB high-throughput async pump with live telemetry accounting
-                let (mut c_rd, mut c_wr) = tokio::io::split(client);
-                let (mut r_rd, mut r_wr) = tokio::io::split(remote);
-                let eng_u = self.clone();
-                let eng_d = self.clone();
-                let up_c = up_ctr.clone();
-                let down_c = down_ctr.clone();
-
-                let c_to_r = async move {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    loop {
-                        let n = c_rd.read(&mut buf).await?;
-                        if n == 0 {
-                            let _ = r_wr.shutdown().await;
-                            return Ok::<_, std::io::Error>(());
-                        }
-                        r_wr.write_all(&buf[..n]).await?;
-                        up_c.fetch_add(n as u64, Ordering::Relaxed);
-                        eng_u.total_up.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                };
-
-                let r_to_c = async move {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    loop {
-                        let n = r_rd.read(&mut buf).await?;
-                        if n == 0 {
-                            let _ = c_wr.shutdown().await;
-                            return Ok::<_, std::io::Error>(());
-                        }
-                        c_wr.write_all(&buf[..n]).await?;
-                        down_c.fetch_add(n as u64, Ordering::Relaxed);
-                        eng_d.total_down.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                };
-
+                // Zero-Lock 128 KiB Bidirectional Relay Pump (eliminates `tokio::io::split` Mutex contention!)
+                let relay_fut = relay_bidirectional_zero_lock(
+                    &mut client,
+                    &mut remote,
+                    &up_ctr,
+                    &down_ctr,
+                    &self.total_up,
+                    &self.total_down,
+                );
                 tokio::select! {
                     _ = kill_rx.changed() => {
                         self.push_log("WARN", format!("Killed active connection #{conn_id} -> {target_label}"));
                     }
-                    _ = async { tokio::join!(c_to_r, r_to_c) } => {}
+                    _ = relay_fut => {}
                 }
             }
             Err(e) => {
@@ -821,7 +1558,7 @@ impl RuntimeEngine {
                 return cur.to_ascii_uppercase();
             }
             if let Some(grp) = prof.groups.get(&cur) {
-                if grp.group_type == "ucb1" || grp.group_type == "url-test" || grp.group_type == "load-balance" || grp.group_type == "fallback" {
+                if matches!(grp.group_type.as_str(), "ucb1" | "smart" | "url-test" | "load-balance" | "fallback") {
                     if let Some(best) = self.ucb1.lock().select_best_in_group(&grp.members, &v6_nodes) {
                         cur = best;
                         continue;
@@ -854,6 +1591,16 @@ impl RuntimeEngine {
         policy_or_node: &str,
         target: &ProxyTargetAddr,
         initial_payload: &[u8],
+    ) -> std::io::Result<(BoxedByteStream, bool)> {
+        self.open_outbound_depth(policy_or_node, target, initial_payload, 0).await
+    }
+
+    async fn open_outbound_depth(
+        &self,
+        policy_or_node: &str,
+        target: &ProxyTargetAddr,
+        initial_payload: &[u8],
+        depth: u8,
     ) -> std::io::Result<(BoxedByteStream, bool)> {
         if policy_or_node == "REJECT" {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "REJECT policy"));
@@ -900,24 +1647,46 @@ impl RuntimeEngine {
             return self.connector.connect_direct(&ips, target.port()).await.map(|s| (s, false));
         }
 
-        let effective_target = if node.kind == hajimi_protocol::quic_mux::OutboundProtocolKind::WireGuard {
-            match target {
-                ProxyTargetAddr::Domain(d, port) => {
-                    let wg_ips = self
-                        .dns
-                        .resolve_host(d)
-                        .await
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                    let dst_ip = *wg_ips
-                        .first()
-                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "WG target DNS empty"))?;
-                    ProxyTargetAddr::Ip(SocketAddr::new(dst_ip, *port))
+        let effective_target = target.clone();
+        let coalesces_init = matches!(
+            node.kind,
+            hajimi_protocol::quic_mux::OutboundProtocolKind::QVeil
+                | hajimi_protocol::quic_mux::OutboundProtocolKind::Shadowsocks2022
+        ) && !initial_payload.is_empty();
+
+        // Support Surge `underlying-proxy` / Clash.Meta `dialer-proxy` relay chaining (up to 2 hops)
+        if depth < 2 {
+            if let Some(under_raw) = node
+                .opt("underlying-proxy")
+                .or_else(|| node.opt("dialer-proxy"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let upstream_node = self.resolve_policy_chain(under_raw);
+                if upstream_node != "DIRECT"
+                    && upstream_node != "REJECT"
+                    && upstream_node != node.name
+                {
+                    let hop_target = match node.server.trim().trim_matches(['[', ']']).parse::<IpAddr>() {
+                        Ok(ip) => ProxyTargetAddr::Ip(SocketAddr::new(ip, node.port)),
+                        Err(_) => ProxyTargetAddr::Domain(node.server.clone(), node.port),
+                    };
+                    let (pre_tcp, _) = Box::pin(self.open_outbound_depth(&upstream_node, &hop_target, &[], depth + 1)).await?;
+                    let chained = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        self.connector.connect_node_over_stream(
+                            pre_tcp,
+                            &node,
+                            &effective_target,
+                            if coalesces_init { initial_payload } else { &[] },
+                        ),
+                    )
+                    .await
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "chained proxy handshake timed out (10s)"))??;
+                    return Ok((chained, coalesces_init));
                 }
-                other => other.clone(),
             }
-        } else {
-            target.clone()
-        };
+        }
 
         let server_ips: Vec<IpAddr> = self
             .dns
@@ -933,7 +1702,6 @@ impl RuntimeEngine {
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "dial semaphore closed"))?;
         let mut last_err = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "dial failed");
-        let coalesces_init = node.kind == hajimi_protocol::quic_mux::OutboundProtocolKind::QVeil && !initial_payload.is_empty();
         for &srv_ip in server_ips.iter().take(3) {
             match tokio::time::timeout(
                 Duration::from_secs(8),
@@ -1005,11 +1773,13 @@ impl RuntimeEngine {
                 }
             }
         }
-        for (gname, gspec) in &prof.groups {
-            if gspec.group_type == "select" {
-                if let Some(sel) = sels.get(gname) {
-                    if sel != "DIRECT" && sel != "REJECT" && prof.proxies.iter().any(|n| &n.name == sel) {
-                        return sel.clone();
+        for gname in prof.ordered_group_names() {
+            if let Some(gspec) = prof.groups.get(&gname) {
+                if gspec.group_type == "select" {
+                    if let Some(sel) = sels.get(&gname) {
+                        if sel != "DIRECT" && sel != "REJECT" && prof.proxies.iter().any(|n| &n.name == sel) {
+                            return sel.clone();
+                        }
                     }
                 }
             }
@@ -1031,7 +1801,197 @@ impl RuntimeEngine {
         "DIRECT".to_string()
     }
 
-    fn route_udp_target(&self, client_addr: SocketAddr, target: &mut ProxyTargetAddr, is_tun: bool) -> String {
+    pub fn matches_general_skip_proxy(&self, target: &ProxyTargetAddr) -> Option<&'static str> {
+        let prof = self.profile.load();
+        match target {
+            ProxyTargetAddr::Domain(d, _) => {
+                let host = d.trim().trim_end_matches('.').to_ascii_lowercase();
+                if host.is_empty() {
+                    return None;
+                }
+                if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                    return self.matches_skip_proxy_ip(&prof, ip);
+                }
+                if prof.general.exclude_simple_hostnames && !host.contains('.') {
+                    return Some("SIMPLE-HOSTNAME-DIRECT");
+                }
+                for pat in &prof.general.skip_proxy {
+                    let p = pat.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if p.is_empty() || p.contains('/') {
+                        continue;
+                    }
+                    if let Some(sfx) = p.strip_prefix("*.") {
+                        if host == sfx || host.ends_with(&format!(".{sfx}")) {
+                            return Some("SKIP-PROXY-DIRECT");
+                        }
+                    } else if let Some(sfx) = p.strip_prefix('.') {
+                        if host == sfx || host.ends_with(&format!(".{sfx}")) {
+                            return Some("SKIP-PROXY-DIRECT");
+                        }
+                    } else if host == p {
+                        return Some("SKIP-PROXY-DIRECT");
+                    }
+                }
+                None
+            }
+            ProxyTargetAddr::Ip(sa) => self.matches_skip_proxy_ip(&prof, sa.ip()),
+        }
+    }
+
+    fn matches_skip_proxy_ip(&self, prof: &HajimiProfile, ip: IpAddr) -> Option<&'static str> {
+        if hajimi_dns::resolver::is_fake_ip_v4(ip) {
+            return None;
+        }
+        for pat in &prof.general.skip_proxy {
+            let p = pat.trim();
+            if let Some((net_s, plen_s)) = p.split_once('/') {
+                if let (Ok(net), Ok(plen)) = (net_s.trim().parse::<IpAddr>(), plen_s.trim().parse::<u8>()) {
+                    if hajimi_routing::engine::cidr_contains(net, plen, ip) {
+                        return Some("SKIP-PROXY-DIRECT");
+                    }
+                }
+            } else if let Ok(exact_ip) = p.parse::<IpAddr>() {
+                if exact_ip == ip {
+                    return Some("SKIP-PROXY-DIRECT");
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn resolve_domain_ip_for_routing(&self, host: &str) -> Option<IpAddr> {
+        let clean = host.trim().trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
+        if clean.is_empty() || clean == "localhost" {
+            return None;
+        }
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            if !hajimi_dns::resolver::is_fake_ip_v4(ip) && !ip.is_unspecified() {
+                return Some(ip);
+            }
+            return None;
+        }
+
+        {
+            let cache = self.route_ip_cache.lock();
+            if let Some(&(cached_ip, ts)) = cache.get(&clean) {
+                let ttl = if cached_ip.is_some() {
+                    Duration::from_secs(600)
+                } else {
+                    Duration::from_secs(60)
+                };
+                if ts.elapsed() < ttl {
+                    return cached_ip;
+                }
+            }
+        }
+
+        let mut resolved: Option<IpAddr> = None;
+
+        // 1. Fast protected physical-NIC UDP DNS probe against AliDNS (223.5.5.5) & DNSPod (119.29.29.29)
+        if let Ok(q_wire) = hajimi_dns::build_dns_query(0x484a, &clean, 1) {
+            if let Ok(sock) = hajimi_protocol::udp_relay::DirectUdpSession::bind_protected(self.connector.fwmark) {
+                let s1 = ProxyTargetAddr::Ip(SocketAddr::from(([223, 5, 5, 5], 53)));
+                let s2 = ProxyTargetAddr::Ip(SocketAddr::from(([119, 29, 29, 29], 53)));
+                let _ = sock.send_to(&q_wire, &s1).await;
+                let _ = sock.send_to(&q_wire, &s2).await;
+                let wait_reply = async {
+                    for _ in 0..2 {
+                        let (pkt, _) = sock.recv_from().await?;
+                        if let Ok(msg) = hajimi_dns::parse_dns_response(&pkt) {
+                            if let Some(ip) = msg
+                                .ips
+                                .into_iter()
+                                .find(|&ip| !hajimi_dns::resolver::is_fake_ip_v4(ip) && !ip.is_unspecified() && !ip.is_loopback())
+                            {
+                                return Ok::<IpAddr, std::io::Error>(ip);
+                            }
+                        }
+                    }
+                    Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no valid A record"))
+                };
+                if let Ok(Ok(ip)) = tokio::time::timeout(Duration::from_millis(550), wait_reply).await {
+                    resolved = Some(ip);
+                }
+            }
+        }
+
+        // 2. Fallback to DnsResolverEngine (DoH / cache) if UDP 53 is blocked on restricted Wi-Fi
+        if resolved.is_none() {
+            if let Ok(Ok(ips)) = tokio::time::timeout(
+                Duration::from_millis(650),
+                crate::ruleset::resolve_real_public_ips(&self.dns, &clean),
+            )
+            .await
+            {
+                resolved = ips
+                    .into_iter()
+                    .find(|&ip| !hajimi_dns::resolver::is_fake_ip_v4(ip) && !ip.is_unspecified() && !ip.is_loopback());
+            }
+        }
+
+        {
+            let mut cache = self.route_ip_cache.lock();
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(clean, (resolved, Instant::now()));
+        }
+        resolved
+    }
+
+    pub async fn evaluate_rule_mode_outbound(
+        &self,
+        target: &ProxyTargetAddr,
+        orig_ip_hint: Option<IpAddr>,
+        is_udp: bool,
+        proc_name: Option<&str>,
+    ) -> (String, String) {
+        if is_lan_or_private_target(target) {
+            return ("DIRECT".to_string(), "LAN-DIRECT".to_string());
+        }
+        if let Some(skip_tag) = self.matches_general_skip_proxy(target) {
+            return ("DIRECT".to_string(), skip_tag.to_string());
+        }
+        if is_known_dns_leak_endpoint(target) {
+            return (self.resolve_global_outbound(), "DNS-ANTI-LEAK".to_string());
+        }
+
+        let (host_opt, mut ip_opt) = match target {
+            ProxyTargetAddr::Domain(d, _) => {
+                let parsed_lit = d
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .ok()
+                    .filter(|&ip| !hajimi_dns::resolver::is_fake_ip_v4(ip));
+                (Some(d.as_str()), orig_ip_hint.or(parsed_lit))
+            }
+            ProxyTargetAddr::Ip(sa) => {
+                let ip = sa.ip();
+                let non_fake = if hajimi_dns::resolver::is_fake_ip_v4(ip) {
+                    None
+                } else {
+                    Some(ip)
+                };
+                (None, orig_ip_hint.or(non_fake))
+            }
+        };
+
+        let port = Some(target.port());
+        let router_snap = self.router.load_full();
+        if ip_opt.is_none() {
+            if let Some(h) = host_opt {
+                if router_snap.requires_ip_lookup(Some(h), None, port, is_udp, proc_name) {
+                    ip_opt = self.resolve_domain_ip_for_routing(h).await;
+                }
+            }
+        }
+
+        let dec = router_snap.evaluate_full(host_opt, ip_opt, port, is_udp, proc_name);
+        (self.resolve_policy_chain(&dec.policy), dec.matched_rule)
+    }
+
+    async fn route_udp_target(&self, client_addr: SocketAddr, target: &mut ProxyTargetAddr, is_tun: bool) -> String {
         if let ProxyTargetAddr::Ip(SocketAddr::V4(v4)) = target {
             if let Some(orig_dom) = self.dns.lookup_fake_ip_domain(*v4.ip()) {
                 *target = ProxyTargetAddr::Domain(orig_dom, v4.port());
@@ -1049,31 +2009,89 @@ impl RuntimeEngine {
                 }
             }
         }
-        if is_lan_or_private_target(target) || self.is_proxy_server_or_tun_dns_bypass(target, if is_tun { "tun-udp" } else { "socks5-udp" }).is_some() {
+        if is_lan_or_private_target(target)
+            || self
+                .is_proxy_server_or_tun_dns_bypass(target, if is_tun { "tun-udp" } else { "socks5-udp" })
+                .is_some()
+        {
             return "DIRECT".to_string();
         }
         let proc_name = owner.map(|(_, n)| n);
-        let tgt: &ProxyTargetAddr = &*target;
-        let dst_port = tgt.port();
-        let host_opt = match tgt {
-            ProxyTargetAddr::Domain(d, _) => Some(d.as_str()),
-            ProxyTargetAddr::Ip(_) => None,
-        };
-        let ip_opt = match tgt {
-            ProxyTargetAddr::Ip(sa) => Some(sa.ip()),
-            ProxyTargetAddr::Domain(_, _) => None,
-        };
         let mode = self.outbound_mode.read().clone();
         match mode.as_str() {
             "direct" => "DIRECT".to_string(),
             "global" => self.resolve_global_outbound(),
             _ => {
-                let raw = self
-                    .router
-                    .load()
-                    .evaluate_ext(host_opt, ip_opt, Some(dst_port), proc_name.as_deref())
-                    .policy;
-                self.resolve_policy_chain(&raw)
+                let (node_name, _) = self
+                    .evaluate_rule_mode_outbound(target, None, true, proc_name.as_deref())
+                    .await;
+                node_name
+            }
+        }
+    }
+
+    async fn resolve_domain_udp_if_trojan(&self, node_name: &str, target: &mut ProxyTargetAddr) {
+        let ProxyTargetAddr::Domain(ref host, port) = *target else {
+            return;
+        };
+        let is_trojan = self
+            .profile
+            .load()
+            .proxies
+            .iter()
+            .any(|n| n.name == node_name && n.kind == OutboundProtocolKind::Trojan);
+        if !is_trojan {
+            return;
+        }
+        if let Ok(ip) = host.trim().trim_matches(['[', ']']).parse::<IpAddr>() {
+            *target = ProxyTargetAddr::Ip(SocketAddr::new(ip, port));
+            return;
+        }
+        let domain = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        static TROJAN_ENG_DNS_CACHE: std::sync::OnceLock<
+            parking_lot::Mutex<HashMap<String, (IpAddr, Instant)>>,
+        > = std::sync::OnceLock::new();
+        let cache = TROJAN_ENG_DNS_CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+        if let Some(&(ip, ts)) = cache.lock().get(&domain) {
+            if ts.elapsed() < Duration::from_secs(300) {
+                *target = ProxyTargetAddr::Ip(SocketAddr::new(ip, port));
+                return;
+            }
+        }
+        // 1. Try zero-leak DNS-over-TCP (`1.1.1.1:53`) through the Trojan node itself
+        if let Ok(q_wire) = hajimi_dns::build_dns_query(0x5453, &domain, 1) {
+            let dns_target = ProxyTargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 53)));
+            let fut = async {
+                let mut s = self.open_outbound(node_name, &dns_target).await?;
+                let mut framed = Vec::with_capacity(2 + q_wire.len());
+                framed.extend_from_slice(&(q_wire.len() as u16).to_be_bytes());
+                framed.extend_from_slice(&q_wire);
+                s.write_all(&framed).await?;
+                s.flush().await?;
+                let mut lb = [0u8; 2];
+                s.read_exact(&mut lb).await?;
+                let rlen = u16::from_be_bytes(lb) as usize;
+                if !(12..=4096).contains(&rlen) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad len"));
+                }
+                let mut resp = vec![0u8; rlen];
+                s.read_exact(&mut resp).await?;
+                hajimi_dns::parse_dns_response(&resp)
+                    .ok()
+                    .and_then(|m| m.ips.into_iter().next())
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no ip"))
+            };
+            if let Ok(Ok(ip)) = tokio::time::timeout(Duration::from_millis(550), fut).await {
+                cache.lock().insert(domain, (ip, Instant::now()));
+                *target = ProxyTargetAddr::Ip(SocketAddr::new(ip, port));
+                return;
+            }
+        }
+        // 2. Fallback to configured encrypted DoH / local DNS engine
+        if let Ok(ips) = self.dns.resolve_host(&domain).await {
+            if let Some(&ip) = ips.first() {
+                cache.lock().insert(domain, (ip, Instant::now()));
+                *target = ProxyTargetAddr::Ip(SocketAddr::new(ip, port));
             }
         }
     }
@@ -1086,28 +2104,73 @@ impl RuntimeEngine {
         relay_sock: Arc<tokio::net::UdpSocket>,
         client_udp_sa: SocketAddr,
     ) {
-        let node_name = self.route_udp_target(peer_tcp, &mut dst_target, false);
+        let node_name = self.route_udp_target(peer_tcp, &mut dst_target, false).await;
         if node_name == "REJECT" || node_name == "DROP-SELF-LOOP" {
             return;
         }
-        let key = (client_udp_sa, node_name.clone());
-        let session = {
-            let mut map = self.udp_nat_table.lock().await;
-            if let Some(existing) = map.get(&key) {
-                existing.clone()
-            } else {
-                if map.len() >= 256 {
-                    if let Some(first_k) = map.keys().next().cloned() {
-                        map.remove(&first_k);
-                    }
+        let target_label = format!("{}:{}", dst_target.host_string(), dst_target.port());
+        self.resolve_domain_udp_if_trojan(&node_name, &mut dst_target).await;
+        let key = (client_udp_sa, format!("socks5:{node_name}"));
+
+        // Lock-free concurrent UDP session dial: NEVER hold `udp_nat_table` across `.await`!
+        let existing_opt = self.udp_nat_table.lock().await.get(&key).cloned();
+        let session = if let Some(s) = existing_opt {
+            s
+        } else {
+            let waiter_opt = {
+                let mut inf = self.udp_inflight.lock();
+                if let Some(w) = inf.get(&key) {
+                    Some(w.clone())
+                } else {
+                    inf.insert(key.clone(), Arc::new(tokio::sync::Notify::new()));
+                    None
                 }
-                let Ok(new_sess) = self.open_outbound_udp(&node_name, &dst_target).await else {
+            };
+            if let Some(waiter) = waiter_opt {
+                let _ = tokio::time::timeout(Duration::from_millis(2500), waiter.notified()).await;
+                let Some(s) = self.udp_nat_table.lock().await.get(&key).cloned() else {
                     return;
                 };
-                map.insert(key.clone(), new_sess.clone());
+                s
+            } else {
+                let dial_res = self.open_outbound_udp(&node_name, &dst_target).await;
+                let notify = self.udp_inflight.lock().remove(&key);
+                let new_sess = match dial_res {
+                    Ok(s) => {
+                        if dst_target.port() == 53 || dst_target.port() != 443 {
+                            self.push_log("INFO", format!("[socks5-udp] {target_label} -> {node_name}"));
+                        }
+                        s
+                    }
+                    Err(e) => {
+                        if let Some(n) = notify {
+                            n.notify_waiters();
+                        }
+                        if e.kind() != std::io::ErrorKind::Unsupported {
+                            self.push_log(
+                                "ERROR",
+                                format!("Outbound '{node_name}' UDP dial to {target_label} failed: {e}"),
+                            );
+                        }
+                        return;
+                    }
+                };
+                {
+                    let mut map = self.udp_nat_table.lock().await;
+                    if map.len() >= 512 {
+                        if let Some(first_k) = map.keys().next().cloned() {
+                            map.remove(&first_k);
+                        }
+                    }
+                    map.insert(key.clone(), new_sess.clone());
+                }
+                if let Some(n) = notify {
+                    n.notify_waiters();
+                }
                 let rx_sess = new_sess.clone();
                 let eng = self.clone();
                 let rsock = relay_sock.clone();
+                let key_rm = key.clone();
                 tokio::spawn(async move {
                     while let Ok(Ok((resp_data, remote_addr))) =
                         tokio::time::timeout(Duration::from_secs(45), rx_sess.recv_from()).await
@@ -1120,13 +2183,21 @@ impl RuntimeEngine {
                             break;
                         }
                     }
-                    eng.udp_nat_table.lock().await.remove(&key);
+                    eng.udp_nat_table.lock().await.remove(&key_rm);
                 });
                 new_sess
             }
         };
-        if session.send_to(&payload, &dst_target).await.is_ok() {
-            self.total_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        match session.send_to(&payload, &dst_target).await {
+            Ok(()) => {
+                self.total_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Unsupported {
+                    self.push_log("WARN", format!("Outbound '{node_name}' UDP send to {target_label} failed: {e}"));
+                }
+            }
         }
     }
 
@@ -1138,36 +2209,132 @@ impl RuntimeEngine {
         reply_tx: tokio::sync::mpsc::UnboundedSender<crate::tun_pump::TunBackplaneCmd>,
     ) {
         let mut target = ProxyTargetAddr::Ip(orig_dst_sa);
-        let node_name = self.route_udp_target(client_addr, &mut target, true);
+        let node_name = self.route_udp_target(client_addr, &mut target, true).await;
         if node_name == "REJECT" || node_name == "DROP-SELF-LOOP" {
             return;
         }
-        let key = (client_addr, format!("tun:{node_name}"));
-        let session = {
-            let mut map = self.udp_nat_table.lock().await;
-            if let Some(existing) = map.get(&key) {
-                existing.clone()
-            } else {
-                if map.len() >= 256 {
-                    if let Some(first_k) = map.keys().next().cloned() {
-                        map.remove(&first_k);
-                    }
+        self.resolve_domain_udp_if_trojan(&node_name, &mut target).await;
+        let dst_is_fake_ip = hajimi_dns::resolver::is_fake_ip_v4(orig_dst_sa.ip());
+        let key = if dst_is_fake_ip {
+            (client_addr, format!("tun:{orig_dst_sa}:{node_name}"))
+        } else {
+            (client_addr, format!("tun:{node_name}"))
+        };
+
+        // Lock-free concurrent QUIC / UDP session dial: NEVER hold `udp_nat_table` across `.await`!
+        let existing_opt = self.udp_nat_table.lock().await.get(&key).cloned();
+        let session = if let Some(s) = existing_opt {
+            s
+        } else {
+            let waiter_opt = {
+                let mut inf = self.udp_inflight.lock();
+                if let Some(w) = inf.get(&key) {
+                    Some(w.clone())
+                } else {
+                    inf.insert(key.clone(), Arc::new(tokio::sync::Notify::new()));
+                    None
                 }
-                let Ok(new_sess) = self.open_outbound_udp(&node_name, &target).await else {
+            };
+            if let Some(waiter) = waiter_opt {
+                let _ = tokio::time::timeout(Duration::from_millis(2500), waiter.notified()).await;
+                let Some(s) = self.udp_nat_table.lock().await.get(&key).cloned() else {
                     return;
                 };
-                map.insert(key.clone(), new_sess.clone());
+                s
+            } else {
+                let target_label = format!("{}:{}", target.host_string(), target.port());
+                let epoch_before = self.route_epoch.load(Ordering::Acquire);
+                let dial_res = self.open_outbound_udp(&node_name, &target).await;
+                let notify = self.udp_inflight.lock().remove(&key);
+                let new_sess = match dial_res {
+                    Ok(s) => {
+                        if self.route_epoch.load(Ordering::Acquire) != epoch_before {
+                            if let Some(n) = notify {
+                                n.notify_waiters();
+                            }
+                            return;
+                        }
+                        let is_tcp_only_node = self
+                            .profile
+                            .load()
+                            .proxies
+                            .iter()
+                            .find(|n| n.name == node_name)
+                            .map(|n| {
+                                matches!(n.kind, OutboundProtocolKind::HttpOut | OutboundProtocolKind::SshV2)
+                                    || (n.kind == OutboundProtocolKind::Socks5Out && !n.flag("udp-relay", !n.tls))
+                            })
+                            .unwrap_or(false);
+                        if !is_tcp_only_node || target.port() == 53 {
+                            self.push_log("INFO", format!("[tun-udp] {target_label} -> {node_name}"));
+                        }
+                        s
+                    }
+                    Err(e) => {
+                        if let Some(n) = notify {
+                            n.notify_waiters();
+                        }
+                        if self.route_epoch.load(Ordering::Acquire) == epoch_before
+                            && e.kind() != std::io::ErrorKind::Unsupported
+                        {
+                            static TUN_UDP_ERR_RL: std::sync::OnceLock<
+                                parking_lot::Mutex<HashMap<String, Instant>>,
+                            > = std::sync::OnceLock::new();
+                            let rl = TUN_UDP_ERR_RL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+                            let should_log = {
+                                let mut g = rl.lock();
+                                let k = format!("{node_name}:{:?}", e.kind());
+                                match g.get(&k) {
+                                    Some(ts) if ts.elapsed() < Duration::from_secs(15) => false,
+                                    _ => {
+                                        if g.len() >= 128 {
+                                            g.clear();
+                                        }
+                                        g.insert(k, Instant::now());
+                                        true
+                                    }
+                                }
+                            };
+                            if should_log {
+                                self.push_log(
+                                    "ERROR",
+                                    format!("Outbound '{node_name}' TUN UDP dial to {target_label} failed: {e}"),
+                                );
+                            }
+                        }
+                        return;
+                    }
+                };
+                {
+                    let mut map = self.udp_nat_table.lock().await;
+                    if map.len() >= 512 {
+                        if let Some(first_k) = map.keys().next().cloned() {
+                            map.remove(&first_k);
+                        }
+                    }
+                    map.insert(key.clone(), new_sess.clone());
+                }
+                if let Some(n) = notify {
+                    n.notify_waiters();
+                }
                 let rx_sess = new_sess.clone();
                 let eng = self.clone();
                 let rtx = reply_tx.clone();
+                let key_rm = key.clone();
                 tokio::spawn(async move {
                     while let Ok(Ok((resp_data, remote_addr))) =
                         tokio::time::timeout(Duration::from_secs(45), rx_sess.recv_from()).await
                     {
                         eng.total_down.fetch_add(resp_data.len() as u64, Ordering::Relaxed);
-                        let remote_sa = match remote_addr {
-                            ProxyTargetAddr::Ip(sa) => sa,
-                            ProxyTargetAddr::Domain(_, _) => orig_dst_sa,
+                        // Crucial for QUIC / HTTP/3 over Fake-IP: client socket is connected to `198.18.x.y:443`,
+                        // so downlink UDP datagrams MUST carry `orig_dst_sa` as source IP:port!
+                        let remote_sa = if dst_is_fake_ip {
+                            orig_dst_sa
+                        } else {
+                            match remote_addr {
+                                ProxyTargetAddr::Ip(sa) => sa,
+                                ProxyTargetAddr::Domain(_, _) => orig_dst_sa,
+                            }
                         };
                         if rtx
                             .send(crate::tun_pump::TunBackplaneCmd::UdpReply {
@@ -1180,17 +2347,219 @@ impl RuntimeEngine {
                             break;
                         }
                     }
-                    eng.udp_nat_table.lock().await.remove(&key);
+                    eng.udp_nat_table.lock().await.remove(&key_rm);
                 });
                 new_sess
             }
         };
-        if session.send_to(&payload, &target).await.is_ok() {
-            self.total_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        match session.send_to(&payload, &target).await {
+            Ok(()) => {
+                self.total_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Unsupported {
+                    let target_label = format!("{}:{}", target.host_string(), target.port());
+                    self.push_log("WARN", format!("Outbound '{node_name}' TUN UDP send to {target_label} failed: {e}"));
+                }
+            }
         }
     }
 
-    pub async fn refresh_remote_rulesets_now(&self) -> usize {
+    fn preload_disk_cached_rulesets(&self, prof: &HajimiProfile) {
+        let mut map = self.compiled_rulesets.write();
+        for (name, url) in &prof.rule_providers {
+            if !map.contains_key(name) {
+                if let Some(rs) = crate::ruleset::load_cached_ruleset_compiled(url) {
+                    map.insert(name.clone(), Arc::new(rs));
+                }
+            }
+        }
+        for r in &prof.rules {
+            if let RuleKind::RuleSet(ref key) = r.kind {
+                if (key.starts_with("http://") || key.starts_with("https://")) && !map.contains_key(key) {
+                    if let Some(rs) = crate::ruleset::load_cached_ruleset_compiled(key) {
+                        map.insert(key.clone(), Arc::new(rs));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn try_load_mmdb_from_dir(&self, data_dir: &std::path::Path) -> bool {
+        for fname in ["Country.mmdb", "GeoLite2-Country.mmdb", "geoip.mmdb"] {
+            let p = data_dir.join(fname);
+            if p.is_file() {
+                if let Some(db) = hajimi_routing::geoip::MmdbDatabase::load_file(&p) {
+                    *self.custom_mmdb.write() = Some(Arc::new(db));
+                    let cur_prof = self.profile.load_full();
+                    let recompiled = CompiledRouter::compile_full(
+                        &cur_prof.rules,
+                        self.compiled_rulesets.read().clone(),
+                        self.custom_mmdb.read().clone(),
+                    );
+                    self.router.store(Arc::new(recompiled));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Downloads the latest `Country.mmdb` (with automatic Direct -> Proxy-Tunnel fallback),
+    /// validates its MaxMind v2 binary structure and `CN` lookup, persists to `save_dir/Country.mmdb`,
+    /// and hot-reloads `CompiledRouter` in-place with zero downtime.
+    pub async fn update_geoip_mmdb_online(
+        self: &Arc<Self>,
+        save_dir: &std::path::Path,
+    ) -> Result<(usize, Option<String>), String> {
+        self.update_geoip_mmdb_from_urls(save_dir, crate::ruleset::GEOIP_MMDB_URLS, false)
+            .await
+    }
+
+    pub async fn update_geoip_mmdb_from_urls(
+        self: &Arc<Self>,
+        save_dir: &std::path::Path,
+        urls: &[&str],
+        allow_plain_loopback: bool,
+    ) -> Result<(usize, Option<String>), String> {
+        let validate_and_apply = |raw_bytes: Vec<u8>, via_proxy: Option<String>| -> Result<(usize, Option<String>), String> {
+            if raw_bytes.len() < 2048 {
+                return Err("下载的 GeoIP 数据体积异常（小于 2 KB）".to_string());
+            }
+            let db = hajimi_routing::geoip::MmdbDatabase::from_bytes(raw_bytes.clone())
+                .ok_or_else(|| "Country.mmdb 二进制校验未通过（非有效 MaxMind DB 格式）".to_string())?;
+            if db.lookup_iso_code(IpAddr::from([223, 5, 5, 5])).as_deref() != Some("CN") {
+                return Err("Country.mmdb 内容校验异常（223.5.5.5 未识别为 CN）".to_string());
+            }
+
+            let _ = std::fs::create_dir_all(save_dir);
+            let tmp_path = save_dir.join("Country.mmdb.tmp");
+            let dst_path = save_dir.join("Country.mmdb");
+            std::fs::write(&tmp_path, &raw_bytes)
+                .map_err(|e| format!("写入临时文件失败: {e}"))?;
+            let _ = std::fs::rename(&tmp_path, &dst_path)
+                .or_else(|_| std::fs::write(&dst_path, &raw_bytes));
+
+            let byte_len = raw_bytes.len();
+            *self.custom_mmdb.write() = Some(Arc::new(db));
+            let cur_prof = self.profile.load_full();
+            let recompiled = CompiledRouter::compile_full(
+                &cur_prof.rules,
+                self.compiled_rulesets.read().clone(),
+                self.custom_mmdb.read().clone(),
+            );
+            self.router.store(Arc::new(recompiled));
+            self.route_ip_cache.lock().clear();
+            self.route_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+                nat.clear();
+            }
+            let route_label = via_proxy.as_deref().unwrap_or("DIRECT");
+            self.push_log(
+                "INFO",
+                format!("GeoIP Country.mmdb updated & hot-reloaded ({byte_len} bytes via {route_label})"),
+            );
+            Ok((byte_len, via_proxy))
+        };
+
+        let mut last_err = String::from("未找到可用的 GeoIP 更新源");
+
+        // 1. Try fast Direct download (works immediately via jsDelivr Cloudflare CDN or overseas links)
+        for &url in urls {
+            let dns = self.dns.clone();
+            let fwmark = self.connector.fwmark;
+            let res = crate::ruleset::fetch_url_with_redirects_timeout(
+                url,
+                crate::ruleset::SUBSCRIPTION_USER_AGENTS[0],
+                crate::ruleset::MAX_HTTP_REDIRECTS,
+                allow_plain_loopback,
+                false,
+                Duration::from_secs(24),
+                move |parsed| {
+                    let dns_c = dns.clone();
+                    async move {
+                        let ips = crate::ruleset::resolve_real_public_ips(&dns_c, &parsed.host).await?;
+                        let mut d_err = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no IP");
+                        for &ip in ips.iter().take(2) {
+                            match tokio::time::timeout(
+                                Duration::from_millis(3000),
+                                hajimi_protocol::carriers::dial_protected_tcp(
+                                    SocketAddr::new(ip, parsed.port),
+                                    fwmark,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tcp)) => return Ok(Box::new(tcp) as BoxedByteStream),
+                                Ok(Err(e)) => d_err = e,
+                                Err(_) => d_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"),
+                            }
+                        }
+                        Err(d_err)
+                    }
+                },
+            )
+            .await;
+
+            match res {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    match validate_and_apply(resp.body, None) {
+                        Ok(ok) => return Ok(ok),
+                        Err(e) => last_err = e,
+                    }
+                }
+                Ok(resp) => last_err = format!("直连返回 HTTP {}", resp.status),
+                Err(e) => last_err = format!("直连超时或受阻 ({e})"),
+            }
+        }
+
+        // 2. Automatic Proxy-Tunnel Fallback across available outbound nodes
+        let candidate_proxies = self.collect_subscription_fallback_proxies();
+        for proxy_name in candidate_proxies {
+            for &url in urls {
+                let p_name = proxy_name.clone();
+                let res = crate::ruleset::fetch_url_with_redirects_timeout(
+                    url,
+                    crate::ruleset::SUBSCRIPTION_USER_AGENTS[0],
+                    crate::ruleset::MAX_HTTP_REDIRECTS,
+                    allow_plain_loopback,
+                    false,
+                    Duration::from_secs(35),
+                    |parsed| {
+                        let p_c = p_name.clone();
+                        async move {
+                            let tgt = ProxyTargetAddr::Domain(parsed.host.clone(), parsed.port);
+                            self.open_outbound(&p_c, &tgt).await
+                        }
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(resp) if (200..300).contains(&resp.status) => {
+                        match validate_and_apply(resp.body, Some(proxy_name.clone())) {
+                            Ok(ok) => return Ok(ok),
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    Ok(resp) => last_err = format!("经 [{proxy_name}] 返回 HTTP {}", resp.status),
+                    Err(e) => {
+                        last_err = format!("经 [{proxy_name}] 连接失败: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_err)
+    }
+
+    pub async fn refresh_remote_rulesets_now(self: &Arc<Self>) -> usize {
+        self.refresh_remote_rulesets_detailed().await.0
+    }
+
+    pub async fn refresh_remote_rulesets_detailed(self: &Arc<Self>) -> (usize, usize) {
         let prof = self.profile.load_full();
         let mut targets: Vec<(String, String)> = Vec::new();
         for (name, url) in &prof.rule_providers {
@@ -1205,20 +2574,77 @@ impl RuntimeEngine {
                 }
             }
         }
-        let mut count = 0usize;
-        for (key, url) in targets {
-            if let Ok(raw) = crate::ruleset::fetch_remote_ruleset(&url, self.connector.fwmark).await {
-                let compiled = Arc::new(crate::ruleset::parse_ruleset_text(&raw));
-                self.compiled_rulesets.write().insert(key, compiled);
-                count += 1;
-            }
-        }
-        if count > 0 {
-            let recompiled = CompiledRouter::compile_full(&prof.rules, self.compiled_rulesets.read().clone(), None);
+        let total_targets = targets.len();
+        if total_targets == 0 {
+            let recompiled = CompiledRouter::compile_full(
+                &prof.rules,
+                self.compiled_rulesets.read().clone(),
+                self.custom_mmdb.read().clone(),
+            );
             self.router.store(Arc::new(recompiled));
-            self.push_log("INFO", format!("Hot-reloaded {count} remote RULE-SET provider(s)"));
+            self.route_ip_cache.lock().clear();
+            self.push_log("INFO", format!("Recompiled {} local routing rule(s)", prof.rules.len()));
+            return (0, 0);
         }
-        count
+
+        let fallback_proxy = self.collect_subscription_fallback_proxies().into_iter().next();
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut set = tokio::task::JoinSet::new();
+
+        for (key, url) in targets {
+            let sem_c = sem.clone();
+            let eng_c = self.clone();
+            let fb_c = fallback_proxy.clone();
+            set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await.ok();
+                let res = crate::ruleset::fetch_remote_ruleset_smart(
+                    &url,
+                    &eng_c.dns,
+                    eng_c.connector.fwmark,
+                    |parsed| {
+                        let eng_p = eng_c.clone();
+                        let fb_p = fb_c.clone();
+                        async move {
+                            let Some(proxy_name) = fb_p else {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::AddrNotAvailable,
+                                    "no fallback proxy configured",
+                                ));
+                            };
+                            let tgt = ProxyTargetAddr::Domain(parsed.host.clone(), parsed.port);
+                            eng_p.open_outbound(&proxy_name, &tgt).await
+                        }
+                    },
+                )
+                .await;
+                res.ok().map(|raw| (key, Arc::new(crate::ruleset::parse_ruleset_text(&raw))))
+            });
+        }
+
+        let mut loaded_items = Vec::new();
+        while let Some(Ok(Some((k, compiled)))) = set.join_next().await {
+            loaded_items.push((k, compiled));
+        }
+
+        let count = loaded_items.len();
+        if count > 0 {
+            {
+                let mut map = self.compiled_rulesets.write();
+                for (k, c) in loaded_items {
+                    map.insert(k, c);
+                }
+            }
+            let cur_prof = self.profile.load_full();
+            let recompiled = CompiledRouter::compile_full(
+                &cur_prof.rules,
+                self.compiled_rulesets.read().clone(),
+                self.custom_mmdb.read().clone(),
+            );
+            self.router.store(Arc::new(recompiled));
+            self.route_ip_cache.lock().clear();
+            self.push_log("INFO", format!("Hot-reloaded {count}/{total_targets} remote RULE-SET provider(s)"));
+        }
+        (count, total_targets)
     }
 
     pub fn network_environment_json(&self) -> Value {
@@ -1252,13 +2678,25 @@ impl RuntimeEngine {
 
         let http_probe_req = Arc::new(
             format!(
-                "HEAD /generate_204 HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: curl/8.7.1\r\nConnection: close\r\n\r\n"
+                "GET /generate_204 HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: curl/8.7.1\r\nConnection: close\r\n\r\n"
             )
             .into_bytes(),
         );
 
         let nodes: Vec<OutboundNodeSpec> = self.profile.load().proxies.clone();
         let sem = Arc::new(tokio::sync::Semaphore::new(24));
+        // Serialize probes sharing an identical WireGuard `(private-key, peer-public-key)` keypair
+        // so dual-stack IPv4 + IPv6 WireGuard nodes on the same server NEVER clobber each other's Noise session!
+        let mut wg_kp_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>> = HashMap::new();
+        for n in &nodes {
+            if n.kind == OutboundProtocolKind::WireGuard {
+                let pk = n.opt("private-key").or(n.credential.as_deref()).unwrap_or("").trim().to_string();
+                let spk = n.opt("peer-public-key").or_else(|| n.opt("public-key")).unwrap_or("").trim().to_string();
+                wg_kp_locks
+                    .entry((pk, spk))
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
+            }
+        }
         let mut set = tokio::task::JoinSet::new();
         let dns = self.dns.clone();
         let fwmark = self.connector.fwmark;
@@ -1267,41 +2705,38 @@ impl RuntimeEngine {
             if is_placeholder_demo_server(&node.server) {
                 continue;
             }
+            let wg_peer_lock = if node.kind == OutboundProtocolKind::WireGuard {
+                let pk = node.opt("private-key").or(node.credential.as_deref()).unwrap_or("").trim().to_string();
+                let spk = node.opt("peer-public-key").or_else(|| node.opt("public-key")).unwrap_or("").trim().to_string();
+                wg_kp_locks.get(&(pk, spk)).cloned()
+            } else {
+                None
+            };
             let dns_c = dns.clone();
             let sem_c = sem.clone();
             let target_c = probe_target.clone();
             let req_c = http_probe_req.clone();
             set.spawn(async move {
+                let _wg_guard = match wg_peer_lock {
+                    Some(ref lk) => Some(lk.lock().await),
+                    None => None,
+                };
                 let _permit = sem_c.acquire_owned().await.ok();
-                let Ok(ips) = dns_c.resolve_host(&node.server).await else {
-                    return (node.name, None);
+                let ips = match dns_c.resolve_host(&node.server).await {
+                    Ok(v) if !v.is_empty() => v,
+                    Ok(_) => return (node.name, Err("empty server DNS response".to_string())),
+                    Err(e) => return (node.name, Err(format!("DNS resolve failed: {e}"))),
                 };
-                let Some(&ip) = ips.first() else {
-                    return (node.name, None);
-                };
-                let effective_target = if node.kind == OutboundProtocolKind::WireGuard {
-                    match &target_c {
-                        ProxyTargetAddr::Domain(d, p) => {
-                            if let Ok(t_ips) = dns_c.resolve_host(d).await {
-                                if let Some(&tip) = t_ips.first() {
-                                    ProxyTargetAddr::Ip(SocketAddr::new(tip, *p))
-                                } else {
-                                    ProxyTargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], *p)))
-                                }
-                            } else {
-                                ProxyTargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], *p)))
-                            }
-                        }
-                        other => other.clone(),
-                    }
-                } else {
-                    target_c
-                };
+                let ip = ips[0];
+                let effective_target = target_c;
 
                 let start = Instant::now();
                 let probe_fut = async {
                     let connector = OutboundConnector::new(fwmark);
-                    let coalesces_init = node.kind == OutboundProtocolKind::QVeil;
+                    let coalesces_init = matches!(
+                        node.kind,
+                        OutboundProtocolKind::QVeil | OutboundProtocolKind::Shadowsocks2022
+                    );
                     let mut stream = connector
                         .connect_node_with_init(
                             &node,
@@ -1310,7 +2745,9 @@ impl RuntimeEngine {
                             if coalesces_init { &req_c } else { &[] },
                         )
                         .await?;
-                    if !coalesces_init {
+                    if coalesces_init {
+                        stream.flush().await?;
+                    } else {
                         stream.write_all(&req_c).await?;
                         stream.flush().await?;
                     }
@@ -1334,28 +2771,41 @@ impl RuntimeEngine {
                     }
                 };
 
-                if tokio::time::timeout(Duration::from_millis(4200), probe_fut)
-                    .await
-                    .map(|r| r.is_ok())
-                    .unwrap_or(false)
-                {
-                    let ms = (start.elapsed().as_millis() as u32).max(1);
-                    (node.name, Some(ms))
-                } else {
-                    (node.name, None)
+                match tokio::time::timeout(Duration::from_millis(5500), probe_fut).await {
+                    Ok(Ok(())) => {
+                        let ms = (start.elapsed().as_millis() as u32).max(1);
+                        (node.name, Ok(ms))
+                    }
+                    Ok(Err(e)) => (node.name, Err(e.to_string())),
+                    Err(_) => (node.name, Err("probe timed out (5.5s)".to_string())),
                 }
             });
         }
         let mut results = HashMap::new();
-        while let Some(Ok((name, maybe_ms))) = set.join_next().await {
-            if let Some(ms) = maybe_ms {
-                self.ucb1.lock().record_outcome(&name, Some(ms as f64));
-                self.node_latencies_ms.write().insert(name.clone(), ms);
-                results.insert(name, ms);
-            } else {
-                self.node_latencies_ms.write().remove(&name);
-                self.ucb1.lock().record_outcome(&name, None);
+        let mut ok_cnt = 0usize;
+        let mut total_cnt = 0usize;
+        while let Some(Ok((name, outcome))) = set.join_next().await {
+            total_cnt += 1;
+            match outcome {
+                Ok(ms) => {
+                    ok_cnt += 1;
+                    self.ucb1.lock().record_outcome(&name, Some(ms as f64));
+                    self.node_latencies_ms.write().insert(name.clone(), ms);
+                    results.insert(name, ms);
+                }
+                Err(err_msg) => {
+                    self.node_latencies_ms.write().insert(name.clone(), LATENCY_TIMEOUT_MS);
+                    self.ucb1.lock().record_outcome(&name, None);
+                    self.push_log("WARN", format!("Latency probe '{name}' failed: {err_msg}"));
+                    results.insert(name, LATENCY_TIMEOUT_MS);
+                }
             }
+        }
+        if total_cnt > 0 {
+            self.push_log(
+                "INFO",
+                format!("Latency test completed: {ok_cnt}/{total_cnt} node(s) reachable"),
+            );
         }
         results
     }
@@ -1371,7 +2821,7 @@ impl RuntimeEngine {
             .ok_or_else(|| format!("无效的分流规则语法: {line}"))?;
         let mut cloned = (*self.profile.load_full()).clone();
         cloned.rules.insert(0, parsed_rule);
-        let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), None);
+        let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
         self.profile.store(Arc::new(cloned));
         self.router.store(Arc::new(recompiled));
         self.push_log("INFO", format!("Added live routing rule: {line}"));
@@ -1385,7 +2835,7 @@ impl RuntimeEngine {
             return false;
         }
         cloned.rules.remove(index);
-        let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), None);
+        let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
         self.profile.store(Arc::new(cloned));
         self.router.store(Arc::new(recompiled));
         self.push_log("INFO", format!("Removed routing rule #{index} and recompiled router"));
@@ -1484,15 +2934,10 @@ impl RuntimeEngine {
         } else {
             cloned.proxies.push(spec.clone());
             if cloned.groups.is_empty() {
-                cloned.groups.insert(
-                    "Proxy".to_string(),
-                    crate::config::PolicyGroupSpec {
-                        name: "Proxy".to_string(),
-                        group_type: "select".to_string(),
-                        members: vec![clean_name.to_string(), "DIRECT".to_string()],
-                        test_url: None,
-                    },
-                );
+                cloned.insert_group_ordered(crate::config::PolicyGroupSpec::new_select(
+                    "Proxy",
+                    vec![clean_name.to_string(), "DIRECT".to_string()],
+                ));
             } else {
                 for (gname, grp) in &mut cloned.groups {
                     if (gname == "Proxy" || grp.group_type == "select" || grp.group_type == "url-test")
@@ -1562,6 +3007,322 @@ impl RuntimeEngine {
         true
     }
 
+    /// Returns a cloned `PolicyGroupSpec` by group name for editing in the Rule-mode Policy Group modal.
+    pub fn get_policy_group(&self, name: &str) -> Option<crate::config::PolicyGroupSpec> {
+        self.profile.load().groups.get(name).cloned()
+    }
+
+    /// Generates a unique copy name (`"<base> 副本"`, `"<base> 副本 2"`, ...) that does not collide
+    /// with any existing proxy node or policy group.
+    pub fn unique_policy_group_copy_name(&self, base_name: &str) -> String {
+        let prof = self.profile.load();
+        let base = format!("{} 副本", base_name.trim());
+        let taken = |cand: &str| {
+            cand.eq_ignore_ascii_case("DIRECT")
+                || cand.eq_ignore_ascii_case("REJECT")
+                || prof.groups.contains_key(cand)
+                || prof.proxies.iter().any(|n| n.name == cand)
+        };
+        if !taken(&base) {
+            return base;
+        }
+        let mut idx = 2usize;
+        loop {
+            let cand = format!("{base} {idx}");
+            if !taken(&cand) {
+                return cand;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Creates or updates a Policy Group in the active profile (`select`, `url-test`, `fallback`,
+    /// `load-balance`, `smart`), preserving `group_order` in place on edit/rename, checking for
+    /// name collisions and group reference cycles, and synchronizing parent groups, routing rules,
+    /// `group_selections`, and `CompiledRouter` atomically.
+    pub fn upsert_policy_group(
+        &self,
+        original_name: Option<&str>,
+        mut spec: crate::config::PolicyGroupSpec,
+    ) -> Result<(), String> {
+        let clean_name = spec.name.trim().to_string();
+        if clean_name.is_empty() {
+            return Err("策略组名称不能为空".to_string());
+        }
+        if clean_name.contains('=')
+            || clean_name.contains('#')
+            || clean_name.contains('\n')
+            || clean_name.contains('\r')
+            || clean_name.contains('\0')
+            || (clean_name.starts_with('[') && clean_name.ends_with(']'))
+        {
+            return Err("策略组名称不能包含 =、#、换行，且不能以 [...] 包裹".to_string());
+        }
+        if clean_name.eq_ignore_ascii_case("DIRECT")
+            || clean_name.eq_ignore_ascii_case("REJECT")
+            || clean_name.eq_ignore_ascii_case("GLOBAL")
+        {
+            return Err(format!("'{}' 为系统保留策略名，请使用其他名称", clean_name));
+        }
+
+        let norm_type = match spec.group_type.trim().to_ascii_lowercase().as_str() {
+            "select" => "select",
+            "url-test" | "urltest" => "url-test",
+            "fallback" => "fallback",
+            "load-balance" | "loadbalance" => "load-balance",
+            "smart" | "ucb1" => "smart",
+            "subnet" => "subnet",
+            other => return Err(format!("不支持的策略组类型: '{other}'")),
+        };
+        spec.name = clean_name.clone();
+        spec.group_type = norm_type.to_string();
+
+        let mut cloned = (*self.profile.load_full()).clone();
+        if cloned.proxies.iter().any(|p| p.name == clean_name) {
+            return Err(format!("已存在同名出站节点 '{}'，请使用其他策略组名称", clean_name));
+        }
+
+        let target_old = original_name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(old_name) = target_old {
+            if !cloned.groups.contains_key(old_name) {
+                return Err(format!("未找到原策略组 '{old_name}'"));
+            }
+            if old_name != clean_name && cloned.groups.contains_key(&clean_name) {
+                return Err(format!("已存在同名策略组 '{clean_name}'"));
+            }
+        } else if cloned.groups.contains_key(&clean_name) {
+            return Err(format!("已存在同名策略组 '{clean_name}'"));
+        }
+
+        // Sanitize & deduplicate members while preserving exact user-specified order
+        let mut dedup_members: Vec<String> = Vec::with_capacity(spec.members.len());
+        for raw_m in &spec.members {
+            let m = raw_m.trim();
+            if m.is_empty() {
+                continue;
+            }
+            if m.contains('\n') || m.contains('\r') || m.contains('\0') {
+                return Err(format!("策略成员 '{m}' 含非法控制字符"));
+            }
+            if m == clean_name || target_old == Some(m) {
+                continue;
+            }
+            if !dedup_members.iter().any(|x| x == m) {
+                dedup_members.push(m.to_string());
+            }
+        }
+
+        let inc_all = spec
+            .extra_params
+            .get("include-all-proxies")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+            .unwrap_or(false);
+        if inc_all {
+            for p in &cloned.proxies {
+                if !dedup_members.iter().any(|x| x == &p.name) {
+                    dedup_members.push(p.name.clone());
+                }
+            }
+        }
+        if dedup_members.is_empty() {
+            dedup_members.push("DIRECT".to_string());
+        }
+        spec.members = dedup_members;
+
+        if let Some(ref mut u) = spec.test_url {
+            let t = u.trim().to_string();
+            if t.is_empty() {
+                spec.test_url = None;
+            } else {
+                *u = t;
+            }
+        }
+
+        // Apply group edit/insert onto `cloned` and verify DAG acyclicity across policy groups
+        if let Some(old_name) = target_old {
+            cloned.groups.remove(old_name);
+            if let Some(pos) = cloned.group_order.iter().position(|g| g == old_name) {
+                cloned.group_order[pos] = clean_name.clone();
+            } else if !cloned.group_order.iter().any(|g| g == &clean_name) {
+                cloned.group_order.push(clean_name.clone());
+            }
+            cloned.groups.insert(clean_name.clone(), spec.clone());
+            if old_name != clean_name {
+                for (gname, grp) in &mut cloned.groups {
+                    if gname != &clean_name {
+                        for m in &mut grp.members {
+                            if m == old_name {
+                                *m = clean_name.clone();
+                            }
+                        }
+                    }
+                }
+                for r in &mut cloned.rules {
+                    if r.target_policy == old_name {
+                        r.target_policy = clean_name.clone();
+                    }
+                }
+            }
+        } else {
+            cloned.insert_group_ordered(spec.clone());
+        }
+
+        // Detect mutual group reference cycles (`A -> B -> A`)
+        fn has_group_cycle(
+            cur: &str,
+            groups: &HashMap<String, crate::config::PolicyGroupSpec>,
+            visiting: &mut std::collections::HashSet<String>,
+        ) -> bool {
+            let Some(g) = groups.get(cur) else {
+                return false;
+            };
+            if !visiting.insert(cur.to_string()) {
+                return true;
+            }
+            for m in &g.members {
+                if groups.contains_key(m) && has_group_cycle(m, groups, visiting) {
+                    return true;
+                }
+            }
+            visiting.remove(cur);
+            false
+        }
+        let mut visiting = std::collections::HashSet::new();
+        if has_group_cycle(&clean_name, &cloned.groups, &mut visiting) {
+            return Err("策略组成员引用存在循环依赖（上级与下级策略组不能互相嵌套包含）".to_string());
+        }
+
+        // Synchronize `group_selections` & `global_policy`
+        {
+            let mut sels = self.group_selections.write();
+            if let Some(old_name) = target_old {
+                if old_name != clean_name {
+                    if let Some(old_sel) = sels.remove(old_name) {
+                        if spec.members.iter().any(|m| m == &old_sel) {
+                            sels.insert(clean_name.clone(), old_sel);
+                        }
+                    }
+                    for v in sels.values_mut() {
+                        if v == old_name {
+                            *v = clean_name.clone();
+                        }
+                    }
+                }
+            }
+            let valid_cur = sels
+                .get(&clean_name)
+                .map(|s| spec.members.iter().any(|m| m == s))
+                .unwrap_or(false);
+            if !valid_cur {
+                let default_sel = spec
+                    .members
+                    .iter()
+                    .find(|m| *m != "DIRECT" && *m != "REJECT")
+                    .or_else(|| spec.members.first())
+                    .cloned()
+                    .unwrap_or_else(|| "DIRECT".to_string());
+                sels.insert(clean_name.clone(), default_sel);
+            }
+        }
+        if let Some(old_name) = target_old {
+            if old_name != clean_name && self.global_policy() == old_name {
+                *self.global_policy.write() = clean_name.clone();
+            }
+        }
+
+        let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
+        self.profile.store(Arc::new(cloned));
+        self.router.store(Arc::new(recompiled));
+        self.route_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+            nat.clear();
+        }
+        self.push_log(
+            "INFO",
+            format!(
+                "Saved policy group '{}' (type={}, {} members)",
+                clean_name,
+                spec.group_type,
+                spec.members.len()
+            ),
+        );
+        Ok(())
+    }
+
+    /// Deletes a Policy Group in Rule mode, removing it from parent policy groups and safely
+    /// switching any referencing routing rules to `"DIRECT"` (`SurgeProfileDocument.deleteGroup`).
+    pub fn delete_policy_group(&self, name: &str) -> Result<String, String> {
+        let clean = name.trim();
+        let mut cloned = (*self.profile.load_full()).clone();
+        if !cloned.groups.contains_key(clean) {
+            return Err(format!("未找到策略组 '{clean}'"));
+        }
+        if cloned.groups.len() <= 1 {
+            return Err("规则模式下至少需要保留 1 个策略组（可直接点击编辑修改当前策略组）".to_string());
+        }
+
+        cloned.groups.remove(clean);
+        cloned.group_order.retain(|g| g != clean);
+
+        let mut nested_refs = 0usize;
+        for grp in cloned.groups.values_mut() {
+            let before = grp.members.len();
+            grp.members.retain(|m| m != clean);
+            if grp.members.len() != before {
+                nested_refs += 1;
+                if grp.members.is_empty() {
+                    grp.members.push("DIRECT".to_string());
+                }
+            }
+        }
+
+        let mut rule_refs = 0usize;
+        for r in &mut cloned.rules {
+            if r.target_policy == clean {
+                r.target_policy = "DIRECT".to_string();
+                rule_refs += 1;
+            }
+        }
+
+        {
+            let mut sels = self.group_selections.write();
+            sels.remove(clean);
+            for (gname, sel_val) in sels.iter_mut() {
+                if sel_val == clean {
+                    let fb = cloned
+                        .groups
+                        .get(gname)
+                        .and_then(|g| g.members.first().cloned())
+                        .unwrap_or_else(|| "DIRECT".to_string());
+                    *sel_val = fb;
+                }
+            }
+        }
+
+        let recompiled = CompiledRouter::compile_full(&cloned.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
+        self.profile.store(Arc::new(cloned));
+        self.router.store(Arc::new(recompiled));
+        if self.global_policy() == clean {
+            let next_g = self.resolve_global_outbound();
+            *self.global_policy.write() = next_g;
+        }
+        self.route_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+            nat.clear();
+        }
+        self.push_log(
+            "INFO",
+            format!("Deleted policy group '{clean}' (updated {nested_refs} parent group(s), {rule_refs} rule(s))"),
+        );
+        if nested_refs > 0 || rule_refs > 0 {
+            Ok(format!(
+                "已删除策略组 [{clean}]（已从 {nested_refs} 个上级策略组移除，{rule_refs} 条规则已切至 DIRECT）"
+            ))
+        } else {
+            Ok(format!("已删除策略组 [{clean}]"))
+        }
+    }
+
     /// Parses one or more share links (`qveil://`, `vless://`, `vmess://`, `trojan://`, `hy2://`,
     /// `tuic://`, `ss://`, `ssr://`, `mieru://`, `sudoku://`, `anytls://`, `snell://`, `trusttunnel://`,
     /// `wg://`, `socks5://`, `https://`, `ssh://`, or Base64 bundle) and imports them into the active node matrix.
@@ -1609,7 +3370,12 @@ impl RuntimeEngine {
                 if let Some(pos) = cloned.proxies.iter().position(|existing| existing.name == n.name) {
                     cloned.proxies[pos] = n;
                 } else {
-                    if let Some(g) = cloned.groups.get_mut("Proxy") {
+                    if cloned.groups.is_empty() {
+                        cloned.insert_group_ordered(crate::config::PolicyGroupSpec::new_select(
+                            "Proxy",
+                            vec![n.name.clone(), "DIRECT".to_string()],
+                        ));
+                    } else if let Some(g) = cloned.groups.get_mut("Proxy") {
                         let insert_idx = g.members.iter().position(|m| m == "DIRECT").unwrap_or(g.members.len());
                         g.members.insert(insert_idx, n.name.clone());
                     }
@@ -1797,7 +3563,8 @@ impl RuntimeEngine {
                 let p_cnt = parsed.proxies.len();
                 let r_cnt = parsed.rules.len();
 
-                let compiled = CompiledRouter::compile_full(&parsed.rules, self.compiled_rulesets.read().clone(), None);
+                self.preload_disk_cached_rulesets(&parsed);
+                let compiled = CompiledRouter::compile_full(&parsed.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
                 let mut upstreams = Vec::new();
                 for s in parsed.general.encrypted_dns_servers.iter().chain(parsed.general.dns_servers.iter()) {
                     if let Some(u) = UpstreamDnsSpec::parse_endpoint(s) {
@@ -1818,19 +3585,20 @@ impl RuntimeEngine {
                 let mut grp_sel = self.group_selections.write();
                 grp_sel.clear();
                 for (gname, gspec) in &parsed.groups {
-                    if let Some(first_non_direct) = gspec
-                        .members
-                        .iter()
-                        .find(|m| *m != "DIRECT" && *m != "REJECT")
-                        .or_else(|| gspec.members.first())
-                    {
-                        grp_sel.insert(gname.clone(), first_non_direct.clone());
+                    if let Some(first_member) = gspec.members.first() {
+                        grp_sel.insert(gname.clone(), first_member.clone());
                     }
                 }
                 drop(grp_sel);
 
                 self.profile.store(Arc::new(parsed));
                 self.router.store(Arc::new(compiled));
+                self.route_ip_cache.lock().clear();
+                self.ruleset_refresh_trigger.notify_one();
+                self.route_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+                    nat.clear();
+                }
                 let new_global = self.resolve_global_outbound();
                 *self.global_policy.write() = new_global;
                 self.push_log("INFO", format!("Loaded local Clash YAML profile ({p_cnt} nodes, {r_cnt} rules)"));
@@ -1843,12 +3611,34 @@ impl RuntimeEngine {
             }
         }
 
+        if trimmed.starts_with('{') {
+            if let Ok(mut json_prof) = serde_json::from_str::<HajimiProfile>(trimmed) {
+                if !json_prof.proxies.is_empty() || !json_prof.groups.is_empty() || !json_prof.rules.is_empty() {
+                    let (cur_http, cur_socks) = {
+                        let cur = self.profile.load();
+                        (cur.general.http_port, cur.general.socks_port)
+                    };
+                    json_prof.general.http_port = cur_http;
+                    json_prof.general.socks_port = cur_socks;
+                    let serialized = serde_json::to_string(&json_prof).map_err(|e| e.to_string())?;
+                    self.load_config(&serialized)?;
+                    let loaded = self.profile.load();
+                    return Ok((
+                        loaded.proxies.len(),
+                        loaded.rules.len(),
+                        "Hajimi JSON 完整配置".to_string(),
+                    ));
+                }
+            }
+        }
+
         if trimmed.contains("[Proxy]") || trimmed.contains("[General]") || trimmed.contains("[Rule]") {
             let (cur_http, cur_socks) = {
                 let cur = self.profile.load();
                 (cur.general.http_port, cur.general.socks_port)
             };
             let mut parsed = HajimiProfile::parse_conf(trimmed)?;
+            link_wireguard_sibling_fallbacks(&mut parsed.proxies);
             if parsed.proxies.is_empty() && parsed.rules.is_empty() {
                 return Err("配置文件中未找到有效的 [Proxy] 或 [Rule] 条目".to_string());
             }
@@ -1856,10 +3646,26 @@ impl RuntimeEngine {
             parsed.general.socks_port = cur_socks;
             let p_cnt = parsed.proxies.len();
             let r_cnt = parsed.rules.len();
-            let compiled = CompiledRouter::compile_full(&parsed.rules, self.compiled_rulesets.read().clone(), None);
+            self.preload_disk_cached_rulesets(&parsed);
+            let compiled = CompiledRouter::compile_full(&parsed.rules, self.compiled_rulesets.read().clone(), self.custom_mmdb.read().clone());
+            let mut upstreams = Vec::new();
+            for s in parsed.general.encrypted_dns_servers.iter().chain(parsed.general.dns_servers.iter()) {
+                if let Some(u) = UpstreamDnsSpec::parse_endpoint(s) {
+                    upstreams.push(u);
+                }
+            }
+            if !upstreams.is_empty() {
+                self.dns.update_config(DnsResolverConfig {
+                    upstreams,
+                    timeout: Duration::from_millis(2200),
+                    serve_stale_secs: 3600,
+                    ipv6_enabled: parsed.general.ipv6_dns_enabled,
+                });
+            }
             let node_names: Vec<String> = parsed.proxies.iter().map(|n| n.name.clone()).collect();
             *self.ucb1.lock() = Ucb1NodeScorer::new(node_names, 1.2);
             let mut grp_sel = self.group_selections.write();
+            grp_sel.clear();
             for (gname, gspec) in &parsed.groups {
                 if let Some(first) = gspec.members.first() {
                     grp_sel.insert(gname.clone(), first.clone());
@@ -1868,8 +3674,18 @@ impl RuntimeEngine {
             drop(grp_sel);
             self.profile.store(Arc::new(parsed));
             self.router.store(Arc::new(compiled));
+            self.route_ip_cache.lock().clear();
+            self.ruleset_refresh_trigger.notify_one();
+            self.route_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+                nat.clear();
+            }
             let new_global = self.resolve_global_outbound();
             *self.global_policy.write() = new_global;
+            self.push_log(
+                "INFO",
+                format!("Loaded local Surge/Hajimi .conf profile ({p_cnt} nodes, {r_cnt} rules)"),
+            );
             return Ok((p_cnt, r_cnt, "Surge / Hajimi .conf 配置".to_string()));
         }
 
@@ -1895,7 +3711,19 @@ impl RuntimeEngine {
     }
 
     pub fn set_global_policy(&self, policy: &str) {
-        *self.global_policy.write() = policy.to_string();
+        let prev = {
+            let mut g = self.global_policy.write();
+            let old = g.clone();
+            *g = policy.to_string();
+            old
+        };
+        if prev != policy {
+            self.route_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+                nat.clear();
+            }
+            self.push_log("INFO", format!("Global outbound policy switched '{prev}' -> '{policy}'"));
+        }
     }
 
     pub fn select_group_policy(&self, group_name: &str, policy: &str) -> bool {
@@ -1905,6 +3733,10 @@ impl RuntimeEngine {
                 self.group_selections
                     .write()
                     .insert(group_name.to_string(), policy.to_string());
+                self.route_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut nat) = self.udp_nat_table.try_lock() {
+                    nat.clear();
+                }
                 self.push_log("INFO", format!("Policy group '{group_name}' -> '{policy}'"));
                 return true;
             }
@@ -1951,29 +3783,316 @@ impl RuntimeEngine {
                 })
             })
             .collect();
-        json!({ "proxies": nodes })
+        json!({
+            "proxies": nodes,
+            "group_order": prof.ordered_group_names(),
+        })
+    }
+
+    pub fn ordered_policy_groups(&self) -> Vec<OrderedPolicyGroup> {
+        let prof = self.profile.load();
+        let sels = self.group_selections.read();
+        let order = prof.ordered_group_names();
+        let mut out = Vec::with_capacity(order.len());
+        for gname in order {
+            if let Some(grp) = prof.groups.get(&gname) {
+                let selected = sels
+                    .get(&gname)
+                    .cloned()
+                    .or_else(|| grp.members.first().cloned())
+                    .unwrap_or_default();
+                out.push(OrderedPolicyGroup {
+                    name: gname,
+                    group_type: grp.group_type.clone(),
+                    selected,
+                    members: grp.members.clone(),
+                });
+            }
+        }
+        out
     }
 
     pub fn policy_groups_json(&self) -> Value {
-        let prof = self.profile.load();
-        let sels = self.group_selections.read();
         let mut map = serde_json::Map::new();
-        for (gname, grp) in &prof.groups {
-            let selected = sels
-                .get(gname)
-                .cloned()
-                .or_else(|| grp.members.first().cloned())
-                .unwrap_or_default();
+        for grp in self.ordered_policy_groups() {
             map.insert(
-                gname.clone(),
+                grp.name,
                 json!({
                     "type": grp.group_type,
-                    "selected": selected,
+                    "selected": grp.selected,
                     "members": grp.members,
                 }),
             );
         }
         Value::Object(map)
+    }
+
+    /// Fetches a remote subscription URL (such as Cloudflare HTTP/2 + V2Board panels) and imports it:
+    /// - Filters `198.18.0.0/15` Fake-IPs and resolves real public IPs via `DnsResolverEngine`
+    /// - Supports TLS ALPN `["h2", "http/1.1"]`, `gzip` / `deflate` / `br` decompression, and up to 6 redirects
+    /// - Rotates client User-Agents (`clash.meta/v1.19.10`, `ClashVerge/v2.2.3`, `Surge/3379`,
+    ///   `Shadowrocket/2260`, `v2rayN/7.10`) validating 2xx non-HTML subscription payloads
+    /// - Automatically falls back to tunneling through currently available proxy nodes if Direct fails
+    pub async fn fetch_and_import_subscription(&self, url: &str) -> Result<FetchedSubscriptionResult, String> {
+        self.fetch_and_import_subscription_ext(url, false).await
+    }
+
+    pub async fn fetch_subscription_with_apply(
+        &self,
+        url: &str,
+        apply_to_engine: bool,
+    ) -> Result<FetchedSubscriptionResult, String> {
+        self.fetch_subscription_full(url, false, apply_to_engine).await
+    }
+
+    pub async fn fetch_and_import_subscription_ext(
+        &self,
+        url: &str,
+        skip_tls_verify: bool,
+    ) -> Result<FetchedSubscriptionResult, String> {
+        self.fetch_subscription_full(url, skip_tls_verify, true).await
+    }
+
+    pub async fn fetch_subscription_full(
+        &self,
+        url: &str,
+        skip_tls_verify: bool,
+        apply_to_engine: bool,
+    ) -> Result<FetchedSubscriptionResult, String> {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return Err("订阅链接不能为空".to_string());
+        }
+        let initial_parsed = crate::ruleset::ParsedHttpUrl::parse(clean_url)
+            .map_err(|e| format!("订阅 URL 格式无效: {e}"))?;
+
+        let mut last_direct_err = String::from("直连未返回有效订阅内容");
+
+        // 1. Direct fetch (protected physical socket + Fake-IP filter + real public IP resolution via DnsResolverEngine)
+        for &ua in crate::ruleset::SUBSCRIPTION_USER_AGENTS {
+            let dns = self.dns.clone();
+            let fwmark = self.connector.fwmark;
+            let res = crate::ruleset::fetch_url_with_redirects(
+                clean_url,
+                ua,
+                crate::ruleset::MAX_HTTP_REDIRECTS,
+                false,
+                skip_tls_verify,
+                move |parsed| {
+                    let dns_c = dns.clone();
+                    async move {
+                        let ips = crate::ruleset::resolve_real_public_ips(&dns_c, &parsed.host).await?;
+                        let mut dial_err = std::io::Error::new(
+                            std::io::ErrorKind::AddrNotAvailable,
+                            format!("no reachable IP for {}", parsed.host),
+                        );
+                        for &ip in ips.iter().take(3) {
+                            match hajimi_protocol::carriers::dial_protected_tcp(
+                                SocketAddr::new(ip, parsed.port),
+                                fwmark,
+                            )
+                            .await
+                            {
+                                Ok(tcp) => return Ok(Box::new(tcp) as BoxedByteStream),
+                                Err(e) => dial_err = e,
+                            }
+                        }
+                        Err(dial_err)
+                    }
+                },
+            )
+            .await;
+
+            match res {
+                Ok(resp) => {
+                    if !(200..300).contains(&resp.status) {
+                        last_direct_err = format!("HTTP {} (UA={ua})", resp.status);
+                        continue;
+                    }
+                    let body_text = String::from_utf8_lossy(&resp.body).into_owned();
+                    if body_text.trim().is_empty() {
+                        last_direct_err = format!("响应内容为空 (UA={ua})");
+                        continue;
+                    }
+                    if crate::ruleset::is_html_payload(resp.header("content-type"), &body_text) {
+                        last_direct_err = format!("服务端返回 HTML 拦截页而非订阅配置 (UA={ua})");
+                        continue;
+                    }
+                    let parse_outcome = if apply_to_engine {
+                        self.import_any_local_profile(&body_text, true)
+                    } else {
+                        RuntimeEngine::new().import_any_local_profile(&body_text, true)
+                    };
+                    match parse_outcome {
+                        Ok((proxy_count, rule_count, format_label)) => {
+                            let suggested_filename = derive_subscription_filename(
+                                &initial_parsed,
+                                &resp,
+                                &format_label,
+                            );
+                            self.push_log(
+                                "INFO",
+                                format!(
+                                    "Subscription fetched directly (UA={ua}, {proxy_count} nodes, {rule_count} rules, file={suggested_filename})"
+                                ),
+                            );
+                            return Ok(FetchedSubscriptionResult {
+                                raw_content: body_text,
+                                proxy_count,
+                                rule_count,
+                                format_label,
+                                suggested_filename,
+                                user_agent: ua.to_string(),
+                                via_proxy: None,
+                            });
+                        }
+                        Err(parse_err) => {
+                            last_direct_err = format!("{parse_err} (UA={ua})");
+                            continue;
+                        }
+                    }
+                }
+                Err(io_err) => {
+                    if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                        return Err(io_err.to_string());
+                    }
+                    last_direct_err = io_err.to_string();
+                    break;
+                }
+            }
+        }
+
+        // 2. Proxy tunnel fallback through currently available real outbound nodes
+        let candidate_proxies = self.collect_subscription_fallback_proxies();
+        let mut last_proxy_err: Option<String> = None;
+
+        for proxy_name in candidate_proxies {
+            for &ua in crate::ruleset::SUBSCRIPTION_USER_AGENTS {
+                let p_name = proxy_name.clone();
+                let res = crate::ruleset::fetch_url_with_redirects(
+                    clean_url,
+                    ua,
+                    crate::ruleset::MAX_HTTP_REDIRECTS,
+                    false,
+                    skip_tls_verify,
+                    |parsed| {
+                        let p_c = p_name.clone();
+                        async move {
+                            let target = ProxyTargetAddr::Domain(parsed.host.clone(), parsed.port);
+                            self.open_outbound(&p_c, &target).await
+                        }
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(resp) => {
+                        if !(200..300).contains(&resp.status) {
+                            last_proxy_err = Some(format!("经 [{proxy_name}] 返回 HTTP {} (UA={ua})", resp.status));
+                            continue;
+                        }
+                        let body_text = String::from_utf8_lossy(&resp.body).into_owned();
+                        if body_text.trim().is_empty()
+                            || crate::ruleset::is_html_payload(resp.header("content-type"), &body_text)
+                        {
+                            last_proxy_err = Some(format!("经 [{proxy_name}] 返回空或 HTML 页面 (UA={ua})"));
+                            continue;
+                        }
+                        let parse_outcome = if apply_to_engine {
+                            self.import_any_local_profile(&body_text, true)
+                        } else {
+                            RuntimeEngine::new().import_any_local_profile(&body_text, true)
+                        };
+                        match parse_outcome {
+                            Ok((proxy_count, rule_count, format_label)) => {
+                                let suggested_filename = derive_subscription_filename(
+                                    &initial_parsed,
+                                    &resp,
+                                    &format_label,
+                                );
+                                self.push_log(
+                                    "INFO",
+                                    format!(
+                                        "Subscription fetched via proxy '{proxy_name}' (UA={ua}, {proxy_count} nodes, {rule_count} rules, file={suggested_filename})"
+                                    ),
+                                );
+                                return Ok(FetchedSubscriptionResult {
+                                    raw_content: body_text,
+                                    proxy_count,
+                                    rule_count,
+                                    format_label,
+                                    suggested_filename,
+                                    user_agent: ua.to_string(),
+                                    via_proxy: Some(proxy_name),
+                                });
+                            }
+                            Err(parse_err) => {
+                                last_proxy_err = Some(format!("经 [{proxy_name}] 解析失败: {parse_err}"));
+                                continue;
+                            }
+                        }
+                    }
+                    Err(io_err) => {
+                        if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                            return Err(io_err.to_string());
+                        }
+                        last_proxy_err = Some(format!("经 [{proxy_name}] 连接失败: {io_err}"));
+                        break;
+                    }
+                }
+            }
+        }
+
+        match last_proxy_err {
+            Some(p_err) => Err(format!("直连失败 ({last_direct_err})；代理隧道回退亦未成功 ({p_err})")),
+            None => Err(last_direct_err),
+        }
+    }
+
+    fn collect_subscription_fallback_proxies(&self) -> Vec<String> {
+        let prof = self.profile.load();
+        let lats = self.node_latencies_ms.read();
+        let mut out: Vec<String> = Vec::new();
+        let push_valid = |out: &mut Vec<String>, cand: &str| {
+            if cand.is_empty() || cand == "DIRECT" || cand == "REJECT" {
+                return;
+            }
+            if let Some(node) = prof.proxies.iter().find(|n| n.name == cand) {
+                if !is_placeholder_demo_server(&node.server) && !out.iter().any(|x| x == cand) {
+                    out.push(cand.to_string());
+                }
+            }
+        };
+
+        let global_cur = self.resolve_global_outbound();
+        push_valid(&mut out, &global_cur);
+
+        for grp in self.ordered_policy_groups() {
+            let resolved = self.resolve_policy_chain(&grp.name);
+            push_valid(&mut out, &resolved);
+            push_valid(&mut out, &grp.selected);
+        }
+
+        let mut remaining: Vec<(String, u32)> = prof
+            .proxies
+            .iter()
+            .filter(|n| !is_placeholder_demo_server(&n.server) && !out.iter().any(|x| x == &n.name))
+            .map(|n| {
+                let rtt = lats.get(&n.name).copied().unwrap_or(LATENCY_TIMEOUT_MS - 1);
+                (n.name.clone(), rtt)
+            })
+            .collect();
+        remaining.sort_by_key(|&(_, rtt)| rtt);
+        for (name, rtt) in remaining {
+            if rtt < LATENCY_TIMEOUT_MS {
+                push_valid(&mut out, &name);
+            }
+            if out.len() >= 4 {
+                break;
+            }
+        }
+        out.truncate(4);
+        out
     }
 
     pub fn active_connections_json(&self) -> Vec<ConnectionRecord> {
@@ -2001,11 +4120,195 @@ impl RuntimeEngine {
         false
     }
 
+    pub fn try_synthesize_fake_ip_wire(&self, query_wire: &[u8]) -> Option<Vec<u8>> {
+        let prof_snap = self.profile.load();
+        if !prof_snap.general.fake_ip_enabled {
+            return None;
+        }
+        let parsed_q = hajimi_dns::parse_dns_response(query_wire).ok()?;
+        let qlow = parsed_q.qname.trim_end_matches('.').to_ascii_lowercase();
+        let is_bypass_domain = qlow.is_empty()
+            || qlow == "localhost"
+            || qlow.ends_with(".local")
+            || qlow.ends_with(".lan")
+            || qlow.ends_with(".home.arpa")
+            || qlow.ends_with(".in-addr.arpa")
+            || qlow.ends_with(".ip6.arpa")
+            || qlow.contains("msftconnecttest")
+            || qlow.contains("msftncsi")
+            || prof_snap
+                .proxies
+                .iter()
+                .any(|n| !n.server.is_empty() && n.server.trim_end_matches('.').eq_ignore_ascii_case(&qlow));
+
+        if is_bypass_domain {
+            return None;
+        }
+        if parsed_q.qtype == 1 {
+            let fake_v4 = self.dns.allocate_fake_ip(&qlow);
+            hajimi_dns::build_fake_ip_a_reply(query_wire, fake_v4, 15)
+        } else if matches!(parsed_q.qtype, 28 | 64 | 65) {
+            hajimi_dns::build_fake_ip_a_reply(query_wire, std::net::Ipv4Addr::UNSPECIFIED, 15)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) async fn handle_tun_tcp_dns_session(&self, mut client: BoxedByteStream, initial_payload: Vec<u8>) {
+        let mut rx_buf = initial_payload;
+        let mut tmp = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            while rx_buf.len() < 2 {
+                match tokio::time::timeout_at(deadline, client.read(&mut tmp)).await {
+                    Ok(Ok(n)) if n > 0 => rx_buf.extend_from_slice(&tmp[..n]),
+                    _ => return,
+                }
+            }
+            let qlen = u16::from_be_bytes([rx_buf[0], rx_buf[1]]) as usize;
+            if !(12..=4096).contains(&qlen) {
+                return;
+            }
+            while rx_buf.len() < 2 + qlen {
+                match tokio::time::timeout_at(deadline, client.read(&mut tmp)).await {
+                    Ok(Ok(n)) if n > 0 => rx_buf.extend_from_slice(&tmp[..n]),
+                    _ => return,
+                }
+            }
+            let query_wire: Vec<u8> = rx_buf.drain(..2 + qlen).skip(2).collect();
+            let reply_opt = if let Some(fake_rep) = self.try_synthesize_fake_ip_wire(&query_wire) {
+                Some(fake_rep)
+            } else {
+                self.exchange_tun_dns_with_proxy_fallback(&query_wire).await.ok()
+            };
+            let Some(reply) = reply_opt else { return };
+            let mut framed = Vec::with_capacity(2 + reply.len());
+            framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&reply);
+            if client.write_all(&framed).await.is_err() || client.flush().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Strictly leak-free DNS resolution for TUN UDP & TCP port 53:
+    /// - When `should_proxy == true` (`global` mode, or `rule` mode where domain does NOT match `DIRECT`),
+    ///   queries `1.1.1.1:53` / `8.8.8.8:53` EXCLUSIVELY through the encrypted proxy outbound (TCP & UDP),
+    ///   NEVER falling back to physical-NIC domestic `223.5.5.5` / `119.29.29.29` ISP DNS!
+    pub async fn exchange_tun_dns_with_proxy_fallback(&self, query_wire: &[u8]) -> Result<Vec<u8>, String> {
+        if query_wire.len() < 12 || query_wire.len() > 4096 {
+            return Err("invalid DNS query length".to_string());
+        }
+        let parsed_opt = hajimi_dns::parse_dns_response(query_wire).ok();
+        if let Some(ref pq) = parsed_opt {
+            let qlow = pq.qname.trim_end_matches('.').to_ascii_lowercase();
+            let tx_id = u16::from_be_bytes([query_wire[0], query_wire[1]]);
+            if let Some((cached, _)) = self.dns.wire_cache.lookup(&qlow, pq.qtype, tx_id, false) {
+                return Ok(cached);
+            }
+        }
+
+        let mode = self.outbound_mode.read().clone();
+        let should_proxy = if mode == "direct" {
+            false
+        } else if mode == "global" {
+            true
+        } else if let Some(ref pq) = parsed_opt {
+            let qlow = pq.qname.trim_end_matches('.');
+            let is_node_srv = self
+                .profile
+                .load()
+                .proxies
+                .iter()
+                .any(|n| !n.server.is_empty() && n.server.trim_end_matches('.').eq_ignore_ascii_case(qlow));
+            if is_node_srv
+                || self
+                    .matches_general_skip_proxy(&ProxyTargetAddr::Domain(qlow.to_string(), 53))
+                    .is_some()
+            {
+                false
+            } else {
+                let dec = self.router.load().evaluate_ext(Some(qlow), None, None, None);
+                let resolved_pol = self.resolve_policy_chain(&dec.policy);
+                if resolved_pol.eq_ignore_ascii_case("REJECT") {
+                    return Ok(build_servfail_dns_reply(query_wire));
+                }
+                !resolved_pol.eq_ignore_ascii_case("DIRECT")
+            }
+        } else {
+            true
+        };
+
+        if !should_proxy {
+            return self.dns.exchange_raw_dns_query(query_wire).await;
+        }
+
+        let outbound = self.resolve_global_outbound();
+        if outbound == "DIRECT" {
+            return self.dns.exchange_raw_dns_query(query_wire).await;
+        }
+        if outbound == "REJECT" {
+            return Ok(build_servfail_dns_reply(query_wire));
+        }
+
+        for resolver_ip in [[1u8, 1, 1, 1], [8u8, 8, 8, 8]] {
+            let dns_target = ProxyTargetAddr::Ip(SocketAddr::from((resolver_ip, 53)));
+            let tcp_dns_fut = async {
+                let mut s = self.open_outbound(&outbound, &dns_target).await?;
+                let mut framed = Vec::with_capacity(2 + query_wire.len());
+                framed.extend_from_slice(&(query_wire.len() as u16).to_be_bytes());
+                framed.extend_from_slice(query_wire);
+                s.write_all(&framed).await?;
+                s.flush().await?;
+                let mut len_b = [0u8; 2];
+                s.read_exact(&mut len_b).await?;
+                let rlen = u16::from_be_bytes(len_b) as usize;
+                if !(12..=8192).contains(&rlen) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad TCP DNS len"));
+                }
+                let mut resp = vec![0u8; rlen];
+                s.read_exact(&mut resp).await?;
+                let _ = s.shutdown().await;
+                Ok::<Vec<u8>, std::io::Error>(resp)
+            };
+            if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_millis(2200), tcp_dns_fut).await {
+                if let (Some(ref pq), Ok(parsed_resp)) = (&parsed_opt, hajimi_dns::parse_dns_response(&resp)) {
+                    let qlow = pq.qname.trim_end_matches('.').to_ascii_lowercase();
+                    self.dns
+                        .wire_cache
+                        .insert(&qlow, pq.qtype, resp.clone(), parsed_resp.ttl_offsets, parsed_resp.min_ttl, 3600);
+                }
+                return Ok(resp);
+            }
+        }
+
+        // Secondary proxy path: UDP DNS over the active proxy node (`1.1.1.1:53`)
+        let udp_dns_target = ProxyTargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 53)));
+        let udp_dns_fut = async {
+            let sess = self.open_outbound_udp(&outbound, &udp_dns_target).await?;
+            sess.send_to(query_wire, &udp_dns_target).await?;
+            let (resp, _) = sess.recv_from().await?;
+            Ok::<Vec<u8>, std::io::Error>(resp)
+        };
+        if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_millis(1800), udp_dns_fut).await {
+            return Ok(resp);
+        }
+
+        // Strict anti-leak guarantee: return SERVFAIL rather than leaking proxied DNS queries over ISP NIC!
+        Ok(build_servfail_dns_reply(query_wire))
+    }
+
+    pub fn export_profile_json_pretty(&self) -> Result<String, String> {
+        let prof = self.profile.load();
+        serde_json::to_string_pretty(&**prof).map_err(|e| e.to_string())
+    }
+
     pub fn current_profile_json(&self) -> Value {
         let prof = self.profile.load();
         json!({
             "general": prof.general,
             "proxy_count": prof.proxies.len(),
+            "proxies": prof.proxies,
             "rule_count": prof.rules.len(),
             "rules": prof.rules,
         })
@@ -2013,11 +4316,12 @@ impl RuntimeEngine {
 
     pub fn flush_dns(&self) {
         self.dns.flush_caches();
+        self.route_ip_cache.lock().clear();
         self.push_log("INFO", "Flushed encrypted DNS & Fake-IP caches");
     }
 
     pub fn recent_logs(&self) -> Vec<String> {
-        self.logs.lock().iter().cloned().collect()
+        self.log_hub.recent_formatted()
     }
 
     pub fn attach_tun_handle(self: &Arc<Self>, handle: i64, mtu: u16) {
@@ -2432,8 +4736,8 @@ rules:
         }
     }
 
-    #[test]
-    fn test_strict_rule_global_direct_isolation_ignores_reject_rules_in_global_mode() {
+    #[tokio::test]
+    async fn test_strict_rule_global_direct_isolation_ignores_reject_rules_in_global_mode() {
         let pk = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [0x7Au8; 32]);
         let yaml = format!(r#"
 proxies:
@@ -2459,31 +4763,35 @@ rules:
         assert_eq!(r_cnt, 3);
         assert_eq!(engine.resolve_global_outbound(), "Tokyo-QVeil-01");
 
+        // First member of `🚀 节点选择` (`DIRECT`) is preserved in rule mode!
+        let grps = engine.ordered_policy_groups();
+        assert_eq!(grps[0].selected, "DIRECT");
+
         // In `global` mode, `ads.example.org` (which has a REJECT rule!) MUST route to `Tokyo-QVeil-01`!
         engine.set_outbound_mode("global");
         let mut t_ads = ProxyTargetAddr::Domain("ads.example.org".to_string(), 443);
         assert_eq!(
-            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_ads, false),
+            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_ads, false).await,
             "Tokyo-QVeil-01"
         );
         // LAN / private IP in `global` mode MUST bypass straight to `DIRECT`!
         let mut t_lan = ProxyTargetAddr::Ip("192.168.1.1:80".parse().unwrap());
         assert_eq!(
-            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_lan, false),
+            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_lan, false).await,
             "DIRECT"
         );
 
         // In `direct` mode, everything routes `DIRECT`!
         engine.set_outbound_mode("direct");
         assert_eq!(
-            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_ads, false),
+            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_ads, false).await,
             "DIRECT"
         );
 
         // In `rule` mode, `ads.example.org` hits `REJECT`!
         engine.set_outbound_mode("rule");
         assert_eq!(
-            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_ads, false),
+            engine.route_udp_target("198.18.0.1:54321".parse().unwrap(), &mut t_ads, false).await,
             "REJECT"
         );
     }
@@ -2557,8 +4865,20 @@ rules:
         anti_eng.set_outbound_mode("global");
         assert_eq!(
             anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Domain("ccf.122226.xyz".to_string(), 53), "tun-tcp"),
-            Some("TUN-DNS-DIRECT")
+            Some("PROXY-SERVER-DIRECT")
         );
+        // Zero-DNS-Leak guarantee: arbitrary TUN port-53 DNS MUST NEVER bypass DIRECT!
+        assert_eq!(
+            anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Ip("8.8.8.8:53".parse().unwrap()), "tun-tcp"),
+            None
+        );
+        assert_eq!(
+            anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Ip("119.29.29.29:53".parse().unwrap()), "tun-udp"),
+            None
+        );
+        assert!(is_known_dns_leak_endpoint(&ProxyTargetAddr::Ip("223.5.5.5:443".parse().unwrap())));
+        assert!(is_known_dns_leak_endpoint(&ProxyTargetAddr::Domain("doh.pub".to_string(), 443)));
+        assert!(is_known_dns_leak_endpoint(&ProxyTargetAddr::Ip("119.29.29.29:853".parse().unwrap())));
         assert_eq!(
             anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Domain("ccf.122226.xyz".to_string(), 443), "tun-tcp"),
             Some("PROXY-SERVER-DIRECT")
@@ -2598,5 +4918,26 @@ rules:
         assert!(stack.pop_udp_intercept().is_none(), "Multicast/broadcast/self-IP UDP must NEVER trigger TUN UDP relay!");
         assert_eq!(eng.snapshot().total_uplink_bytes, 0);
         assert_eq!(eng.snapshot().uplink_bytes_per_sec, 0);
+    }
+
+    #[test]
+    fn test_clear_logs_resumes_recording_past_ring_cap() {
+        let engine = RuntimeEngine::new();
+        for i in 0..(KERNEL_LOG_CAPACITY + 150) {
+            engine.push_log("INFO", format!("entry-{i}"));
+        }
+        assert_eq!(engine.recent_logs().len(), KERNEL_LOG_CAPACITY);
+        let rev_before = engine.log_revision();
+        engine.clear_logs();
+        assert!(engine.recent_logs().is_empty());
+        assert!(engine.log_revision() > rev_before);
+        engine.set_global_policy("VMess-AEAD");
+        engine.push_log("WARN", "fresh-after-clear-1");
+        engine.push_log("ERROR", "fresh-after-clear-2");
+        let after = engine.recent_logs();
+        assert_eq!(after.len(), 3);
+        assert!(after[0].contains("VMess-AEAD"));
+        assert!(after[1].contains("fresh-after-clear-1"));
+        assert!(after[2].contains("fresh-after-clear-2"));
     }
 }

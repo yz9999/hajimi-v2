@@ -82,8 +82,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_decorations(false)
-        .with_inner_size([1240.0_f32, 790.0_f32])
-        .with_min_inner_size([980.0_f32, 640.0_f32])
+        .with_inner_size([930.0_f32, 592.0_f32])
+        .with_min_inner_size([735.0_f32, 480.0_f32])
         .with_title("Hajimi Desktop v0.9.4");
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
@@ -106,4 +106,58 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(HajimiApp::new(cc, flags)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pages::proxies::{NodeSortMode, ProxiesPageState};
+    use crate::state::UiRuntimeCache;
+    use crate::theme::{NavLayoutMode, ThemeManager};
+    use hajimi_core::RuntimeEngine;
+
+    #[test]
+    fn test_fix2_global_and_rule_default_sort_mode_is_original_order() {
+        let st = ProxiesPageState::default();
+        assert!(st.global_sort_mode == NodeSortMode::OriginalOrder);
+        assert!(st.rule_sort_mode == NodeSortMode::OriginalOrder);
+        assert_eq!(st.global_sort_mode.label(), "原始顺序");
+        assert_eq!(st.rule_sort_mode.label(), "原始顺序");
+    }
+
+    #[test]
+    fn test_fix3_ui_runtime_cache_preserves_exact_group_declaration_order() {
+        let eng = RuntimeEngine::new();
+        eng.import_any_local_profile(
+            r#"
+[Proxy]
+N1 = ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=p
+[Proxy Group]
+Omega = select, N1
+Beta = select, N1
+Proxy = select, Omega, N1
+Alpha = url-test, N1
+[Rule]
+FINAL, Omega
+"#,
+            true,
+        )
+        .unwrap();
+        let cache = UiRuntimeCache::new(&eng);
+        let group_names: Vec<&str> = cache.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(group_names, vec!["Omega", "Beta", "Proxy", "Alpha"]);
+    }
+
+    #[test]
+    fn test_fix4_default_theme_is_31_rainbow_frame_with_standard_sidebar() {
+        let mgr = ThemeManager::new();
+        let active = &mgr.themes[mgr.active_idx];
+        assert_eq!(active.code, "#31");
+        assert!(active.name.contains("彩虹画框"));
+        assert_eq!(
+            NavLayoutMode::from_layout_code(&active.layout_style),
+            NavLayoutMode::StandardSidebar
+        );
+        assert_eq!(mgr.palette().nav_layout, NavLayoutMode::StandardSidebar);
+        assert_eq!(mgr.palette().nav_layout.label(), "L1 宽栏导航");
+    }
 }

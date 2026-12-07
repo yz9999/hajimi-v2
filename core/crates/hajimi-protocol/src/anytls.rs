@@ -250,28 +250,42 @@ pub async fn establish_anytls_stream(
 }
 
 pub async fn establish_anytls_stream_for_endpoint(
-    mut inner: BoxedByteStream,
+    inner: BoxedByteStream,
     endpoint_key: &str,
     password: &str,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
+    establish_anytls_stream_versioned(inner, endpoint_key, password, 2, target).await
+}
+
+pub async fn establish_anytls_stream_versioned(
+    mut inner: BoxedByteStream,
+    endpoint_key: &str,
+    password: &str,
+    version: u8,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
     let scheme = cached_scheme_for_endpoint(endpoint_key);
+    let is_v1 = version == 1;
 
     // 1. Authentication preface (Packet 0): SHA256(password) + 2B BE pad_len + padding0
     let mut sha = Sha256::new();
     Md5Digest::update(&mut sha, password.as_bytes());
     let pwd_hash = Md5Digest::finalize(sha);
 
-    let auth_pad_len: u16 = scheme.sample_padding0();
+    let auth_pad_len: u16 = if is_v1 { 0 } else { scheme.sample_padding0() };
     let mut wire_init = Vec::with_capacity(34 + (auth_pad_len as usize) + 512);
     wire_init.extend_from_slice(&pwd_hash);
     wire_init.extend_from_slice(&auth_pad_len.to_be_bytes());
     wire_init.resize(wire_init.len() + (auth_pad_len as usize), 0);
 
-    // 2. Packet 1: cmdSettings(stream=0) + cmdSYN(stream=1) + cmdPSH(stream=1, socks_addr) + cmdWaste to match rule 1
+    // 2. Packet 1: AnyTLS v2 sends cmdSettings(stream=0) + cmdSYN(1) + cmdPSH(1, addr) + cmdWaste;
+    // historical AnyTLS v1 omits cmdSettings and sends cmdSYN(1) + cmdPSH(1, addr).
     let pkt1_start = wire_init.len();
-    let settings_str = format!("v=2\nclient=hajimi-desktop/0.9.4\npadding-md5={}", scheme.raw_md5);
-    wire_init.extend_from_slice(&encode_anytls_frame(CMD_SETTINGS, 0, settings_str.as_bytes()));
+    if !is_v1 {
+        let settings_str = format!("v=2\nclient=hajimi-desktop/0.9.4\npadding-md5={}", scheme.raw_md5);
+        wire_init.extend_from_slice(&encode_anytls_frame(CMD_SETTINGS, 0, settings_str.as_bytes()));
+    }
     wire_init.extend_from_slice(&encode_anytls_frame(CMD_SYN, 1, &[]));
 
     let mut addr = Vec::with_capacity(64);

@@ -3,14 +3,17 @@
 use crate::components::sidebar::render_sidebar;
 use crate::components::titlebar::render_frameless_titlebar;
 use crate::components::tun_modal::{render_tun_wizard_modal, TunModalOutcome};
-use crate::components::widgets::soft_button;
+use crate::components::widgets::{modal_window_frame, render_modal_backdrop, soft_button};
 use crate::pages::dashboard::{render_dashboard, DashboardEvent, DashboardProps};
 use crate::pages::monitor::{
     render_connections_page, render_diagnostics_page, render_logs_page, render_themes_page,
     ConnectionsEvent, LogsEvent, MonitorState,
 };
-use crate::pages::profiles::{render_profiles_page, ProfilesEvent, ProfilesPageState};
-use crate::pages::proxies::{render_proxies_page, NodeConfigForm, ProxiesEvent, ProxiesPageState};
+use crate::pages::profiles::{
+    render_profiles_page, ProfilesEvent, ProfilesPageState, SavedSubscriptionEntry,
+    SubscriptionStoreFile,
+};
+use crate::pages::proxies::{render_proxies_page, NodeConfigForm, PolicyGroupForm, ProxiesEvent, ProxiesPageState};
 use crate::pages::rules_dns::{render_dns_page, render_rules_page, DnsEvent, RulesDnsState, RulesEvent};
 use crate::platform;
 use crate::state::{parse_rules_from_conf, NavPage, RuleViewRow, UiRuntimeCache};
@@ -19,7 +22,7 @@ use eframe::egui::{
     self, Align, Color32, FontData, FontDefinitions, FontFamily, Layout, Margin, Pos2, Rect,
     RichText, Rounding, Sense, Stroke, Vec2,
 };
-use hajimi_core::{DnsSettingsView, RuntimeEngine, TrafficMorphMode};
+use hajimi_core::{DnsSettingsView, FetchedSubscriptionResult, RuntimeEngine, TrafficMorphMode};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CONF_TEXT: &str = include_str!("../../hajimi.example.conf");
+
+#[derive(Debug, Clone)]
+struct SubFetchJob {
+    url: String,
+    preferred_name: Option<String>,
+    existing_filename: Option<String>,
+    apply_to_engine: bool,
+    is_auto: bool,
+}
+
+fn current_local_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day_s = (secs + 8 * 3600) % 86400;
+    format!("{:02}:{:02}:{:02}", (day_s / 3600) % 24, (day_s % 3600) / 60, day_s % 60)
+}
 
 pub struct StartupFlags {
     pub auto_enable_tun: bool,
@@ -54,10 +75,18 @@ pub struct HajimiApp {
 
     sys_proxy_enabled: bool,
     tun_enabled: bool,
+    tun_activating: Arc<AtomicBool>,
+    tun_async_result: Arc<Mutex<Option<Result<String, String>>>>,
+    pending_startup_tun: bool,
     autostart_enabled: bool,
     show_tun_wizard: bool,
     tun_wizard_last_err: Option<String>,
     testing_latency: Arc<AtomicBool>,
+    fetching_sub: Arc<AtomicBool>,
+    sub_fetch_result: Arc<Mutex<Option<(SubFetchJob, Result<FetchedSubscriptionResult, String>)>>>,
+    pending_sub_jobs: VecDeque<SubFetchJob>,
+    last_auto_sub_check: Instant,
+    cache_dirty_async: Arc<AtomicBool>,
 
     show_cmd_palette: bool,
     cmd_palette_query: String,
@@ -113,6 +142,16 @@ impl HajimiApp {
 
         let conf_text = fs::read_to_string(&conf_path).unwrap_or_else(|_| DEFAULT_CONF_TEXT.to_string());
         let engine = RuntimeEngine::new();
+        let cache_dirty_async = Arc::new(AtomicBool::new(false));
+        {
+            let wakeup_ctx = cc.egui_ctx.clone();
+            let wakeup_dirty = cache_dirty_async.clone();
+            engine.set_log_wakeup(Arc::new(move || {
+                wakeup_dirty.store(true, Ordering::Release);
+                wakeup_ctx.request_repaint();
+            }));
+        }
+        let _ = engine.try_load_mmdb_from_dir(&data_dir);
         let _ = engine.load_config(&conf_text);
         let _ = engine.start();
 
@@ -126,31 +165,26 @@ impl HajimiApp {
             }
         }
 
-        let mut tun_enabled = false;
-        let mut show_tun_wizard = flags.open_wizard;
-        let mut tun_wizard_last_err = None;
-        let mut init_banner: Option<String> = None;
-
-        if flags.auto_enable_tun {
-            match platform::try_activate_tun(&engine, &data_dir) {
-                Ok(msg) => {
-                    tun_enabled = true;
-                    init_banner = Some(msg);
-                }
-                Err(err) => {
-                    show_tun_wizard = true;
-                    tun_wizard_last_err = Some(err.clone());
-                    init_banner = Some(format!("TUN 启动引导: {err}"));
-                }
-            }
-        }
+        let tun_enabled = false;
+        let show_tun_wizard = flags.open_wizard;
+        let tun_wizard_last_err = None;
+        let init_banner: Option<String> = if flags.auto_enable_tun {
+            Some("正在后台激活 TUN 虚拟网卡...".to_string())
+        } else {
+            None
+        };
 
         let mut theme_mgr = ThemeManager::new();
         theme_mgr.sync_visuals_if_needed(&cc.egui_ctx);
         let cache = UiRuntimeCache::new(&engine);
 
         let mut profiles_st = ProfilesPageState::default();
-        profiles_st.profile_editor_text = conf_text.clone();
+        let sub_store_path = data_dir.join("subscriptions.json");
+        if let Ok(raw_subs) = fs::read_to_string(&sub_store_path) {
+            if let Ok(parsed_store) = serde_json::from_str::<SubscriptionStoreFile>(&raw_subs) {
+                profiles_st.sub_store = parsed_store;
+            }
+        }
 
         let mut rules_dns_st = RulesDnsState::default();
         rules_dns_st.cached_rules = parse_rules_from_conf(&conf_text);
@@ -170,10 +204,18 @@ impl HajimiApp {
             up_history,
             sys_proxy_enabled: false,
             tun_enabled,
+            tun_activating: Arc::new(AtomicBool::new(false)),
+            tun_async_result: Arc::new(Mutex::new(None)),
+            pending_startup_tun: flags.auto_enable_tun,
             autostart_enabled: false,
             show_tun_wizard,
             tun_wizard_last_err,
             testing_latency: Arc::new(AtomicBool::new(false)),
+            fetching_sub: Arc::new(AtomicBool::new(false)),
+            sub_fetch_result: Arc::new(Mutex::new(None)),
+            pending_sub_jobs: VecDeque::new(),
+            last_auto_sub_check: Instant::now(),
+            cache_dirty_async,
             show_cmd_palette: false,
             cmd_palette_query: String::new(),
             cmd_palette_focus_pending: false,
@@ -244,6 +286,57 @@ impl HajimiApp {
         }
     }
 
+    fn save_subscription_store(&self) {
+        let path = self.data_dir.join("subscriptions.json");
+        if let Ok(json_s) = serde_json::to_string_pretty(&self.profiles_st.sub_store) {
+            let _ = fs::write(path, json_s);
+        }
+    }
+
+    fn enqueue_sub_job(&mut self, job: SubFetchJob, ctx: &egui::Context) {
+        self.pending_sub_jobs.push_back(job);
+        self.kick_next_sub_job(ctx);
+    }
+
+    fn kick_next_sub_job(&mut self, ctx: &egui::Context) {
+        if self.fetching_sub.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(job) = self.pending_sub_jobs.pop_front() else {
+            self.profiles_st.updating_sub_url = None;
+            return;
+        };
+        if self.fetching_sub.swap(true, Ordering::SeqCst) {
+            self.pending_sub_jobs.push_front(job);
+            return;
+        }
+        self.profiles_st.fetching_remote_sub = true;
+        self.profiles_st.updating_sub_url = Some(job.url.clone());
+        if !job.is_auto {
+            self.profiles_st.sub_feedback = None;
+            self.set_banner(format!("正在同步订阅 {} ...", job.preferred_name.as_deref().unwrap_or(&job.url)));
+        }
+        let eng = self.engine.clone();
+        let busy_flag = self.fetching_sub.clone();
+        let out_slot = self.sub_fetch_result.clone();
+        let dirty_flag = self.cache_dirty_async.clone();
+        let ctx_c = ctx.clone();
+        let url_to_fetch = job.url.clone();
+        let apply_now = job.apply_to_engine;
+
+        self.engine.spawn_async(async move {
+            let res = eng.fetch_subscription_with_apply(&url_to_fetch, apply_now).await;
+            if res.is_ok() && apply_now {
+                dirty_flag.store(true, Ordering::SeqCst);
+            }
+            if let Ok(mut slot) = out_slot.lock() {
+                *slot = Some((job, res));
+            }
+            busy_flag.store(false, Ordering::SeqCst);
+            ctx_c.request_repaint();
+        });
+    }
+
     fn refresh_saved_profiles(&mut self) {
         let dir = self.data_dir.join("profiles");
         let _ = fs::create_dir_all(&dir);
@@ -281,19 +374,31 @@ impl HajimiApp {
                         if let Some((k, v)) = map.iter().next() {
                             let kind_norm = match k.as_str() {
                                 "DomainSuffix" | "domain-suffix" => "DOMAIN-SUFFIX",
-                                "DomainExact" | "domain" => "DOMAIN",
+                                "Domain" | "DomainExact" | "domain" => "DOMAIN",
                                 "DomainKeyword" | "domain-keyword" => "DOMAIN-KEYWORD",
+                                "GeoSite" | "geosite" => "GEOSITE",
                                 "IpCidr" | "ip-cidr" => "IP-CIDR",
                                 "GeoIp" | "geoip" => "GEOIP",
                                 "ProcessName" | "process-name" => "PROCESS-NAME",
                                 "DstPort" | "dst-port" => "DST-PORT",
+                                "NetworkProto" | "network" => "NETWORK",
                                 "RuleSet" | "rule-set" => "RULE-SET",
                                 other => other,
                             };
-                            let pat = v
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| v.to_string());
+                            let pat = if let Some(s) = v.as_str() {
+                                s.to_string()
+                            } else if let Some(obj) = v.as_object() {
+                                if let (Some(net), Some(plen)) = (
+                                    obj.get("network").and_then(|x| x.as_str()),
+                                    obj.get("prefix_len").and_then(|x| x.as_u64()),
+                                ) {
+                                    format!("{net}/{plen}")
+                                } else {
+                                    v.to_string()
+                                }
+                            } else {
+                                v.to_string()
+                            };
                             rows.push(RuleViewRow {
                                 kind: kind_norm.to_string(),
                                 pattern: pat,
@@ -310,18 +415,20 @@ impl HajimiApp {
     }
 
     fn persist_rule_insert_to_conf(&mut self, rule_line: &str) {
-        let mut txt = self.profiles_st.profile_editor_text.clone();
-        if let Some(pos) = txt.find("[Rule]") {
-            let insert_at = pos + "[Rule]".len();
-            txt.insert_str(insert_at, &format!("\n{rule_line}"));
-            self.profiles_st.profile_editor_text = txt.clone();
-            let _ = fs::write(&self.conf_path, &txt);
-        } else if let Some(pos) = txt.find("\nrules:") {
-            let insert_at = pos + "\nrules:".len();
-            txt.insert_str(insert_at, &format!("\n  - {rule_line}"));
-            self.profiles_st.profile_editor_text = txt.clone();
-            let _ = fs::write(&self.conf_path, &txt);
+        if let Ok(mut txt) = fs::read_to_string(&self.conf_path) {
+            if let Some(pos) = txt.find("[Rule]") {
+                let insert_at = pos + "[Rule]".len();
+                txt.insert_str(insert_at, &format!("\n{rule_line}"));
+                let _ = fs::write(&self.conf_path, &txt);
+                return;
+            } else if let Some(pos) = txt.find("\nrules:") {
+                let insert_at = pos + "\nrules:".len();
+                txt.insert_str(insert_at, &format!("\n  - {rule_line}"));
+                let _ = fs::write(&self.conf_path, &txt);
+                return;
+            }
         }
+        self.persist_active_profile_to_disk();
     }
 
     pub fn import_local_file(&mut self, src_path: &Path, save_to_library: bool) {
@@ -351,8 +458,9 @@ impl HajimiApp {
                 if self.profiles_st.local_import_apply_rules
                     && (fmt_label.contains("YAML") || fmt_label.contains(".conf"))
                 {
-                    self.profiles_st.profile_editor_text = raw.clone();
                     let _ = fs::write(&self.conf_path, &raw);
+                } else {
+                    self.persist_active_profile_to_disk();
                 }
                 self.sync_rules_from_engine();
                 self.sync_dns_from_engine();
@@ -361,11 +469,89 @@ impl HajimiApp {
                     .file_name()
                     .map(|f| f.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src_path.display().to_string());
-                self.set_banner(format!(
-                    "已加载 [{fname}] · {fmt_label}（{p_cnt} 个节点 / {r_cnt} 条规则）"
-                ));
+                self.profiles_st.sub_store.active_filename = Some(fname.clone());
+                self.profiles_st.sub_url_input.clear();
+                self.save_subscription_store();
+                let ok_msg = format!(
+                    "✓ 已加载 [{fname}] · {fmt_label}（{p_cnt} 个节点 / {r_cnt} 条规则）"
+                );
+                self.profiles_st.sub_feedback = Some((true, ok_msg.clone()));
+                self.set_banner(ok_msg);
             }
             Err(e) => self.set_banner(format!("解析本地文件失败: {e}")),
+        }
+    }
+
+    fn spawn_tun_activation(&mut self, ctx: &egui::Context) {
+        if self.tun_enabled || self.tun_activating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.tun_wizard_last_err = None;
+        self.set_banner("正在后台创建 TUN 虚拟网卡并配置防环路系统路由...");
+        let eng = self.engine.clone();
+        let dir = self.data_dir.clone();
+        let active_flag = self.tun_activating.clone();
+        let res_slot = self.tun_async_result.clone();
+        let ctx_c = ctx.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("hajimi-tun-activator".to_string())
+            .spawn(move || {
+                let res = platform::try_activate_tun(&eng, &dir);
+                if let Ok(mut g) = res_slot.lock() {
+                    *g = Some(res);
+                }
+                active_flag.store(false, Ordering::SeqCst);
+                ctx_c.request_repaint();
+            });
+    }
+
+    fn spawn_unix_service_install_and_activate(&mut self, ctx: &egui::Context) {
+        #[cfg(not(windows))]
+        {
+            if self.tun_activating.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.tun_wizard_last_err = None;
+            self.set_banner("请在系统弹窗中确认管理员授权以启用特权守护服务...");
+            let eng = self.engine.clone();
+            let dir = self.data_dir.clone();
+            let active_flag = self.tun_activating.clone();
+            let res_slot = self.tun_async_result.clone();
+            let ctx_c = ctx.clone();
+
+            let _ = std::thread::Builder::new()
+                .name("hajimi-unix-elevate".to_string())
+                .spawn(move || {
+                    let res = platform::install_and_start_unix_service_blocking(&dir)
+                        .and_then(|()| platform::try_activate_tun(&eng, &dir));
+                    if let Ok(mut g) = res_slot.lock() {
+                        *g = Some(res);
+                    }
+                    active_flag.store(false, Ordering::SeqCst);
+                    ctx_c.request_repaint();
+                });
+        }
+        #[cfg(windows)]
+        {
+            let _ = ctx;
+        }
+    }
+
+    fn handle_windows_uac_relaunch(&mut self, ctx: &egui::Context) {
+        // Release proxy ports BEFORE spawning the elevated instance so it binds 7890/7891 with zero conflict!
+        self.engine.stop();
+        if platform::relaunch_self_elevated_for_tun(&self.data_dir) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            let _ = self.engine.start();
+            self.set_banner("已取消 UAC 管理员提权授权");
+        }
+    }
+
+    fn persist_active_profile_to_disk(&mut self) {
+        if let Ok(json_text) = self.engine.export_profile_json_pretty() {
+            let _ = fs::write(&self.conf_path, &json_text);
         }
     }
 
@@ -373,32 +559,38 @@ impl HajimiApp {
         if self.testing_latency.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.set_banner("正在执行全节点延迟测试...");
         let eng = self.engine.clone();
         let flag = self.testing_latency.clone();
+        let dirty_flag = self.cache_dirty_async.clone();
         let banner = self.banner_msg.clone();
         let ctx_c = ctx.clone();
         self.engine.spawn_async(async move {
             let map = eng.probe_all_nodes_latency().await;
+            let ok_cnt = map
+                .values()
+                .filter(|&&v| v < hajimi_core::LATENCY_TIMEOUT_MS)
+                .count();
+            let timeout_cnt = map.len().saturating_sub(ok_cnt);
             flag.store(false, Ordering::SeqCst);
+            dirty_flag.store(true, Ordering::SeqCst);
             if let Ok(mut b) = banner.lock() {
-                *b = Some(format!("并发测速完成：{} 个可达节点已更新延迟", map.len()));
+                *b = Some(if timeout_cnt == 0 {
+                    format!("延迟测试完成：全部 {ok_cnt} 个节点可达")
+                } else {
+                    format!("延迟测试完成：{ok_cnt} 个节点可达，{timeout_cnt} 个超时")
+                });
             }
             ctx_c.request_repaint();
         });
     }
 
     fn handle_open_edit_node(&mut self, node_name: &str) {
-        let prof = self.engine.current_profile_json();
-        if let Some(arr) = prof.get("proxies").and_then(|v| v.as_array()) {
-            if let Some(found) = arr
-                .iter()
-                .find(|item| item.get("name").and_then(|x| x.as_str()) == Some(node_name))
-            {
-                self.proxies_st.form = NodeConfigForm::from_node_json(found);
-                self.proxies_st.modal_err = None;
-                self.proxies_st.show_node_modal = true;
-                return;
-            }
+        if let Some(spec) = self.engine.get_outbound_node(node_name) {
+            self.proxies_st.form = NodeConfigForm::from_node_spec(&spec);
+            self.proxies_st.modal_err = None;
+            self.proxies_st.show_node_modal = true;
+            return;
         }
         self.set_banner(format!("未找到节点 [{node_name}] 的配置项"));
     }
@@ -430,6 +622,7 @@ impl HajimiApp {
             Ok(saved_name) => {
                 self.proxies_st.show_node_modal = false;
                 self.proxies_st.modal_err = None;
+                self.persist_active_profile_to_disk();
                 self.cache.refresh_now(&self.engine);
                 self.set_banner(if original_name.is_some() {
                     format!("已更新节点配置 [{saved_name}]")
@@ -443,6 +636,100 @@ impl HajimiApp {
         }
     }
 
+    fn handle_open_new_group(&mut self) {
+        let mut gf = PolicyGroupForm::default();
+        if let Some(first_node) = self.cache.proxies.first() {
+            gf.members = vec![first_node.name.clone(), "DIRECT".to_string()];
+        }
+        self.proxies_st.group_form = gf;
+        self.proxies_st.group_modal_err = None;
+        self.proxies_st.show_group_modal = true;
+    }
+
+    fn handle_open_edit_group(&mut self, group_name: &str) {
+        if let Some(spec) = self.engine.get_policy_group(group_name) {
+            self.proxies_st.group_form = PolicyGroupForm::from_group_spec(&spec, false, None);
+            self.proxies_st.group_modal_err = None;
+            self.proxies_st.show_group_modal = true;
+        } else {
+            self.set_banner(format!("未找到策略组 [{group_name}]"));
+        }
+    }
+
+    fn handle_duplicate_group(&mut self, group_name: &str) {
+        if let Some(spec) = self.engine.get_policy_group(group_name) {
+            let copy_name = self.engine.unique_policy_group_copy_name(group_name);
+            self.proxies_st.group_form = PolicyGroupForm::from_group_spec(&spec, true, Some(copy_name));
+            self.proxies_st.group_modal_err = None;
+            self.proxies_st.show_group_modal = true;
+        } else {
+            self.set_banner(format!("未找到要复制的策略组 [{group_name}]"));
+        }
+    }
+
+    fn handle_save_group_modal(
+        &mut self,
+        original_name: Option<String>,
+        spec: hajimi_core::config::PolicyGroupSpec,
+    ) {
+        let saved_name = spec.name.clone();
+        match self.engine.upsert_policy_group(original_name.as_deref(), spec) {
+            Ok(()) => {
+                self.proxies_st.show_group_modal = false;
+                self.proxies_st.group_modal_err = None;
+                self.proxies_st.active_group = saved_name.clone();
+                self.persist_active_profile_to_disk();
+                self.sync_rules_from_engine();
+                self.cache.refresh_now(&self.engine);
+                self.set_banner(if original_name.is_some() {
+                    format!("已保存并应用策略组 [{saved_name}]")
+                } else {
+                    format!("已新增并应用策略组 [{saved_name}]")
+                });
+            }
+            Err(err) => {
+                self.proxies_st.group_modal_err = Some(err);
+            }
+        }
+    }
+
+    fn handle_delete_group(&mut self, group_name: &str) {
+        match self.engine.delete_policy_group(group_name) {
+            Ok(msg) => {
+                self.persist_active_profile_to_disk();
+                self.sync_rules_from_engine();
+                self.cache.refresh_now(&self.engine);
+                if let Some(first_g) = self.cache.groups.first() {
+                    if !self.cache.groups.iter().any(|g| g.name == self.proxies_st.active_group) {
+                        self.proxies_st.active_group = first_g.name.clone();
+                    }
+                }
+                self.set_banner(msg);
+            }
+            Err(err) => {
+                self.set_banner(format!("删除策略组失败: {err}"));
+            }
+        }
+    }
+
+    fn handle_remove_member_from_group(&mut self, group_name: &str, member: &str) {
+        let Some(mut spec) = self.engine.get_policy_group(group_name) else {
+            return;
+        };
+        if spec.members.len() <= 1 {
+            self.set_banner("策略组至少需保留 1 个成员".to_string());
+            return;
+        }
+        spec.members.retain(|m| m != member);
+        if let Err(e) = self.engine.upsert_policy_group(Some(group_name), spec) {
+            self.set_banner(format!("移除策略组成员失败: {e}"));
+        } else {
+            self.persist_active_profile_to_disk();
+            self.cache.refresh_now(&self.engine);
+            self.set_banner(format!("已从策略组 [{group_name}] 移除 [{member}]"));
+        }
+    }
+
     fn handle_import_share_links(&mut self, raw: &str) {
         match self.engine.import_share_links(raw) {
             Ok(names) => {
@@ -451,6 +738,7 @@ impl HajimiApp {
                 self.proxies_st.share_links_input.clear();
                 self.proxies_st.share_modal_err = None;
                 self.proxies_st.show_share_modal = false;
+                self.persist_active_profile_to_disk();
                 self.cache.refresh_now(&self.engine);
                 self.set_banner(format!("成功通过分享链接导入 {cnt} 个节点（{preview}）"));
             }
@@ -483,10 +771,7 @@ impl HajimiApp {
             return;
         }
 
-        let screen = ctx.screen_rect();
-        let backdrop_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("hajimi_cmdk_backdrop"));
-        ctx.layer_painter(backdrop_layer)
-            .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha(150));
+        let backdrop_clicked = render_modal_backdrop(ctx, "hajimi_cmdk_backdrop", p);
 
         let mut close_now = false;
         let mut pick_mode: Option<&'static str> = None;
@@ -497,22 +782,23 @@ impl HajimiApp {
         let mut run_probe = false;
         let mut flush_dns = false;
 
-        egui::Window::new("⌘K 快捷命令")
+        let scr = ctx.screen_rect();
+        let cmdk_w = (scr.width() - 48.0_f32).clamp(420.0_f32, 560.0_f32);
+        let cmdk_h = (scr.height() - 96.0_f32).clamp(300.0_f32, 390.0_f32);
+        let k_sc = platform::shortcut_label("K");
+        let win_resp = egui::Window::new(format!("{k_sc} 快捷命令"))
+            .id(egui::Id::new("hajimi_cmdk_modal_win"))
+            .order(egui::Order::Middle)
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0_f32, 84.0_f32))
-            .fixed_size(Vec2::new(576.0_f32, 410.0_f32))
-            .frame(
-                egui::Frame::none()
-                    .fill(p.panel)
-                    .rounding(Rounding::same(p.rounding))
-                    .stroke(Stroke::new(1.3_f32, p.accent.gamma_multiply(0.60_f32)))
-                    .inner_margin(Margin::symmetric(18.0_f32, 15.0_f32)),
-            )
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0_f32, 48.0_f32))
+            .fixed_size(Vec2::new(cmdk_w, cmdk_h))
+            .frame(modal_window_frame(p, 18.0_f32, 15.0_f32))
             .show(ctx, |ui| {
+                ui.visuals_mut().extreme_bg_color = if p.is_light { p.elevated } else { p.panel };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("⌘K").size(13.0_f32).monospace().strong().color(p.accent));
+                    ui.label(RichText::new(&k_sc).size(13.0_f32).monospace().strong().color(p.accent));
                     let edit_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.cmd_palette_query)
                             .hint_text("搜索节点、模式或主题...")
@@ -534,23 +820,27 @@ impl HajimiApp {
 
                 egui::ScrollArea::vertical()
                     .id_salt("cmdk_results_scroll")
-                    .max_height(335.0_f32)
+                    .max_height((cmdk_h - 68.0_f32).max(200.0_f32))
                     .show(ui, |ui| {
-                        let quick_cmds: &[(&str, &str, u8)] = &[
+                        let cmd_r = format!("执行节点延迟测试 ({})", platform::shortcut_label("R"));
+                        let cmd_2 = format!("跳转至节点矩阵 ({})", platform::shortcut_label("2"));
+                        let cmd_4 = format!("跳转至分流规则 ({})", platform::shortcut_label("4"));
+                        let cmd_9 = format!("跳转至主题外观 ({})", platform::shortcut_label("9"));
+                        let quick_cmds: [(&str, &str, u8); 11] = [
                             ("切换为【规则分流】模式", "MODE · RULE", 1),
                             ("切换为【全局代理】模式", "MODE · GLOBAL", 2),
                             ("切换为【全局直连】模式", "MODE · DIRECT", 3),
-                            ("执行节点并发测速 (⌘R)", "ACTION · PROBE", 4),
+                            (cmd_r.as_str(), "ACTION · PROBE", 4),
                             ("清空 DNS 缓存", "ACTION · DNS", 5),
                             ("包长整形：握手重分帧 Balanced", "DPI · BALANCED", 9),
                             ("包长整形：全周期隐匿 Stealth", "DPI · STEALTH", 10),
                             ("包长整形：直通模式 Off", "DPI · OFF", 11),
-                            ("跳转至节点矩阵 (⌘2)", "NAV · PROXIES", 6),
-                            ("跳转至分流规则 (⌘4)", "NAV · RULES", 7),
-                            ("跳转至主题外观 (⌘9)", "NAV · THEMES", 8),
+                            (cmd_2.as_str(), "NAV · PROXIES", 6),
+                            (cmd_4.as_str(), "NAV · RULES", 7),
+                            (cmd_9.as_str(), "NAV · THEMES", 8),
                         ];
 
-                        for &(title, tag, code) in quick_cmds {
+                        for (title, tag, code) in quick_cmds {
                             if !q.is_empty()
                                 && !title.to_ascii_lowercase().contains(&q)
                                 && !tag.to_ascii_lowercase().contains(&q)
@@ -619,6 +909,9 @@ impl HajimiApp {
                                 p.text_primary,
                             );
                             let right_meta = match n.latency_ms {
+                                Some(ms) if ms == hajimi_core::LATENCY_TIMEOUT_MS => {
+                                    format!("{} · 超时", n.proto_badge)
+                                }
                                 Some(ms) => format!("{} · {ms}ms", n.proto_badge),
                                 None => n.proto_badge.to_string(),
                             };
@@ -702,6 +995,17 @@ impl HajimiApp {
             self.engine.flush_dns();
             self.set_banner("已清空加密 DNS 与 Fake-IP 缓存");
         }
+        if backdrop_clicked {
+            if let Some(ref inner) = win_resp {
+                if !ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .map(|pos| inner.response.rect.contains(pos))
+                    .unwrap_or(false)
+                {
+                    close_now = true;
+                }
+            }
+        }
         if close_now {
             self.show_cmd_palette = false;
         }
@@ -712,12 +1016,168 @@ impl eframe::App for HajimiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.theme_mgr.sync_visuals_if_needed(ctx);
 
+        if self.pending_startup_tun {
+            self.pending_startup_tun = false;
+            self.spawn_tun_activation(ctx);
+        }
+
+        if let Ok(mut slot) = self.tun_async_result.lock() {
+            if let Some(res) = slot.take() {
+                match res {
+                    Ok(msg) => {
+                        self.tun_enabled = true;
+                        self.show_tun_wizard = false;
+                        self.tun_wizard_last_err = None;
+                        self.cache.refresh_now(&self.engine);
+                        self.set_banner(msg);
+                    }
+                    Err(err) => {
+                        self.tun_enabled = false;
+                        self.engine.push_log("ERROR", format!("TUN activation failed: {err}"));
+                        self.tun_wizard_last_err = Some(err.clone());
+                        self.show_tun_wizard = true;
+                        self.cache.refresh_now(&self.engine);
+                        self.set_banner(format!("TUN 开启未完成: {err}"));
+                    }
+                }
+            }
+        }
+
+        self.profiles_st.fetching_remote_sub = self.fetching_sub.load(Ordering::Relaxed);
+        let completed_sub = self
+            .sub_fetch_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some((job, sub_outcome)) = completed_sub {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match sub_outcome {
+                Ok(res) => {
+                    let target_filename = job
+                        .existing_filename
+                        .clone()
+                        .unwrap_or_else(|| res.suggested_filename.clone());
+                    let display_name = job.preferred_name.clone().unwrap_or_else(|| {
+                        target_filename
+                            .strip_suffix(".yaml")
+                            .or_else(|| target_filename.strip_suffix(".yml"))
+                            .or_else(|| target_filename.strip_suffix(".conf"))
+                            .or_else(|| target_filename.strip_suffix(".txt"))
+                            .unwrap_or(&target_filename)
+                            .to_string()
+                    });
+
+                    let profiles_dir = self.data_dir.join("profiles");
+                    let _ = fs::create_dir_all(&profiles_dir);
+                    let saved_path = profiles_dir.join(&target_filename);
+                    let _ = fs::write(&saved_path, &res.raw_content);
+
+                    if let Some(existing) = self
+                        .profiles_st
+                        .sub_store
+                        .items
+                        .iter_mut()
+                        .find(|it| it.url == job.url)
+                    {
+                        existing.proxy_count = res.proxy_count;
+                        existing.rule_count = res.rule_count;
+                        existing.updated_unix_secs = now_unix;
+                    } else {
+                        self.profiles_st.sub_store.items.push(SavedSubscriptionEntry {
+                            name: display_name.clone(),
+                            url: job.url.clone(),
+                            filename: target_filename.clone(),
+                            proxy_count: res.proxy_count,
+                            rule_count: res.rule_count,
+                            updated_unix_secs: now_unix,
+                        });
+                        self.profiles_st.sub_url_input.clear();
+                    }
+
+                    if job.apply_to_engine {
+                        self.profiles_st.sub_store.active_filename = Some(target_filename.clone());
+                        if res.format_label.contains("YAML") || res.format_label.contains(".conf") {
+                            let _ = fs::write(&self.conf_path, &res.raw_content);
+                        } else {
+                            self.persist_active_profile_to_disk();
+                        }
+                        self.sync_rules_from_engine();
+                        self.sync_dns_from_engine();
+                        self.cache.refresh_now(&self.engine);
+                    }
+
+                    self.save_subscription_store();
+                    self.refresh_saved_profiles();
+
+                    let route_note = match res.via_proxy {
+                        Some(ref p) => format!("经代理 [{p}]"),
+                        None => "直连".to_string(),
+                    };
+                    let msg = format!(
+                        "✓ 订阅 [{display_name}] 更新成功 · {} 节点 / {} 规则 ({route_note})",
+                        res.proxy_count, res.rule_count
+                    );
+                    self.profiles_st.sub_feedback = Some((true, msg.clone()));
+                    self.set_banner(msg);
+                }
+                Err(err) => {
+                    let fail_msg = format!("✗ 订阅更新失败: {err}");
+                    if !job.is_auto {
+                        self.profiles_st.sub_feedback = Some((false, fail_msg.clone()));
+                    }
+                    self.set_banner(fail_msg);
+                }
+            }
+            self.profiles_st.fetching_remote_sub = !self.pending_sub_jobs.is_empty();
+            self.kick_next_sub_job(ctx);
+        }
+
+        // Periodic background auto-update check for saved URL subscriptions
+        if self.profiles_st.sub_store.auto_update_enabled
+            && !self.fetching_sub.load(Ordering::Relaxed)
+            && self.pending_sub_jobs.is_empty()
+            && self.last_auto_sub_check.elapsed() >= Duration::from_secs(20)
+        {
+            self.last_auto_sub_check = Instant::now();
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let interval_secs = (self.profiles_st.sub_store.auto_update_interval_mins.max(15) as u64) * 60;
+            let active_fn = self.profiles_st.sub_store.active_filename.clone();
+            let mut due_jobs = Vec::new();
+            for item in &mut self.profiles_st.sub_store.items {
+                if now_unix.saturating_sub(item.updated_unix_secs) >= interval_secs {
+                    // Advance timestamp upfront so transient network errors wait before retrying
+                    item.updated_unix_secs = now_unix;
+                    let apply_now = active_fn.as_deref() == Some(item.filename.as_str());
+                    due_jobs.push(SubFetchJob {
+                        url: item.url.clone(),
+                        preferred_name: Some(item.name.clone()),
+                        existing_filename: Some(item.filename.clone()),
+                        apply_to_engine: apply_now,
+                        is_auto: true,
+                    });
+                }
+            }
+            if !due_jobs.is_empty() {
+                self.save_subscription_store();
+                for jb in due_jobs {
+                    self.pending_sub_jobs.push_back(jb);
+                }
+                self.kick_next_sub_job(ctx);
+            }
+        }
+
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
             ctx.request_repaint_after(Duration::from_millis(5000));
             return;
         }
 
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
+        if ctx.input(|i| platform::is_primary_shortcut_mod(&i.modifiers) && i.key_pressed(egui::Key::K)) {
             self.show_cmd_palette = !self.show_cmd_palette;
             if self.show_cmd_palette {
                 self.cmd_palette_query.clear();
@@ -727,7 +1187,7 @@ impl eframe::App for HajimiApp {
             let mut trigger_probe = false;
             let mut shortcut_page = None;
             ctx.input(|i| {
-                if i.modifiers.command {
+                if platform::is_primary_shortcut_mod(&i.modifiers) {
                     if i.key_pressed(egui::Key::R) {
                         trigger_probe = true;
                     } else if i.key_pressed(egui::Key::Num1) {
@@ -760,6 +1220,9 @@ impl eframe::App for HajimiApp {
             }
         }
 
+        if self.cache_dirty_async.swap(false, Ordering::SeqCst) {
+            self.cache.mark_dirty();
+        }
         self.cache.refresh_if_due(&self.engine, self.page);
         let traffic_idle = self.cache.is_traffic_idle();
         let focused = ctx.input(|i| i.focused);
@@ -783,18 +1246,26 @@ impl eframe::App for HajimiApp {
         }
 
         // Low-power GPU scheduling: up to 5s sleep when unfocused & idle, zero 60FPS runaway loops!
-        let repaint_ms = if !focused && traffic_idle {
+        let is_tun_busy = self.tun_activating.load(Ordering::Relaxed);
+        let is_sub_busy = self.fetching_sub.load(Ordering::Relaxed);
+        let is_rules_busy = self.rules_dns_st.ruleset_updating.load(Ordering::Relaxed)
+            || self.rules_dns_st.geoip_updating.load(Ordering::Relaxed);
+        let repaint_ms = if is_tun_busy || is_sub_busy || is_rules_busy {
+            100
+        } else if !focused && traffic_idle {
             5000
         } else if !focused {
             2500
         } else if traffic_idle {
             match self.page {
-                NavPage::Dashboard | NavPage::Connections | NavPage::Logs => 2200,
+                NavPage::Logs => 550,
+                NavPage::Dashboard | NavPage::Connections => 2000,
                 _ => 4000,
             }
         } else {
             match self.page {
-                NavPage::Dashboard | NavPage::Connections | NavPage::Logs => 1000,
+                NavPage::Logs => 450,
+                NavPage::Dashboard | NavPage::Connections => 900,
                 _ => 2500,
             }
         };
@@ -846,9 +1317,6 @@ impl eframe::App for HajimiApp {
             self.page = np;
             self.cache.mark_dirty();
         }
-        if let Some(nm) = tb_out.new_mode {
-            self.apply_mode_change(nm);
-        }
 
         let sb_act = render_sidebar(ctx, &p, self.page, &self.cache, http_port, socks_port);
         if sb_act.toggle_rail {
@@ -863,9 +1331,6 @@ impl eframe::App for HajimiApp {
         if let Some(np) = sb_act.new_page {
             self.page = np;
             self.cache.mark_dirty();
-        }
-        if let Some(nm) = sb_act.new_mode {
-            self.apply_mode_change(nm);
         }
 
         if let Ok(guard) = self.banner_msg.lock() {
@@ -907,14 +1372,25 @@ impl eframe::App for HajimiApp {
                             up_history: &self.up_history,
                             sys_proxy_enabled: self.sys_proxy_enabled,
                             tun_enabled: self.tun_enabled,
+                            tun_activating: is_tun_busy,
                             autostart_enabled: self.autostart_enabled,
                         },
                     );
                     match ev {
                         DashboardEvent::None => {}
+                        DashboardEvent::SetOutboundMode(m) => self.apply_mode_change(m),
                         DashboardEvent::ToggleSysProxy(v) => {
                             self.sys_proxy_enabled = v;
                             platform::set_os_system_proxy(v, http_port);
+                            self.engine.push_log(
+                                "INFO",
+                                if v {
+                                    format!("System proxy enabled (127.0.0.1:{http_port})")
+                                } else {
+                                    "System proxy disabled".to_string()
+                                },
+                            );
+                            self.cache.refresh_now(&self.engine);
                             self.set_banner(if v {
                                 format!("已开启系统代理 (127.0.0.1:{http_port})")
                             } else {
@@ -923,17 +1399,11 @@ impl eframe::App for HajimiApp {
                         }
                         DashboardEvent::ToggleTun(v) => {
                             if v {
-                                match platform::try_activate_tun(&self.engine, &self.data_dir) {
-                                    Ok(msg) => {
-                                        self.tun_enabled = true;
-                                        self.tun_wizard_last_err = None;
-                                        self.set_banner(msg);
-                                    }
-                                    Err(err) => {
-                                        self.tun_enabled = false;
-                                        self.tun_wizard_last_err = Some(err);
-                                        self.show_tun_wizard = true;
-                                    }
+                                let rd = self.engine.check_tun_readiness(&self.data_dir);
+                                if rd.driver_ready && rd.privilege_ready && rd.egress_ready {
+                                    self.spawn_tun_activation(ctx);
+                                } else {
+                                    self.show_tun_wizard = true;
                                 }
                             } else {
                                 platform::deactivate_tun(&self.engine);
@@ -1011,9 +1481,20 @@ impl eframe::App for HajimiApp {
                         } => self.handle_save_node_modal(original_name, &snippet),
                         ProxiesEvent::DeleteNode(node) => {
                             if self.engine.delete_outbound_node(&node) {
+                                self.persist_active_profile_to_disk();
                                 self.cache.refresh_now(&self.engine);
                                 self.set_banner(format!("已删除节点 [{node}]"));
                             }
+                        }
+                        ProxiesEvent::OpenNewGroupModal => self.handle_open_new_group(),
+                        ProxiesEvent::OpenEditGroupModal(grp) => self.handle_open_edit_group(&grp),
+                        ProxiesEvent::DuplicateGroupModal(grp) => self.handle_duplicate_group(&grp),
+                        ProxiesEvent::SaveGroupModal { original_name, spec } => {
+                            self.handle_save_group_modal(original_name, spec)
+                        }
+                        ProxiesEvent::DeleteGroup(grp) => self.handle_delete_group(&grp),
+                        ProxiesEvent::RemoveMemberFromGroup { group, member } => {
+                            self.handle_remove_member_from_group(&group, &member)
                         }
                         ProxiesEvent::ImportShareLinks(raw) => self.handle_import_share_links(&raw),
                     }
@@ -1030,64 +1511,115 @@ impl eframe::App for HajimiApp {
                         }
                         ProfilesEvent::ImportLocalPath(pb) => self.import_local_file(&pb, true),
                         ProfilesEvent::DeleteSavedProfile(pb) => {
+                            if let Some(fname) = pb.file_name().map(|s| s.to_string_lossy().into_owned()) {
+                                if self.profiles_st.sub_store.active_filename.as_deref() == Some(fname.as_str()) {
+                                    self.profiles_st.sub_store.active_filename = None;
+                                    self.save_subscription_store();
+                                }
+                            }
                             let _ = fs::remove_file(&pb);
                             self.refresh_saved_profiles();
-                            self.set_banner("已移除配置存档");
+                            self.set_banner("已移除本地配置存档");
                         }
                         ProfilesEvent::FetchRemoteUrl => {
                             let url = self.profiles_st.sub_url_input.trim().to_string();
                             if !url.is_empty() {
-                                let eng = self.engine.clone();
-                                let banner = self.banner_msg.clone();
-                                let ctx_c = ctx.clone();
-                                self.engine.spawn_async(async move {
-                                    match hajimi_core::ruleset::fetch_remote_ruleset(&url, Some(0x1a71)).await {
-                                        Ok(body) => {
-                                            let msg = match eng.import_any_local_profile(&body, true) {
-                                                Ok((pc, rc, fmt)) => format!(
-                                                    "在线订阅拉取成功 · {fmt}（{pc} 个节点 / {rc} 条规则）"
-                                                ),
-                                                Err(e) => format!("订阅解析失败: {e}"),
-                                            };
-                                            if let Ok(mut b) = banner.lock() {
-                                                *b = Some(msg);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if let Ok(mut b) = banner.lock() {
-                                                *b = Some(format!("拉取在线订阅失败: {e}"));
-                                            }
-                                        }
-                                    }
-                                    ctx_c.request_repaint();
+                                let existing = self
+                                    .profiles_st
+                                    .sub_store
+                                    .items
+                                    .iter()
+                                    .find(|it| it.url == url)
+                                    .cloned();
+                                self.enqueue_sub_job(
+                                    SubFetchJob {
+                                        url,
+                                        preferred_name: existing.as_ref().map(|x| x.name.clone()),
+                                        existing_filename: existing.as_ref().map(|x| x.filename.clone()),
+                                        apply_to_engine: true,
+                                        is_auto: false,
+                                    },
+                                    ctx,
+                                );
+                            }
+                        }
+                        ProfilesEvent::ManualUpdateSubscription(idx) => {
+                            if let Some(item) = self.profiles_st.sub_store.items.get(idx).cloned() {
+                                let apply_now = self.profiles_st.sub_store.active_filename.as_deref()
+                                    == Some(item.filename.as_str())
+                                    || self.profiles_st.sub_store.active_filename.is_none();
+                                self.enqueue_sub_job(
+                                    SubFetchJob {
+                                        url: item.url,
+                                        preferred_name: Some(item.name),
+                                        existing_filename: Some(item.filename),
+                                        apply_to_engine: apply_now,
+                                        is_auto: false,
+                                    },
+                                    ctx,
+                                );
+                            }
+                        }
+                        ProfilesEvent::UpdateAllSubscriptions => {
+                            let items = self.profiles_st.sub_store.items.clone();
+                            let active_fn = self.profiles_st.sub_store.active_filename.clone();
+                            for item in items {
+                                let apply_now = active_fn.as_deref() == Some(item.filename.as_str());
+                                self.pending_sub_jobs.push_back(SubFetchJob {
+                                    url: item.url,
+                                    preferred_name: Some(item.name),
+                                    existing_filename: Some(item.filename),
+                                    apply_to_engine: apply_now,
+                                    is_auto: false,
                                 });
                             }
+                            self.profiles_st.updating_sub_url = Some("*".to_string());
+                            self.kick_next_sub_job(ctx);
                         }
-                        ProfilesEvent::ImportPastedText => {
-                            let raw = self.profiles_st.sub_paste_input.trim().to_string();
-                            if !raw.is_empty() {
-                                match self.engine.import_any_local_profile(&raw, false) {
-                                    Ok((pc, _, fmt)) => {
-                                        self.profiles_st.sub_paste_input.clear();
-                                        self.cache.mark_dirty();
-                                        self.set_banner(format!("成功导入 {pc} 个节点 ({fmt})"));
-                                    }
-                                    Err(e) => self.set_banner(format!("粘贴内容解析失败: {e}")),
+                        ProfilesEvent::ActivateSubscription(idx) => {
+                            if let Some(item) = self.profiles_st.sub_store.items.get(idx).cloned() {
+                                let pbuf = self.data_dir.join("profiles").join(&item.filename);
+                                if pbuf.is_file() {
+                                    self.import_local_file(&pbuf, false);
+                                } else {
+                                    self.enqueue_sub_job(
+                                        SubFetchJob {
+                                            url: item.url,
+                                            preferred_name: Some(item.name),
+                                            existing_filename: Some(item.filename),
+                                            apply_to_engine: true,
+                                            is_auto: false,
+                                        },
+                                        ctx,
+                                    );
                                 }
                             }
                         }
-                        ProfilesEvent::ApplyEditorConfig => {
-                            let txt = self.profiles_st.profile_editor_text.clone();
-                            match self.engine.import_any_local_profile(&txt, true) {
-                                Ok((pc, rc, fmt)) => {
-                                    let _ = fs::write(&self.conf_path, &txt);
-                                    self.sync_rules_from_engine();
-                                    self.sync_dns_from_engine();
-                                    self.cache.mark_dirty();
-                                    self.set_banner(format!("配置已保存并生效 ({fmt} · {pc} 节点 / {rc} 规则)"));
+                        ProfilesEvent::DeleteSubscription(idx) => {
+                            if idx < self.profiles_st.sub_store.items.len() {
+                                let removed = self.profiles_st.sub_store.items.remove(idx);
+                                if self.profiles_st.sub_store.active_filename.as_deref()
+                                    == Some(removed.filename.as_str())
+                                {
+                                    self.profiles_st.sub_store.active_filename = None;
                                 }
-                                Err(e) => self.set_banner(format!("配置校验未通过: {e}")),
+                                let _ = fs::remove_file(self.data_dir.join("profiles").join(&removed.filename));
+                                self.save_subscription_store();
+                                self.refresh_saved_profiles();
+                                self.set_banner(format!("已删除订阅 [{}]", removed.name));
                             }
+                        }
+                        ProfilesEvent::SaveAutoUpdateSettings => {
+                            self.save_subscription_store();
+                            let msg = if self.profiles_st.sub_store.auto_update_enabled {
+                                format!(
+                                    "已开启 URL 订阅自动更新（每 {} 小时检测同步）",
+                                    self.profiles_st.sub_store.auto_update_interval_mins / 60
+                                )
+                            } else {
+                                "已关闭 URL 订阅自动更新".to_string()
+                            };
+                            self.set_banner(msg);
                         }
                     }
                 }
@@ -1117,16 +1649,82 @@ impl eframe::App for HajimiApp {
                             }
                         }
                         RulesEvent::RefreshRuleSets => {
-                            let eng = self.engine.clone();
-                            let banner = self.banner_msg.clone();
-                            let ctx_c = ctx.clone();
-                            self.engine.spawn_async(async move {
-                                let n = eng.refresh_remote_rulesets_now().await;
-                                if let Ok(mut b) = banner.lock() {
-                                    *b = Some(format!("已完成远程规则集同步（共 {n} 个源）"));
+                            if !self.rules_dns_st.ruleset_updating.swap(true, Ordering::SeqCst) {
+                                if let Ok(mut fb) = self.rules_dns_st.rules_feedback.lock() {
+                                    *fb = None;
                                 }
-                                ctx_c.request_repaint();
-                            });
+                                self.set_banner("正在并发更新远程规则集...");
+                                ctx.request_repaint();
+                                let eng = self.engine.clone();
+                                let flag = self.rules_dns_st.ruleset_updating.clone();
+                                let fb_slot = self.rules_dns_st.rules_feedback.clone();
+                                let banner = self.banner_msg.clone();
+                                let dirty = self.cache_dirty_async.clone();
+                                let ctx_c = ctx.clone();
+                                self.engine.spawn_async(async move {
+                                    let (ok_cnt, total_cnt) = eng.refresh_remote_rulesets_detailed().await;
+                                    let hms = current_local_hms();
+                                    let (is_ok, msg) = if total_cnt == 0 {
+                                        (true, format!("✓ 当前配置无远程规则源，已刷新本地分流规则 ({hms})"))
+                                    } else if ok_cnt > 0 {
+                                        (true, format!("✓ 规则更新完成 · 已同步 {ok_cnt}/{total_cnt} 个规则源 ({hms})"))
+                                    } else {
+                                        (false, format!("✗ 规则更新失败（共 {total_cnt} 个规则源均未响应，请检查网络或代理节点）"))
+                                    };
+                                    if let Ok(mut fb) = fb_slot.lock() {
+                                        *fb = Some((is_ok, msg.clone()));
+                                    }
+                                    if let Ok(mut b) = banner.lock() {
+                                        *b = Some(msg);
+                                    }
+                                    dirty.store(true, Ordering::SeqCst);
+                                    flag.store(false, Ordering::SeqCst);
+                                    ctx_c.request_repaint();
+                                });
+                            }
+                        }
+                        RulesEvent::RefreshGeoIp => {
+                            if !self.rules_dns_st.geoip_updating.swap(true, Ordering::SeqCst) {
+                                if let Ok(mut fb) = self.rules_dns_st.rules_feedback.lock() {
+                                    *fb = None;
+                                }
+                                self.set_banner("正在在线下载最新 Country.mmdb 本地 IP 库...");
+                                ctx.request_repaint();
+                                let eng = self.engine.clone();
+                                let save_dir = self.data_dir.clone();
+                                let flag = self.rules_dns_st.geoip_updating.clone();
+                                let fb_slot = self.rules_dns_st.rules_feedback.clone();
+                                let banner = self.banner_msg.clone();
+                                let dirty = self.cache_dirty_async.clone();
+                                let ctx_c = ctx.clone();
+                                self.engine.spawn_async(async move {
+                                    let res = eng.update_geoip_mmdb_online(&save_dir).await;
+                                    let hms = current_local_hms();
+                                    let (is_ok, msg) = match res {
+                                        Ok((bytes_len, via_opt)) => {
+                                            let mb = bytes_len as f64 / 1_048_576.0_f64;
+                                            let route = match via_opt {
+                                                Some(p) => format!("经代理 [{p}]"),
+                                                None => "直连".to_string(),
+                                            };
+                                            (
+                                                true,
+                                                format!("✓ GeoIP更新完成 · Country.mmdb ({mb:.2} MB · {route}) 已热生效 ({hms})"),
+                                            )
+                                        }
+                                        Err(e) => (false, format!("✗ GeoIP更新失败: {e}")),
+                                    };
+                                    if let Ok(mut fb) = fb_slot.lock() {
+                                        *fb = Some((is_ok, msg.clone()));
+                                    }
+                                    if let Ok(mut b) = banner.lock() {
+                                        *b = Some(msg);
+                                    }
+                                    dirty.store(true, Ordering::SeqCst);
+                                    flag.store(false, Ordering::SeqCst);
+                                    ctx_c.request_repaint();
+                                });
+                            }
                         }
                     }
                 }
@@ -1227,9 +1825,17 @@ impl eframe::App for HajimiApp {
                     }
                 }
                 NavPage::Logs => {
-                    let raw_cnt = self.engine.recent_logs().len();
+                    let raw_cnt = self.cache.total_kernel_logs;
                     match render_logs_page(ui, &p, &mut self.cache, &mut self.monitor_st, raw_cnt) {
                         LogsEvent::None => {}
+                        LogsEvent::ClearLogs => {
+                            self.engine.clear_logs();
+                            self.monitor_st.log_only_errors = false;
+                            self.monitor_st.log_auto_scroll = true;
+                            self.monitor_st.log_filter.clear();
+                            self.cache.refresh_now(&self.engine);
+                            self.set_banner("已清空内核日志，后续新日志将继续实时记录");
+                        }
                         LogsEvent::ExportLogs(content) => self.handle_export_logs(&content),
                     }
                 }
@@ -1249,6 +1855,7 @@ impl eframe::App for HajimiApp {
         match render_tun_wizard_modal(
             ctx,
             self.show_tun_wizard,
+            is_tun_busy,
             &mut self.tun_wizard_last_err,
             &p,
             &self.engine,
@@ -1256,15 +1863,15 @@ impl eframe::App for HajimiApp {
         ) {
             TunModalOutcome::None => {}
             TunModalOutcome::Close => self.show_tun_wizard = false,
-            TunModalOutcome::Activated(msg) => {
-                self.tun_enabled = true;
-                self.show_tun_wizard = false;
-                self.set_banner(msg);
+            TunModalOutcome::RequestAsyncActivate => self.spawn_tun_activation(ctx),
+            TunModalOutcome::RequestUnixInstallAndActivate => self.spawn_unix_service_install_and_activate(ctx),
+            TunModalOutcome::RequestWindowsElevation => self.handle_windows_uac_relaunch(ctx),
+            TunModalOutcome::DeactivateNow => {
+                platform::deactivate_tun(&self.engine);
+                self.tun_enabled = false;
+                self.set_banner("已关闭 TUN 虚拟网卡");
             }
             TunModalOutcome::Banner(msg) => self.set_banner(msg),
-            TunModalOutcome::ExitForElevation => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
 
         self.render_command_palette_modal(ctx, &p);

@@ -588,18 +588,29 @@ dependencies = [
  "aes-gcm",
  "arc-swap",
  "base64",
+ "blake2",
  "blake3",
+ "brotli",
+ "bytes",
+ "chacha20poly1305",
+ "flate2",
+ "h2",
  "hajimi-dataplane",
  "hajimi-dns",
  "hajimi-protocol",
  "hajimi-routing",
+ "http",
  "libc",
  "parking_lot",
+ "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "smoltcp",
  "subtle",
  "tokio",
+ "tokio-rustls",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -619,6 +630,7 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "libc",
  "parking_lot",
  "quinn",
  "rand 0.8.8",
@@ -656,6 +668,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "http",
+ "libc",
  "md-5",
  "parking_lot",
  "quinn",
@@ -682,6 +695,7 @@ dependencies = [
 name = "hajimi-routing"
 version = "0.9.4"
 dependencies = [
+ "flate2",
  "serde",
 ]
 

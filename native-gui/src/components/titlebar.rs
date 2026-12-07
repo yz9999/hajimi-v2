@@ -1,6 +1,7 @@
 //! Sleek Frameless Header Bar (`38px`, `v0.9.4`) + Optional `L2` Top Capsule Navigation Dock.
 
 use crate::components::icons::{draw_brand_emblem, draw_nav_icon};
+use crate::platform;
 use crate::state::{fmt_bytes_rate, NavPage, UiRuntimeCache};
 use crate::theme::{NavLayoutMode, Palette};
 use eframe::egui::{self, Align, Color32, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
@@ -9,7 +10,6 @@ pub struct TitlebarOutcome {
     pub open_cmd_palette: bool,
     pub cycle_layout: bool,
     pub nav_page: Option<NavPage>,
-    pub new_mode: Option<&'static str>,
 }
 
 pub fn render_frameless_titlebar(
@@ -25,7 +25,6 @@ pub fn render_frameless_titlebar(
         open_cmd_palette: false,
         cycle_layout: false,
         nav_page: None,
-        new_mode: None,
     };
 
     egui::TopBottomPanel::top("hajimi_frameless_header")
@@ -65,23 +64,27 @@ pub fn render_frameless_titlebar(
                 4.2_f32,
                 status_col,
             );
+            let narrow_title = full_rect.width() < 800.0_f32;
             painter.text(
                 Pos2::new(full_rect.left() + 30.0_f32, full_rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                "Hajimi Desktop v0.9.4",
+                if narrow_title { "Hajimi v0.9.4" } else { "Hajimi Desktop v0.9.4" },
                 egui::FontId::proportional(12.2_f32),
                 p.text_secondary,
             );
 
             // Live speed, layout switcher, ⌘K trigger & mode strip
+            let title_end_x = full_rect.left() + if narrow_title { 128.0_f32 } else { 192.0_f32 };
             let strip_rect = Rect::from_min_max(
                 Pos2::new(
-                    (full_rect.right() - controls_w - 520.0_f32).max(full_rect.left() + 210.0_f32),
+                    (full_rect.right() - controls_w - 520.0_f32).max(title_end_x),
                     full_rect.top(),
                 ),
                 Pos2::new(full_rect.right() - controls_w - 10.0_f32, full_rect.bottom()),
             );
+            let show_rates = strip_rect.width() >= 360.0_f32;
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(strip_rect), |ui| {
+                ui.set_clip_rect(strip_rect);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (m_txt, m_col) = match cache.outbound_mode.as_str() {
                         "global" => ("GLOBAL 全局", p.upload),
@@ -96,8 +99,9 @@ pub fn render_frameless_titlebar(
                             ui.label(RichText::new(m_txt).size(10.6_f32).strong().color(m_col));
                         });
 
+                    let k_shortcut = platform::shortcut_label("K");
                     let cmd_btn = egui::Button::new(
-                        RichText::new("⌘K 指令")
+                        RichText::new(format!("{k_shortcut} 指令"))
                             .size(10.5_f32)
                             .monospace()
                             .strong()
@@ -108,7 +112,7 @@ pub fn render_frameless_titlebar(
                     .rounding(Rounding::same(5.5_f32));
                     if ui
                         .add(cmd_btn)
-                        .on_hover_text("打开快捷命令面板 (Ctrl+K / ⌘K)")
+                        .on_hover_text(format!("打开快捷命令面板 ({k_shortcut})"))
                         .clicked()
                     {
                         out.open_cmd_palette = true;
@@ -140,20 +144,22 @@ pub fn render_frameless_titlebar(
                             });
                     }
 
-                    ui.add_space(4.0_f32);
-                    ui.label(
-                        RichText::new(format!("↑ {}", fmt_bytes_rate(cache.snapshot.uplink_bytes_per_sec)))
-                            .size(11.4_f32)
-                            .monospace()
-                            .color(p.upload),
-                    );
-                    ui.add_space(4.0_f32);
-                    ui.label(
-                        RichText::new(format!("↓ {}", fmt_bytes_rate(cache.snapshot.downlink_bytes_per_sec)))
-                            .size(11.4_f32)
-                            .monospace()
-                            .color(p.accent),
-                    );
+                    if show_rates {
+                        ui.add_space(4.0_f32);
+                        ui.label(
+                            RichText::new(format!("↑ {}", fmt_bytes_rate(cache.snapshot.uplink_bytes_per_sec)))
+                                .size(11.4_f32)
+                                .monospace()
+                                .color(p.upload),
+                        );
+                        ui.add_space(4.0_f32);
+                        ui.label(
+                            RichText::new(format!("↓ {}", fmt_bytes_rate(cache.snapshot.downlink_bytes_per_sec)))
+                                .size(11.4_f32)
+                                .monospace()
+                                .color(p.accent),
+                        );
+                    }
                 });
             });
 
@@ -256,9 +262,13 @@ pub fn render_frameless_titlebar(
                         (NavPage::Diagnostics, "TUN"),
                         (NavPage::Settings, "主题"),
                     ];
+                    let nav_budget = (ui.available_width() - 16.0_f32).max(320.0_f32);
+                    let item_w = ((nav_budget / (items.len() as f32)) - 5.5_f32).clamp(36.0_f32, 66.0_f32);
+                    let icon_only = item_w < 54.0_f32;
                     for &(target, label) in items {
                         let active = current_page == target;
-                        let (r_rect, resp) = ui.allocate_exact_size(Vec2::new(66.0_f32, 30.0_f32), Sense::click());
+                        let (r_rect, resp) = ui.allocate_exact_size(Vec2::new(item_w, 30.0_f32), Sense::click());
+                        let resp = if icon_only { resp.on_hover_text(label) } else { resp };
                         if resp.clicked() {
                             out.nav_page = Some(target);
                         }
@@ -278,40 +288,26 @@ pub fn render_frameless_titlebar(
                             painter.rect_filled(r_rect, Rounding::same(p.inner_rounding), p.elevated);
                         }
                         let ic_col = if active { p.accent } else { p.text_secondary };
-                        let ic_rect = Rect::from_center_size(
-                            Pos2::new(r_rect.left() + 15.0_f32, r_rect.center().y),
-                            Vec2::splat(14.0_f32),
-                        );
-                        draw_nav_icon(painter, ic_rect, target, ic_col);
-                        painter.text(
-                            Pos2::new(r_rect.left() + 27.0_f32, r_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            egui::FontId::proportional(12.2_f32),
-                            if active { p.accent } else { p.text_primary },
-                        );
+                        if icon_only {
+                            let ic_rect = Rect::from_center_size(r_rect.center(), Vec2::splat(15.5_f32));
+                            draw_nav_icon(painter, ic_rect, target, ic_col);
+                        } else {
+                            let ic_rect = Rect::from_center_size(
+                                Pos2::new(r_rect.left() + 14.0_f32, r_rect.center().y),
+                                Vec2::splat(14.0_f32),
+                            );
+                            draw_nav_icon(painter, ic_rect, target, ic_col);
+                            painter.text(
+                                Pos2::new(r_rect.left() + 25.5_f32, r_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(11.8_f32),
+                                if active { p.accent } else { p.text_primary },
+                            );
+                        }
                     }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        for (m_code, m_lbl, col) in [
-                            ("direct", "直连", p.warning),
-                            ("global", "全局", p.upload),
-                            ("rule", "规则", p.accent),
-                        ] {
-                            let act = cache.outbound_mode == m_code;
-                            let btn = egui::Button::new(
-                                RichText::new(m_lbl)
-                                    .size(11.4_f32)
-                                    .strong()
-                                    .color(if act { Color32::from_rgb(8, 18, 26) } else { p.text_secondary }),
-                            )
-                            .fill(if act { col } else { p.workspace })
-                            .rounding(Rounding::same(6.0_f32));
-                            if ui.add(btn).clicked() && !act {
-                                out.new_mode = Some(m_code);
-                            }
-                        }
-                    });
+
                 });
             });
     }
