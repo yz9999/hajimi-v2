@@ -41,7 +41,7 @@ blake2 = "0.10"
 blake3 = "1.5"
 argon2 = "0.5"
 fips203 = "0.4"
-brotli = "7.0"
+brotli = "9.1"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 sha3 = "0.10"
 sha2 = "0.10"
