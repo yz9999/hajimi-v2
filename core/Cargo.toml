@@ -53,7 +53,7 @@ curve25519-dalek = { version = "4.1", default-features = false }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 crc32fast = "1.4"
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 rand = "0.8"
 uuid = { version = "1.10", features = ["v4"] }
