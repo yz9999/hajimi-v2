@@ -162,6 +162,7 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
 
   # ---------------------------------------------------------------------------
   # Linux x64
@@ -371,6 +372,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: hajimi-v*
           path: dist-all
           merge-multiple: true
 
@@ -378,8 +380,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist-all
-          rm -f SHA256SUMS-*.txt
-          sha256sum * > SHA256SUMS.txt
+          rm -rf work *.sarif SHA256SUMS*.txt
+          find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
