@@ -203,7 +203,7 @@ jobs:
       - name: Package Linux x64 (.deb & Portable .tar.gz)
         run: bash scripts/ci/package-linux.sh amd64 x64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hajimi-v${{ env.VERSION }}-linux-x64
           path: release-installer/*
@@ -238,7 +238,7 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/package-windows.ps1 -ArchLabel x64 -Version $env:VERSION -BuildInstaller
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hajimi-v${{ env.VERSION }}-windows-x64
           path: release-installer/*
@@ -306,7 +306,7 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/package-windows.ps1 -ArchLabel arm64 -Version $env:VERSION
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hajimi-v${{ env.VERSION }}-${{ matrix.platform_name }}
           path: release-installer/*
@@ -348,7 +348,7 @@ jobs:
       - name: Package macOS .dmg (Universal / arm64 / Intel)
         run: bash scripts/ci/package-macos.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hajimi-v${{ env.VERSION }}-macos-14plus
           path: release-installer/*
