@@ -10,12 +10,22 @@
 use crate::RuntimeEngine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+
+/// Maximum accepted request body (C6): larger bodies are rejected with `413` instead of being truncated.
+const MAX_BODY_BYTES: usize = 1_048_576;
+/// Maximum accepted request header block.
+const MAX_HEADER_BYTES: usize = 65_536;
+/// Whole-request deadline (read + dispatch + write) to defeat slowloris-style connection hoarding (C6).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of concurrently served controller connections (C6).
+const MAX_CONCURRENT_CONNS: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ControllerAuthStatus {
@@ -24,6 +34,35 @@ pub enum ControllerAuthStatus {
     UnauthorizedInvalidKey,
     ForbiddenDnsRebindingHost,
     ForbiddenCsrfOrigin,
+    /// State-changing request without `Content-Type: application/json` (C7).
+    UnsupportedMediaType,
+}
+
+/// Returns true when `ip` is a loopback address (including IPv4-mapped `::ffff:127.x.y.z`).
+pub fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().map(|m| m.is_loopback()).unwrap_or(false),
+    }
+}
+
+/// P0-4: the controller must never listen beyond loopback. Non-loopback bind requests are
+/// rewritten to `127.0.0.1:<same port>`. Returns `(effective_addr, was_rewritten)`.
+pub fn enforce_loopback_bind(requested: SocketAddr) -> (SocketAddr, bool) {
+    if is_loopback_peer(requested.ip()) {
+        (requested, false)
+    } else {
+        (SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), requested.port()), true)
+    }
+}
+
+/// Generates a 256-bit controller key from OS randomness, hex-encoded (64 chars).
+/// Replaces the former predictable `blake3(pid + nanos)` derivation (P0-4).
+fn generate_controller_key() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub struct ExternalControllerGuard {
@@ -34,19 +73,57 @@ pub struct ExternalControllerGuard {
 
 impl ExternalControllerGuard {
     pub fn new(bind_addr: &str, secret_key: &str) -> Self {
-        let port = bind_addr.rsplit_once(':').map(|(_, p)| p).unwrap_or("6171");
+        let port = bind_addr
+            .parse::<SocketAddr>()
+            .map(|sa| sa.port().to_string())
+            .unwrap_or_else(|_| {
+                bind_addr
+                    .rsplit_once(':')
+                    .map(|(_, p)| p.to_string())
+                    .unwrap_or_else(|| "6171".to_string())
+            });
+        let mut allowed_hosts = vec![
+            format!("127.0.0.1:{port}"),
+            format!("[::1]:{port}"),
+            format!("localhost:{port}"),
+        ];
+        // A Host / Origin without an explicit port means port 80, so the port-less forms are only
+        // valid when the controller really listens on port 80 (exact allowlist, C7).
+        if port == "80" {
+            allowed_hosts.push("127.0.0.1".to_string());
+            allowed_hosts.push("localhost".to_string());
+            allowed_hosts.push("[::1]".to_string());
+        }
         Self {
             raw_key_str: secret_key.to_string(),
             expected_key: secret_key.as_bytes().to_vec(),
-            allowed_hosts: vec![
-                format!("127.0.0.1:{port}"),
-                format!("[::1]:{port}"),
-                format!("localhost:{port}"),
-                "127.0.0.1".to_string(),
-                "localhost".to_string(),
-                "[::1]".to_string(),
-            ],
+            allowed_hosts,
         }
+    }
+
+    /// The `Host` header must be present, non-empty and match the allowlist exactly
+    /// (DNS-rebinding protection; an empty/missing Host is rejected).
+    pub fn host_allowed(&self, headers: &HashMap<String, String>) -> bool {
+        let host = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        !host.is_empty() && self.allowed_hosts.iter().any(|h| h == &host)
+    }
+
+    /// Parses an `Origin` value (`scheme://host[:port]`) and compares the authority exactly against
+    /// the allowlist. Replaces the old `starts_with("http://localhost")` check which also accepted
+    /// `http://localhost.evil.com` (C7). `null` / opaque / non-http origins are rejected.
+    pub fn origin_allowed(&self, origin: &str) -> bool {
+        let o = origin.trim().to_ascii_lowercase();
+        let Some(authority) = o.strip_prefix("http://") else {
+            return false;
+        };
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ']) {
+            return false;
+        }
+        self.allowed_hosts.iter().any(|h| h == authority)
     }
 
     pub fn verify_request(
@@ -64,12 +141,7 @@ impl ExternalControllerGuard {
             }
         }
 
-        let host = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if !host.is_empty() && !self.allowed_hosts.iter().any(|h| h == &host) {
+        if !self.host_allowed(headers) {
             return ControllerAuthStatus::ForbiddenDnsRebindingHost;
         }
 
@@ -81,18 +153,26 @@ impl ExternalControllerGuard {
                 }
             }
             if let Some((_, origin)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("origin")) {
-                let o = origin.trim().to_ascii_lowercase();
-                if !o.is_empty() && !(o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost") || o.starts_with("http://[::1]")) {
+                if !origin.trim().is_empty() && !self.origin_allowed(origin) {
                     return ControllerAuthStatus::ForbiddenCsrfOrigin;
                 }
             }
+            // C7: a missing Content-Type is no longer treated as acceptable. Only
+            // `application/json` (optionally with parameters such as `; charset=utf-8`) passes,
+            // which also forces browsers into a CORS preflight for cross-origin requests.
             let ctype_ok = headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                .map(|(_, v)| v.to_ascii_lowercase().starts_with("application/json"))
-                .unwrap_or(true);
+                .map(|(_, v)| {
+                    v.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .eq_ignore_ascii_case("application/json")
+                })
+                .unwrap_or(false);
             if !ctype_ok {
-                return ControllerAuthStatus::ForbiddenCsrfOrigin;
+                return ControllerAuthStatus::UnsupportedMediaType;
             }
         }
 
@@ -117,30 +197,49 @@ pub async fn spawn_controller_http_server(
     engine: Arc<RuntimeEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<SocketAddr> {
+    // P0-4: refuse to expose the controller on a non-loopback interface (e.g. an
+    // `external-controller: 0.0.0.0:9090` smuggled in by a profile). Fall back to 127.0.0.1.
+    let (bind_sa, rewritten) = enforce_loopback_bind(bind_sa);
+    if rewritten {
+        eprintln!("[hajimi] ExternalController: refusing non-loopback bind address, falling back to {bind_sa}");
+        crate::klog!(
+            engine,
+            "WARN",
+            "ExternalController refused non-loopback bind address; falling back to {bind_sa}"
+        );
+    }
     let listener = TcpListener::bind(bind_sa).await?;
     let local_sa = listener.local_addr()?;
     let effective_key = if secret_key.trim().is_empty() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seed = format!("hajimi-ctrl-{}-{nanos}", std::process::id());
-        blake3::hash(seed.as_bytes()).to_hex().as_str()[..32].to_string()
+        generate_controller_key()
     } else {
         secret_key
     };
     let guard = Arc::new(ExternalControllerGuard::new(&local_sa.to_string(), &effective_key));
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 acc = listener.accept() => {
-                    if let Ok((stream, _)) = acc {
+                    if let Ok((stream, peer)) = acc {
+                        // Every route (including `GET /`, which embeds the key) is served to
+                        // loopback peers only; the peer address comes from the socket, not headers.
+                        if !is_loopback_peer(peer.ip()) {
+                            drop(stream);
+                            continue;
+                        }
+                        // Concurrency cap: excess connections are closed immediately (no queueing).
+                        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let g = guard.clone();
                         let eng = engine.clone();
                         tokio::spawn(async move {
-                            let _ = serve_one_http_conn(stream, g, eng).await;
+                            let _permit = permit;
+                            let _ = tokio::time::timeout(REQUEST_TIMEOUT, serve_one_http_conn(stream, g, eng)).await;
                         });
                     }
                 }
@@ -167,8 +266,8 @@ async fn serve_one_http_conn(
         if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break p + 4;
         }
-        if buf.len() > 65536 {
-            return Ok(());
+        if buf.len() > MAX_HEADER_BYTES {
+            return write_json_resp(&mut stream, 431, json!({"error": "request header too large"})).await;
         }
     };
 
@@ -184,33 +283,45 @@ async fn serve_one_http_conn(
 
     let mut headers = HashMap::new();
     let mut content_len = 0usize;
+    let mut bad_framing = false;
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                content_len = val.parse().unwrap_or(0);
+                match val.parse::<usize>() {
+                    Ok(n) => content_len = n,
+                    Err(_) => bad_framing = true,
+                }
+            } else if key == "transfer-encoding" {
+                // Chunked bodies are not supported by this minimal server; reject explicitly
+                // instead of silently treating the body as empty.
+                bad_framing = true;
             }
             headers.insert(key, val);
         }
     }
 
-    while buf.len() < hdr_end + content_len && content_len <= 1_048_576 {
+    if bad_framing {
+        return write_json_resp(&mut stream, 400, json!({"error": "invalid or unsupported request framing"})).await;
+    }
+    // C6: oversized bodies are rejected with 413 instead of being truncated and parsed as `{}`.
+    if content_len > MAX_BODY_BYTES {
+        return write_json_resp(&mut stream, 413, json!({"error": "request body too large (max 1 MiB)"})).await;
+    }
+    let body_end = hdr_end + content_len;
+    while buf.len() < body_end {
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            break;
+            return write_json_resp(&mut stream, 400, json!({"error": "incomplete request body"})).await;
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    let body_slice = &buf[hdr_end..(hdr_end + content_len).min(buf.len())];
+    let body_slice = &buf[hdr_end..body_end];
 
     if method == "GET" && (raw_uri == "/" || raw_uri == "/index.html") {
-        let host = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if !host.is_empty() && !guard.allowed_hosts.iter().any(|h| h == &host) {
+        // Host must be present and exactly allow-listed (empty Host no longer passes).
+        if !guard.host_allowed(&headers) {
             return write_json_resp(&mut stream, 403, json!({"error": "forbidden host"})).await;
         }
         if let Some((_, sfs)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-site")) {
@@ -234,6 +345,9 @@ async fn serve_one_http_conn(
         ControllerAuthStatus::UnauthorizedInvalidKey => {
             return write_json_resp(&mut stream, 401, json!({"error": "invalid key"})).await;
         }
+        ControllerAuthStatus::UnsupportedMediaType => {
+            return write_json_resp(&mut stream, 415, json!({"error": "Content-Type must be application/json"})).await;
+        }
         _ => {
             return write_json_resp(&mut stream, 403, json!({"error": "forbidden by controller security guard"})).await;
         }
@@ -243,7 +357,18 @@ async fn serve_one_http_conn(
         Some((p, q)) => (p, q),
         None => (raw_uri, ""),
     };
-    let body_json: Value = serde_json::from_slice(body_slice).unwrap_or_else(|_| json!({}));
+    // An empty body is treated as `{}` (e.g. `POST /v1/dns/flush`), but a non-empty body that is not
+    // a valid JSON object is rejected with 400 instead of silently becoming `{}` (C6).
+    let body_json: Value = if body_slice.iter().all(|b| b.is_ascii_whitespace()) {
+        json!({})
+    } else {
+        match serde_json::from_slice::<Value>(body_slice) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return write_json_resp(&mut stream, 400, json!({"error": "invalid JSON body"})).await;
+            }
+        }
+    };
 
     let (status, payload) = dispatch_v1_route(&method, path, query_str, body_json, &engine).await;
     write_json_resp(&mut stream, status, payload).await
@@ -279,7 +404,13 @@ async fn dispatch_v1_route(
         ("GET", "/v1/policy_groups") => (200, engine.policy_groups_json()),
         ("POST", "/v1/policy_groups/select") => {
             let g = body.get("group_name").and_then(|v| v.as_str()).unwrap_or("Proxy");
-            let p = body.get("policy").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(p) = body
+                .get("policy")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
+                return (400, json!({ "error": "missing policy" }));
+            };
             if engine.select_group_policy(g, p) {
                 (200, json!({ "group": g, "policy": p }))
             } else {
@@ -308,7 +439,9 @@ async fn dispatch_v1_route(
         ("GET", "/v1/requests/active") => (200, json!({ "requests": engine.active_connections_json() })),
         ("GET", "/v1/requests/recent") => (200, json!({ "requests": engine.recent_connections_json() })),
         ("POST", "/v1/requests/kill") => {
-            let id = body.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let Some(id) = body.get("id").and_then(|v| v.as_u64()) else {
+                return (400, json!({ "error": "missing id" }));
+            };
             if engine.kill_connection(id) {
                 (200, json!({ "result": "killed" }))
             } else {
@@ -323,7 +456,8 @@ async fn dispatch_v1_route(
                     Err(e) => (400, json!({ "error": e })),
                 }
             } else {
-                (200, json!({ "result": "reloaded" }))
+                // C6: previously answered "reloaded" without doing anything.
+                (400, json!({ "error": "missing config_text" }))
             }
         }
         ("POST", "/v1/subscriptions/import") => {
@@ -347,10 +481,11 @@ async fn dispatch_v1_route(
                     ),
                     Err(e) => (502, json!({ "error": e })),
                 }
-            } else {
-                let raw = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            } else if let Some(raw) = body.get("content").and_then(|v| v.as_str()) {
                 let count = engine.import_subscription_content(raw);
                 (200, json!({ "imported_nodes": count }))
+            } else {
+                (400, json!({ "error": "missing url or content" }))
             }
         }
         ("POST", "/v1/dns/flush") => {
@@ -401,6 +536,10 @@ async fn write_json_resp(stream: &mut TcpStream, status: u16, body: Value) -> st
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
         _ => "Error",
     };
     let bytes = serde_json::to_vec(&body).unwrap_or_default();
@@ -411,4 +550,214 @@ async fn write_json_resp(stream: &mut TcpStream, status: u16, body: Value) -> st
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&bytes).await?;
     stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_headers(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_loopback_peer_and_bind_enforcement() {
+        assert!(is_loopback_peer("127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_peer("127.0.0.42".parse().unwrap()));
+        assert!(is_loopback_peer("::1".parse().unwrap()));
+        assert!(is_loopback_peer("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_peer("0.0.0.0".parse().unwrap()));
+        assert!(!is_loopback_peer("192.168.1.10".parse().unwrap()));
+        assert!(!is_loopback_peer("::ffff:10.0.0.1".parse().unwrap()));
+
+        let (rewritten_sa, was_rewritten) = enforce_loopback_bind("0.0.0.0:9090".parse().unwrap());
+        assert!(was_rewritten);
+        assert_eq!(rewritten_sa, "127.0.0.1:9090".parse::<SocketAddr>().unwrap());
+
+        let (kept_sa, kept_flag) = enforce_loopback_bind("[::1]:6171".parse().unwrap());
+        assert!(!kept_flag);
+        assert_eq!(kept_sa, "[::1]:6171".parse::<SocketAddr>().unwrap());
+
+        let k1 = generate_controller_key();
+        let k2 = generate_controller_key();
+        assert_eq!(k1.len(), 64);
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn test_verify_request_host_origin_csrf_content_type_and_key() {
+        let guard = ExternalControllerGuard::new("127.0.0.1:6171", "top-secret-key");
+
+        // Missing or empty Host rejected (DNS rebinding guard)
+        assert_eq!(
+            guard.verify_request("GET", "/v1/traffic", &make_headers(&[("x-key", "top-secret-key")])),
+            ControllerAuthStatus::ForbiddenDnsRebindingHost
+        );
+        assert_eq!(
+            guard.verify_request(
+                "GET",
+                "/v1/traffic",
+                &make_headers(&[("host", ""), ("x-key", "top-secret-key")])
+            ),
+            ControllerAuthStatus::ForbiddenDnsRebindingHost
+        );
+        // Port-less Host on non-80 port rejected
+        assert_eq!(
+            guard.verify_request(
+                "GET",
+                "/v1/traffic",
+                &make_headers(&[("host", "127.0.0.1"), ("x-key", "top-secret-key")])
+            ),
+            ControllerAuthStatus::ForbiddenDnsRebindingHost
+        );
+
+        // Query key leak rejected
+        assert_eq!(
+            guard.verify_request(
+                "GET",
+                "/v1/traffic?secret=top-secret-key",
+                &make_headers(&[("host", "127.0.0.1:6171"), ("x-key", "top-secret-key")])
+            ),
+            ControllerAuthStatus::ForbiddenQueryKeyLeak
+        );
+
+        // Subdomain Origin bypass (`http://localhost.evil.com:6171`) and `null` Origin rejected (C7)
+        for bad_origin in [
+            "http://localhost.evil.com:6171",
+            "http://127.0.0.1.evil.com:6171",
+            "http://localhost:9999",
+            "https://localhost:6171",
+            "null",
+        ] {
+            let hdrs = make_headers(&[
+                ("host", "127.0.0.1:6171"),
+                ("origin", bad_origin),
+                ("content-type", "application/json"),
+                ("x-key", "top-secret-key"),
+            ]);
+            assert_eq!(
+                guard.verify_request("POST", "/v1/outbound", &hdrs),
+                ControllerAuthStatus::ForbiddenCsrfOrigin,
+                "bad origin {bad_origin} must be rejected"
+            );
+        }
+
+        // Cross-site Sec-Fetch-Site rejected
+        assert_eq!(
+            guard.verify_request(
+                "POST",
+                "/v1/outbound",
+                &make_headers(&[
+                    ("host", "127.0.0.1:6171"),
+                    ("sec-fetch-site", "cross-site"),
+                    ("content-type", "application/json"),
+                    ("x-key", "top-secret-key"),
+                ])
+            ),
+            ControllerAuthStatus::ForbiddenCsrfOrigin
+        );
+
+        // POST without Content-Type: application/json rejected (415)
+        assert_eq!(
+            guard.verify_request(
+                "POST",
+                "/v1/dns/flush",
+                &make_headers(&[("host", "127.0.0.1:6171"), ("x-key", "top-secret-key")])
+            ),
+            ControllerAuthStatus::UnsupportedMediaType
+        );
+
+        // Wrong X-Key rejected
+        assert_eq!(
+            guard.verify_request(
+                "POST",
+                "/v1/dns/flush",
+                &make_headers(&[
+                    ("host", "127.0.0.1:6171"),
+                    ("content-type", "application/json"),
+                    ("x-key", "wrong-key"),
+                ])
+            ),
+            ControllerAuthStatus::UnauthorizedInvalidKey
+        );
+
+        // Valid POST with exact Origin and Content-Type parameter passes
+        assert_eq!(
+            guard.verify_request(
+                "POST",
+                "/v1/outbound",
+                &make_headers(&[
+                    ("host", "localhost:6171"),
+                    ("origin", "http://localhost:6171"),
+                    ("sec-fetch-site", "same-origin"),
+                    ("content-type", "application/json; charset=utf-8"),
+                    ("x-key", "top-secret-key"),
+                ])
+            ),
+            ControllerAuthStatus::Allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_controller_server_413_400_415_and_xss_safe_root() {
+        let eng = RuntimeEngine::new();
+        let (tx, rx) = watch::channel(false);
+        let xss_key = "</script><script>alert(1)</script>";
+        // Request non-loopback 0.0.0.0:0 -> must automatically rewrite to 127.0.0.1:<ephemeral>
+        let bound = spawn_controller_http_server(
+            "0.0.0.0:0".parse().unwrap(),
+            xss_key.to_string(),
+            eng,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert!(bound.ip().is_loopback());
+
+        let send_raw = |raw_req: String| async move {
+            let mut s = TcpStream::connect(bound).await.unwrap();
+            s.write_all(raw_req.as_bytes()).await.unwrap();
+            let _ = s.shutdown().await;
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
+        // 1. Oversized Content-Length (> 1 MiB) -> 413
+        let r413 = send_raw(format!(
+            "POST /v1/profiles/reload HTTP/1.1\r\nHost: {bound}\r\nContent-Type: application/json\r\nX-Key: {xss_key}\r\nContent-Length: 2000000\r\n\r\n"
+        ))
+        .await;
+        assert!(r413.starts_with("HTTP/1.1 413 "), "expected 413, got: {r413}");
+
+        // 2. Malformed JSON body -> 400
+        let bad_body = "{not_valid_json";
+        let r400 = send_raw(format!(
+            "POST /v1/outbound HTTP/1.1\r\nHost: {bound}\r\nContent-Type: application/json\r\nX-Key: {xss_key}\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        ))
+        .await;
+        assert!(r400.starts_with("HTTP/1.1 400 "), "expected 400, got: {r400}");
+
+        // 3. Missing Content-Type on POST -> 415
+        let r415 = send_raw(format!(
+            "POST /v1/dns/flush HTTP/1.1\r\nHost: {bound}\r\nX-Key: {xss_key}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ))
+        .await;
+        assert!(r415.starts_with("HTTP/1.1 415 "), "expected 415, got: {r415}");
+
+        // 4. GET / without Host -> 403; with valid Host -> 200 with XSS-escaped key
+        let r_no_host = send_raw("GET / HTTP/1.1\r\n\r\n".to_string()).await;
+        assert!(r_no_host.starts_with("HTTP/1.1 403 "));
+
+        let r_root = send_raw(format!("GET / HTTP/1.1\r\nHost: {bound}\r\n\r\n")).await;
+        assert!(r_root.starts_with("HTTP/1.1 200 "));
+        assert!(!r_root.contains("</script><script>alert(1)"));
+        assert!(r_root.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
+
+        let _ = tx.send(true);
+    }
 }

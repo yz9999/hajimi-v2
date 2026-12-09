@@ -415,8 +415,8 @@ fn test_fix5_h2_cloudflare_v2board_subscription_ua_rotation_fakeip_and_proxy_fal
         let yaml_payload = r#"
 mixed-port: 7890
 proxies:
-  - { name: "LiangXin-HK-01", type: trojan, server: hk.liangxin-edge.net, port: 443, password: "secret", sni: hk.liangxin-edge.net }
-  - { name: "LiangXin-SG-02", type: vless, server: sg.liangxin-edge.net, port: 443, uuid: "868621c5-71d5-4c0c-a5f4-d7f3e26b49d5", tls: true }
+  - { name: "LiangXin-HK-01", type: trojan, server: hk.edge.example.net, port: 443, password: "secret", sni: hk.edge.example.net }
+  - { name: "LiangXin-SG-02", type: vless, server: sg.edge.example.net, port: 443, uuid: "00000000-0000-4000-8000-000000000002", tls: true }
 proxy-groups:
   - name: "🌸 良心节点"
     type: select
@@ -477,7 +477,7 @@ rules:
                         } else if !pq.contains("ok=1") {
                             let resp = http::Response::builder()
                                 .status(302)
-                                .header("location", "/api/v1/liangxin?OwO=fffd9c3997ec207415808ccdb9dcc832&ok=1")
+                                .header("location", "/api/v1/liangxin?OwO=00000000000000000000000000000000&ok=1")
                                 .body(())
                                 .unwrap();
                             let _ = respond.send_response(resp, true);
@@ -502,7 +502,7 @@ rules:
         set_dns_tun_active(true);
         let eng_direct = RuntimeEngine::new();
         let url_direct = format!(
-            "https://localhost:{}/api/v1/liangxin?OwO=fffd9c3997ec207415808ccdb9dcc832",
+            "https://localhost:{}/api/v1/liangxin?OwO=00000000000000000000000000000000",
             h2_sa.port()
         );
         let res_direct = eng_direct
@@ -561,7 +561,7 @@ rules:
             ))
             .unwrap();
         let url_blocked_direct = format!(
-            "https://localhost:{}/api/v1/liangxin?OwO=fffd9c3997ec207415808ccdb9dcc832",
+            "https://localhost:{}/api/v1/liangxin?OwO=00000000000000000000000000000000",
             closed_port
         );
         let res_fb = eng_fb

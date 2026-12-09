@@ -52,7 +52,11 @@ pub fn render_sidebar(
                         ui.allocate_exact_size(Vec2::splat(34.0_f32), Sense::click());
                     draw_brand_emblem(ui.painter(), emb_rect, p.accent, p.upload, p.is_cat_theme);
                     if emb_resp
-                        .on_hover_text("哈基米 Hajimi v0.9.4 · 点击展开导航栏")
+                        .on_hover_text(concat!(
+                            "哈基米 Hajimi v",
+                            env!("CARGO_PKG_VERSION"),
+                            " · 点击展开导航栏"
+                        ))
                         .clicked()
                     {
                         action.toggle_rail = true;
@@ -162,7 +166,7 @@ pub fn render_sidebar(
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Core v0.9.4")
+                            RichText::new(concat!("Core v", env!("CARGO_PKG_VERSION")))
                                 .size(10.0_f32)
                                 .monospace()
                                 .color(p.accent_text),

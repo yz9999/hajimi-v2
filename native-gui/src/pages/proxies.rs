@@ -1660,7 +1660,7 @@ fn render_node_config_modal(ctx: &egui::Context, p: &Palette, st: &mut ProxiesPa
                             form_row(ui, "Short ID (sid)", p, |ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut f.qveil_sid)
-                                        .hint_text("16 位 Hex，例如 c75333e69841a407")
+                                        .hint_text("16 位 Hex，例如 0123456789abcdef")
                                         .desired_width(340.0_f32),
                                 );
                             });
@@ -3505,13 +3505,15 @@ mod tests {
         let mut qv = NodeConfigForm::default();
         qv.apply_protocol_defaults("qveil");
         qv.name = "QVeil-Test".into();
-        qv.server = "18.143.185.178".into();
+        // P0-6: documentation-only address (RFC 5737) + fake key of identical length/charset.
+        qv.server = "192.0.2.20".into();
         qv.port = "31403".into();
-        qv.qveil_pubkey = "W-HMtschSOt-GZVHybVMdQhSIVGusOZUI5IP7AT9l1o".into();
-        qv.qveil_sid = "c75333e69841a407".into();
+        qv.qveil_pubkey = "FAKEkeyFAKEkeyFAKEkeyFAKEkeyFAKEkeyFAKEkeyA".into();
+        qv.qveil_sid = "0123456789abcdef".into();
         qv.sni = "www.microsoft.com".into();
         let s = qv.to_config_snippet().unwrap();
-        assert!(s.starts_with("qveil://W-HMtschSOt-GZVHybVMdQhSIVGusOZUI5IP7AT9l1o@18.143.185.178:31403?"));
+        assert!(s.starts_with("qveil://FAKEkeyFAKEkeyFAKEkeyFAKEkeyFAKEkeyFAKEkeyA@192.0.2.20:31403?"));
+        assert!(s.contains("sid=0123456789abcdef"));
         assert!(s.contains("#QVeil-Test"));
 
         // 2. Mieru generates ONLY Mieru fields
@@ -3561,7 +3563,7 @@ mod tests {
             r#"
 [Proxy]
 Node-HK = ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=pass
-Node-SG = snell, 1.2.3.5, 20003, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true
+Node-SG = snell, 1.2.3.5, 20003, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true
 [Proxy Group]
 Proxy = select, Auto-Fast, Node-HK, Node-SG, DIRECT
 Auto-Fast = url-test, Node-HK, Node-SG, url=http://www.gstatic.com/generate_204, interval=180, tolerance=30
@@ -3650,7 +3652,7 @@ FINAL, Proxy
             let (p_cnt, _, _) = engine.import_any_local_profile(&raw, true).unwrap();
             assert_eq!(p_cnt, 62);
             engine
-                .import_share_links("qveil://W-HMtschSOt-GZVHybVMdQhSIVGusOZUI5IP7AT9l1o@18.143.185.178:31403?fec=auto&hop=37500-41499&hop_int=15-40&mode=auto&sid=c75333e69841a407&sni=www.microsoft.com#QVeil-default")
+                .import_share_links("qveil://FAKEkeyFAKEkeyFAKEkeyFAKEkeyFAKEkeyFAKEkeyA@192.0.2.20:31403?fec=auto&hop=37500-41499&hop_int=15-40&mode=auto&sid=0123456789abcdef&sni=www.microsoft.com#QVeil-default")
                 .unwrap();
 
             // Verify specific reported nodes & every single node in the 63-node matrix

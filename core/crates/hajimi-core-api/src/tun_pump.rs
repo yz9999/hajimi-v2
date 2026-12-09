@@ -11,6 +11,7 @@ use crate::RuntimeEngine;
 use hajimi_dataplane::tun_stack::{TunDnsIntercept, VirtualTcpEvent, VirtualTunStack};
 use hajimi_protocol::{InboundRequestContext, ProxyTargetAddr};
 use parking_lot::Mutex as SyncMutex;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
@@ -19,6 +20,46 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
+
+/// Computes lowercase hex-encoded SHA-256 digest of `bytes`.
+pub fn sha256_hex_lower(bytes: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Pinned official Wintun 0.14.1 `wintun.dll` SHA-256 hash for the target CPU architecture (P0-3).
+pub fn expected_wintun_sha256_hex() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some("e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some("f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80")
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Some("d694fa46ab4cfebcb2632d094c7aa97278eef2f8052438621766d863ae98a931")
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        Some("daad267411ecdc70a0535e274d2c3e9da3d0084bdac7662cb8424dd4a031b4d9")
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm"
+    )))]
+    {
+        None
+    }
+}
 
 const MAX_FLOW_DOWNLINK_INFLIGHT: usize = 512 * 1024;
 
@@ -754,15 +795,25 @@ pub mod unix_fd_pump {
             if n <= 0 {
                 return Err(format!("读取守护进程响应失败: {}", io::Error::last_os_error()));
             }
+            let ctrunc = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             if !cmsg.is_null()
                 && (*cmsg).cmsg_level == libc::SOL_SOCKET
                 && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                && ((*cmsg).cmsg_len as usize)
+                    >= (libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize)
             {
                 let fd = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const RawFd);
                 if fd >= 0 {
-                    received_fd = Some(fd);
+                    if ctrunc {
+                        libc::close(fd);
+                    } else {
+                        received_fd = Some(fd);
+                    }
                 }
+            }
+            if ctrunc {
+                return Err("守护进程 SCM_RIGHTS 控制消息被截断 (MSG_CTRUNC)".to_string());
             }
             n as usize
         };
@@ -783,6 +834,12 @@ pub mod unix_fd_pump {
             return Err("守护进程响应帧头不完整".to_string());
         }
         let resp_len = u32::from_be_bytes([acc[0], acc[1], acc[2], acc[3]]) as usize;
+        if resp_len > 65536 {
+            if let Some(fd) = received_fd {
+                unsafe { libc::close(fd); }
+            }
+            return Err("守护进程响应帧超出 64 KiB 安全上限".to_string());
+        }
         while acc.len() < 4 + resp_len {
             let mut chunk = vec![0u8; (4 + resp_len - acc.len()).min(4096)];
             let k = stream.read(&mut chunk).map_err(|e| e.to_string())?;
@@ -1097,7 +1154,9 @@ pub mod windows_wintun_pump {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ELEVATION_CLASS: u32 = 20;
-    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const MAX_WINTUN_DLL_BYTES: u64 = 8 * 1024 * 1024;
     const COINIT_MULTITHREADED: u32 = 0x0;
     const WINTUN_RING_CAPACITY: u32 = 0x0040_0000; // 4 MiB ring buffer
 
@@ -1127,7 +1186,6 @@ pub mod windows_wintun_pump {
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(h: *mut c_void) -> i32;
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
         fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: *mut c_void, dw_flags: u32) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
@@ -1354,20 +1412,54 @@ pub mod windows_wintun_pump {
         let _ = std::fs::create_dir_all(PathBuf::from(windir).join("Temp"));
     }
 
-    pub fn locate_wintun_dll(data_dir: &Path) -> Option<PathBuf> {
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("wintun.dll"));
+    /// P0-3: verifies candidate `wintun.dll` size bounds and pinned official Wintun 0.14.1 SHA-256 hash.
+    pub fn verify_wintun_dll_sha256(path: &Path) -> Result<(), String> {
+        let Some(expected) = super::expected_wintun_sha256_hex() else {
+            return Err("当前 CPU 架构未配置受信任的 Wintun 0.14.1 SHA-256 指纹".to_string());
+        };
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("读取 {} 元数据失败: {e}", path.display()))?;
+        if !meta.is_file() || meta.len() < 100_000 || meta.len() > MAX_WINTUN_DLL_BYTES {
+            return Err(format!("{} 文件大小异常 ({} bytes)", path.display(), meta.len()));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("读取 {} 进行 SHA-256 校验失败: {e}", path.display()))?;
+        let actual = super::sha256_hex_lower(&bytes);
+        if actual != expected {
+            return Err(format!(
+                "拒绝加载未通过 SHA-256 完整性校验的 wintun.dll ({}): 期望 {expected}，实际 {actual}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// P0-3: locates a hash-verified `wintun.dll` exclusively from `%ProgramW6432%\Hajimi`,
+    /// `%ProgramFiles%\Hajimi`, or the executable directory — NEVER from user-writable `%LOCALAPPDATA%`.
+    pub fn locate_wintun_dll(_data_dir: &Path) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for env_key in ["ProgramW6432", "ProgramFiles"] {
+            if let Ok(pf) = std::env::var(env_key) {
+                let trimmed = pf.trim();
+                if !trimmed.is_empty() {
+                    let cand = PathBuf::from(trimmed).join("Hajimi").join("wintun.dll");
+                    if !candidates.iter().any(|existing| existing == &cand) {
+                        candidates.push(cand);
+                    }
+                }
             }
         }
-        candidates.push(data_dir.join("wintun.dll"));
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            candidates.push(PathBuf::from(pf).join("Hajimi").join("wintun.dll"));
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let cand = dir.join("wintun.dll");
+                if !candidates.iter().any(|existing| existing == &cand) {
+                    candidates.push(cand);
+                }
+            }
         }
         candidates
             .into_iter()
-            .find(|p| p.is_file() && p.metadata().map(|m| m.len() > 100_000).unwrap_or(false))
+            .find(|p| p.is_absolute() && p.is_file() && verify_wintun_dll_sha256(p).is_ok())
     }
 
     pub fn spawn_windows_wintun_pump(
@@ -1381,9 +1473,10 @@ pub mod windows_wintun_pump {
         if !is_windows_process_elevated() {
             return Err("NEED_ADMIN: 创建 Windows Wintun 虚拟网卡与系统路由需要管理员权限，请点击向导中的「一键 UAC 提权并自动激活 TUN」".to_string());
         }
-        if !wintun_dll_path.is_file() {
-            return Err(format!("MISSING_DLL: 未找到驱动文件 {}", wintun_dll_path.display()));
+        if !wintun_dll_path.is_absolute() || !wintun_dll_path.is_file() {
+            return Err(format!("MISSING_DLL: 未找到有效的绝对路径驱动文件 {}", wintun_dll_path.display()));
         }
+        verify_wintun_dll_sha256(&wintun_dll_path)?;
 
         ensure_windows_temp_dir();
 
@@ -1412,10 +1505,13 @@ pub mod windows_wintun_pump {
             wintun_log_buf().lock().clear();
 
             let dll_w = wide_nul(&wintun_dll_path.to_string_lossy());
-            let mut h_mod = LoadLibraryExW(dll_w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
-            if h_mod.is_null() {
-                h_mod = LoadLibraryW(dll_w.as_ptr());
-            }
+            // P0-3: restrict DLL search strictly to the verified target directory and System32;
+            // never fall back to `LoadLibraryW` (which searches CWD / PATH).
+            let h_mod = LoadLibraryExW(
+                dll_w.as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if h_mod.is_null() {
                 let err = GetLastError();
                 hajimi_protocol::carriers::set_windows_outbound_binding(0, None);
@@ -1852,6 +1948,35 @@ pub mod windows_wintun_pump {
             return Ok(format!(
                 "已激活 {effective_ifname} 虚拟网卡 (锁定物理出口 IP {ip_label} · 索引 #{phys_idx})"
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wintun_sha256_pinning_and_bundled_asset_match() {
+        assert_eq!(
+            sha256_hex_lower(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        if let Some(pin) = expected_wintun_sha256_hex() {
+            assert_eq!(pin.len(), 64);
+            assert!(pin.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+        let bundled = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../daemon/assets/windows/wintun.dll"
+        ));
+        if bundled.is_file() {
+            let bytes = std::fs::read(bundled).unwrap();
+            assert_eq!(
+                sha256_hex_lower(&bytes),
+                "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+                "bundled x86_64 wintun.dll must match official Wintun 0.14.1 SHA-256"
+            );
         }
     }
 }

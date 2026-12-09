@@ -1,12 +1,15 @@
 //! Built-in Cross-Platform Service Self-Installer (`--install-service` / `--uninstall-service`).
-//! Enables one-click GUI privilege elevation from Flutter Desktop (`Verb RunAs` / `osascript` / `pkexec`)
-//! so users never have to run terminal commands manually after compiling or extracting.
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+use crate::journal::ensure_not_symlink_or_reparse;
 use std::env;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::fs;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::path::Path;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 
 pub fn install_service() -> Result<(), String> {
@@ -51,6 +54,8 @@ pub fn uninstall_service() -> Result<(), String> {
         let _ = Command::new("systemctl").args(["disable", "--now", "hajimi-daemon.service"]).status();
         let _ = fs::remove_file("/etc/systemd/system/hajimi-daemon.service");
         let _ = fs::remove_file("/usr/share/polkit-1/actions/org.yz9999.hajimi.policy");
+        let _ = fs::remove_file("/usr/lib/hajimi/hajimi-daemon");
+        let _ = fs::remove_file("/usr/local/bin/hajimi-daemon");
         let _ = Command::new("systemctl").arg("daemon-reload").status();
         return Ok(());
     }
@@ -58,6 +63,113 @@ pub fn uninstall_service() -> Result<(), String> {
     {
         Ok(())
     }
+}
+
+/// Validates that a candidate Windows Program Files path is an explicit drive-qualified directory
+/// (`X:\...`) without relative components, quotes, NUL bytes, or bare drive roots.
+#[cfg(any(target_os = "windows", test))]
+fn sanitize_program_files_candidate(candidate: Option<&str>) -> Option<PathBuf> {
+    let raw = candidate?.trim();
+    if raw.is_empty() || raw.contains('\0') || raw.contains('"') {
+        return None;
+    }
+    let mut norm = raw.replace('/', "\\");
+    if let Some(stripped) = norm.strip_prefix(r"\\?\") {
+        norm = stripped.to_string();
+    }
+    while norm.ends_with('\\') {
+        norm.pop();
+    }
+    let b = norm.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    if norm[3..]
+        .split('\\')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(PathBuf::from(norm))
+}
+
+#[cfg(target_os = "windows")]
+fn query_known_folder_program_files() -> Option<String> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct KnownFolderGuid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const KnownFolderGuid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    // FOLDERID_ProgramFiles = {905e63b6-c1bf-494e-b29c-65b732d3d21a}
+    const FOLDERID_PROGRAM_FILES: KnownFolderGuid = KnownFolderGuid {
+        data1: 0x905E_63B6,
+        data2: 0xC1BF,
+        data3: 0x494E,
+        data4: [0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A],
+    };
+
+    unsafe {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(
+            &FOLDERID_PROGRAM_FILES,
+            0,
+            std::ptr::null_mut(),
+            &mut raw,
+        );
+        let out = if hr == 0 && !raw.is_null() {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(raw, len)))
+        } else {
+            None
+        };
+        if !raw.is_null() {
+            CoTaskMemFree(raw as *mut c_void);
+        }
+        out
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_program_files() -> PathBuf {
+    if let Some(p) = sanitize_program_files_candidate(query_known_folder_program_files().as_deref()) {
+        return p;
+    }
+    for var in ["ProgramW6432", "ProgramFiles"] {
+        if let Ok(val) = env::var(var) {
+            if let Some(p) = sanitize_program_files_candidate(Some(&val)) {
+                if p.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(r"\program files")
+                {
+                    return p;
+                }
+            }
+        }
+    }
+    PathBuf::from(r"C:\Program Files")
 }
 
 #[cfg(target_os = "windows")]
@@ -68,9 +180,22 @@ fn install_windows_service(self_exe: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let prog_files = env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-    let dst_dir = PathBuf::from(prog_files).join("Hajimi");
+    let prog_files = resolve_windows_program_files();
+    ensure_not_symlink_or_reparse(&prog_files)
+        .map_err(|e| format!("rejected ProgramFiles directory {}: {e}", prog_files.display()))?;
+
+    let dst_dir = prog_files.join("Hajimi");
+    ensure_not_symlink_or_reparse(&dst_dir)
+        .map_err(|e| format!("rejected install directory {}: {e}", dst_dir.display()))?;
     fs::create_dir_all(&dst_dir).map_err(|e| format!("failed to create {dst_dir:?}: {e}"))?;
+    ensure_not_symlink_or_reparse(&dst_dir)
+        .map_err(|e| format!("rejected install directory {}: {e}", dst_dir.display()))?;
+
+    // D4: pre-create journal directory as Administrator so unprivileged users cannot plant a junction later.
+    let journal_dir = Path::new(r"C:\ProgramData\Hajimi");
+    ensure_not_symlink_or_reparse(journal_dir)
+        .map_err(|e| format!("rejected ProgramData\\Hajimi {}: {e}", journal_dir.display()))?;
+    let _ = fs::create_dir_all(journal_dir);
 
     let _ = Command::new("sc.exe")
         .args(["stop", "HajimiPrivilegeService"])
@@ -79,13 +204,25 @@ fn install_windows_service(self_exe: &Path) -> Result<(), String> {
     std::thread::sleep(std::time::Duration::from_millis(400));
 
     let dst_exe = dst_dir.join("hajimi-daemon.exe");
-    if self_exe != dst_exe {
-        let _ = fs::copy(self_exe, &dst_exe);
+    ensure_not_symlink_or_reparse(&dst_exe)
+        .map_err(|e| format!("rejected target binary {}: {e}", dst_exe.display()))?;
+    let same_exe = match (fs::canonicalize(self_exe), fs::canonicalize(&dst_exe)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => self_exe == dst_exe,
+    };
+    if !same_exe {
+        fs::copy(self_exe, &dst_exe)
+            .map_err(|e| format!("failed to copy daemon binary to {}: {e}", dst_exe.display()))?;
     }
+
     let dst_wintun = dst_dir.join("wintun.dll");
-    let needs_write = fs::metadata(&dst_wintun)
-        .map(|m| m.len() != (EMBEDDED_WINTUN_DLL.len() as u64))
-        .unwrap_or(true);
+    ensure_not_symlink_or_reparse(&dst_wintun)
+        .map_err(|e| format!("rejected wintun.dll target {}: {e}", dst_wintun.display()))?;
+    // D6: compare full DLL bytes rather than file length alone.
+    let needs_write = match fs::read(&dst_wintun) {
+        Ok(existing) => existing.as_slice() != EMBEDDED_WINTUN_DLL,
+        Err(_) => true,
+    };
     if needs_write {
         fs::write(&dst_wintun, EMBEDDED_WINTUN_DLL)
             .map_err(|e| format!("failed to write embedded wintun.dll: {e}"))?;
@@ -98,12 +235,17 @@ fn install_windows_service(self_exe: &Path) -> Result<(), String> {
     std::thread::sleep(std::time::Duration::from_millis(300));
 
     let dst_exe_str = dst_exe.to_string_lossy().into_owned();
+    if dst_exe_str.contains('"') {
+        return Err(format!("invalid quote character in service path: {dst_exe_str}"));
+    }
+    // D6: quote service `binPath=` to eliminate Unquoted Service Path privilege escalation (CWE-428).
+    let quoted_bin_path = format!("\"{dst_exe_str}\"");
     let st = Command::new("sc.exe")
         .args([
             "create",
             "HajimiPrivilegeService",
             "binPath=",
-            &dst_exe_str,
+            &quoted_bin_path,
             "start=",
             "auto",
             "DisplayName=",
@@ -131,38 +273,40 @@ fn install_windows_service(self_exe: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_LAUNCHD_PLIST: &str =
+    include_str!("../../../packaging/macos/com.yz9999.hajimi.helper.plist");
+
+#[cfg(target_os = "macos")]
 fn install_macos_launchd_helper(self_exe: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
     let helper_dir = Path::new("/Library/PrivilegedHelperTools");
+    ensure_not_symlink_or_reparse(helper_dir)
+        .map_err(|e| format!("rejected {helper_dir:?}: {e}"))?;
     fs::create_dir_all(helper_dir).map_err(|e| format!("mkdir {helper_dir:?} failed: {e}"))?;
     let dst_bin = helper_dir.join("com.yz9999.hajimi.helper");
-    fs::copy(self_exe, &dst_bin).map_err(|e| format!("copy helper failed: {e}"))?;
-    let _ = fs::set_permissions(&dst_bin, fs::Permissions::from_mode(0o755));
+    ensure_not_symlink_or_reparse(&dst_bin)
+        .map_err(|e| format!("rejected helper path {}: {e}", dst_bin.display()))?;
+
+    let same_exe = match (fs::canonicalize(self_exe), fs::canonicalize(&dst_bin)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => self_exe == dst_bin,
+    };
+    if !same_exe {
+        let tmp_bin = helper_dir.join("com.yz9999.hajimi.helper.new");
+        ensure_not_symlink_or_reparse(&tmp_bin)
+            .map_err(|e| format!("rejected staging path {}: {e}", tmp_bin.display()))?;
+        fs::copy(self_exe, &tmp_bin).map_err(|e| format!("copy helper failed: {e}"))?;
+        fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod helper failed: {e}"))?;
+        fs::rename(&tmp_bin, &dst_bin).map_err(|e| format!("install helper rename failed: {e}"))?;
+    }
 
     let plist_path = "/Library/LaunchDaemons/com.yz9999.hajimi.helper.plist";
-    let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.yz9999.hajimi.helper</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/var/log/hajimi-helper.log</string>
-    <key>StandardErrorPath</key>
-    <string>/var/log/hajimi-helper.err.log</string>
-</dict>
-</plist>
-"#;
-    fs::write(plist_path, plist_xml).map_err(|e| format!("write LaunchDaemon plist failed: {e}"))?;
+    ensure_not_symlink_or_reparse(Path::new(plist_path))
+        .map_err(|e| format!("rejected LaunchDaemon plist {plist_path}: {e}"))?;
+    fs::write(plist_path, MACOS_LAUNCHD_PLIST)
+        .map_err(|e| format!("write LaunchDaemon plist failed: {e}"))?;
     let _ = fs::set_permissions(plist_path, fs::Permissions::from_mode(0o644));
 
     let _ = Command::new("launchctl").args(["bootout", "system", plist_path]).status();
@@ -177,58 +321,64 @@ fn install_macos_launchd_helper(self_exe: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+const LINUX_SYSTEMD_UNIT: &str =
+    include_str!("../../../packaging/linux/hajimi-daemon.service");
+#[cfg(target_os = "linux")]
+const LINUX_POLKIT_POLICY: &str =
+    include_str!("../../../packaging/linux/org.yz9999.hajimi.policy");
+
+#[cfg(target_os = "linux")]
 fn install_linux_systemd_polkit(self_exe: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let dst_bin = PathBuf::from("/usr/local/bin/hajimi-daemon");
-    if self_exe != dst_bin {
-        fs::create_dir_all("/usr/local/bin").map_err(|e| e.to_string())?;
-        fs::copy(self_exe, &dst_bin).map_err(|e| format!("failed to install /usr/local/bin/hajimi-daemon: {e}"))?;
-        let _ = fs::set_permissions(&dst_bin, fs::Permissions::from_mode(0o755));
+    // D9: install to `/usr/lib/hajimi/hajimi-daemon` matching `packaging/linux/hajimi-daemon.service`.
+    let dst_dir = Path::new("/usr/lib/hajimi");
+    ensure_not_symlink_or_reparse(dst_dir)
+        .map_err(|e| format!("rejected /usr/lib/hajimi: {e}"))?;
+    fs::create_dir_all(dst_dir).map_err(|e| format!("failed to create /usr/lib/hajimi: {e}"))?;
+    let _ = fs::set_permissions(dst_dir, fs::Permissions::from_mode(0o755));
+
+    let dst_bin = PathBuf::from("/usr/lib/hajimi/hajimi-daemon");
+    ensure_not_symlink_or_reparse(&dst_bin)
+        .map_err(|e| format!("rejected {}: {e}", dst_bin.display()))?;
+    let same_exe = match (fs::canonicalize(self_exe), fs::canonicalize(&dst_bin)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => self_exe == dst_bin,
+    };
+    if !same_exe {
+        let tmp_bin = dst_dir.join("hajimi-daemon.new");
+        ensure_not_symlink_or_reparse(&tmp_bin)
+            .map_err(|e| format!("rejected {}: {e}", tmp_bin.display()))?;
+        fs::copy(self_exe, &tmp_bin)
+            .map_err(|e| format!("failed to copy daemon to {}: {e}", tmp_bin.display()))?;
+        fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod {}: {e}", tmp_bin.display()))?;
+        fs::rename(&tmp_bin, &dst_bin)
+            .map_err(|e| format!("failed to install {}: {e}", dst_bin.display()))?;
     }
+
+    let state_dir = Path::new("/var/lib/hajimi");
+    ensure_not_symlink_or_reparse(state_dir)
+        .map_err(|e| format!("rejected /var/lib/hajimi: {e}"))?;
+    let _ = fs::create_dir_all(state_dir);
+    let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
 
     let polkit_dir = Path::new("/usr/share/polkit-1/actions");
     if polkit_dir.is_dir() || fs::create_dir_all(polkit_dir).is_ok() {
-        let policy_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
-<policyconfig>
-  <vendor>Hajimi Desktop</vendor>
-  <action id="org.yz9999.hajimi.manage-network">
-    <description>Manage Hajimi virtual TUN interface and system proxy</description>
-    <message>Authentication is required to configure Hajimi network routing and TUN adapter</message>
-    <defaults>
-      <allow_any>auth_admin</allow_any>
-      <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
-    </defaults>
-  </action>
-</policyconfig>
-"#;
-        let _ = fs::write(polkit_dir.join("org.yz9999.hajimi.policy"), policy_xml);
+        let policy_path = polkit_dir.join("org.yz9999.hajimi.policy");
+        ensure_not_symlink_or_reparse(&policy_path)
+            .map_err(|e| format!("rejected {}: {e}", policy_path.display()))?;
+        fs::write(&policy_path, LINUX_POLKIT_POLICY)
+            .map_err(|e| format!("failed to write Polkit policy: {e}"))?;
+        let _ = fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o644));
     }
 
-    let unit_text = r#"[Unit]
-Description=Hajimi Cross-Platform Privileged Network Helper Daemon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/hajimi-daemon
-Restart=on-failure
-RestartSec=2s
-RuntimeDirectory=hajimi
-RuntimeDirectoryMode=0755
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-"#;
-    fs::write("/etc/systemd/system/hajimi-daemon.service", unit_text)
+    let unit_path = Path::new("/etc/systemd/system/hajimi-daemon.service");
+    ensure_not_symlink_or_reparse(unit_path)
+        .map_err(|e| format!("rejected {}: {e}", unit_path.display()))?;
+    fs::write(unit_path, LINUX_SYSTEMD_UNIT)
         .map_err(|e| format!("failed to write systemd unit: {e}"))?;
+    let _ = fs::set_permissions(unit_path, fs::Permissions::from_mode(0o644));
 
     let _ = Command::new("systemctl").arg("daemon-reload").status();
     let st = Command::new("systemctl")
@@ -238,5 +388,38 @@ WantedBy=multi-user.target
     if !st.success() {
         return Err("systemctl enable --now hajimi-daemon.service failed".to_string());
     }
+    let _ = Command::new("systemctl")
+        .args(["restart", "hajimi-daemon.service"])
+        .status();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_windows_program_files_paths() {
+        assert_eq!(
+            sanitize_program_files_candidate(Some(r"C:\Program Files")),
+            Some(PathBuf::from(r"C:\Program Files"))
+        );
+        assert_eq!(
+            sanitize_program_files_candidate(Some(r"D:\Program Files\")),
+            Some(PathBuf::from(r"D:\Program Files"))
+        );
+        assert_eq!(sanitize_program_files_candidate(None), None);
+        assert_eq!(sanitize_program_files_candidate(Some("")), None);
+        assert_eq!(sanitize_program_files_candidate(Some(r"..\Users\evil")), None);
+        assert_eq!(sanitize_program_files_candidate(Some(r"C:relative\dir")), None);
+        assert_eq!(sanitize_program_files_candidate(Some(r"C:\")), None);
+        assert_eq!(
+            sanitize_program_files_candidate(Some(r"C:\Program Files\..\Users")),
+            None
+        );
+        assert_eq!(
+            sanitize_program_files_candidate(Some("C:\\Program Files\"evil")),
+            None
+        );
+    }
 }

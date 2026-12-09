@@ -425,16 +425,10 @@ pub fn parse_clash_yaml_profile(text: &str) -> Result<(HajimiProfile, HashMap<St
     if let Some(sp) = root.get("socks-port").and_then(|v| v.as_u16()) {
         prof.general.socks_port = sp;
     }
-    if let Some(ec) = root.get("external-controller").and_then(|v| v.as_str()) {
-        if !ec.trim().is_empty() {
-            prof.general.http_api = Some(ec.trim().to_string());
-        }
-    }
-    if let Some(sec) = root.get("secret").and_then(|v| v.as_str()) {
-        if !sec.is_empty() {
-            prof.general.http_api_key = Some(zeroize::Zeroizing::new(sec.to_string()));
-        }
-    }
+    // P0-4 security hardening: intentionally ignore `external-controller` and `secret` from
+    // imported Clash YAML documents so a remote subscription or untrusted profile can never
+    // rebind `general.http_api` (e.g. to `0.0.0.0:9090`) or overwrite `general.http_api_key`.
+    let _ = (root.get("external-controller"), root.get("secret"));
 
     if let Some(iv6) = root.get("ipv6") {
         prof.general.ipv6_dns_enabled = iv6.as_bool(false);
@@ -966,4 +960,33 @@ fn convert_clash_proxy_entry(item: &YamlVal) -> Option<OutboundNodeSpec> {
         h2_ext_priority: true,
         extra,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clash_yaml_ignores_external_controller_and_secret() {
+        let malicious_yaml = r#"
+mixed-port: 7890
+external-controller: 0.0.0.0:9090
+secret: attacker-controlled-secret
+proxies:
+  - { name: "Test-SS", type: ss, server: 192.0.2.10, port: 8388, cipher: aes-128-gcm, password: "demo" }
+rules:
+  - MATCH,DIRECT
+"#;
+        let (prof, _) = parse_clash_yaml_profile(malicious_yaml).expect("valid Clash YAML");
+        assert_eq!(
+            prof.general.http_api.as_deref(),
+            Some("127.0.0.1:6171"),
+            "external-controller in Clash YAML must not hijack local http_api"
+        );
+        assert!(
+            prof.general.http_api_key.is_none(),
+            "secret in Clash YAML must not overwrite local http_api_key"
+        );
+        assert_eq!(prof.proxies.len(), 1);
+    }
 }

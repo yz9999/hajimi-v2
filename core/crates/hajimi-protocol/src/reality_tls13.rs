@@ -981,6 +981,12 @@ pub async fn establish_reality_tls13_stream_with_splice(
 
     let mut hs_buf = Vec::new();
     let mut leaf_ed_pub: Option<[u8; 32]> = None;
+    // SECURITY (P0-5): Server Finished alone only proves the peer completed the
+    // (EC)DH exchange — any MITM can do that. Authentication comes from the
+    // HMAC-bound leaf certificate *plus* a valid CertificateVerify over the
+    // transcript. `cert_verified` is set only after both succeeded, and
+    // Finished is rejected unless it is true.
+    let mut cert_verified = false;
     let mut server_finished_ok = false;
 
     while !server_finished_ok {
@@ -1019,6 +1025,9 @@ pub async fn establish_reality_tls13_stream_with_splice(
                 }
                 11 => {
                     // Certificate
+                    if leaf_ed_pub.is_some() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "REALITY duplicate Certificate message"));
+                    }
                     let (pk32, cert_sig) = extract_ed25519_leaf_pub_and_sig(msg_body)?;
                     let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&auth_key).unwrap();
                     mac.update(&pk32);
@@ -1034,6 +1043,9 @@ pub async fn establish_reality_tls13_stream_with_splice(
                 }
                 25 => {
                     // RFC 8879 CompressedCertificate
+                    if leaf_ed_pub.is_some() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "REALITY duplicate Certificate message"));
+                    }
                     let (_alg, decomp_cert_body) = decompress_rfc8879_certificate(msg_body)?;
                     let (pk32, cert_sig) = extract_ed25519_leaf_pub_and_sig(&decomp_cert_body)?;
                     let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(&auth_key).unwrap();
@@ -1051,13 +1063,25 @@ pub async fn establish_reality_tls13_stream_with_splice(
                 }
                 15 => {
                     // CertificateVerify
+                    if cert_verified {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "REALITY duplicate CertificateVerify"));
+                    }
                     let pk = leaf_ed_pub.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CertVerify before Cert"))?;
                     let cur_hash = transcript.current_hash();
                     verify_tls13_ed25519_cert_verify(msg_body, &pk, &cur_hash)?;
                     transcript.update(&msg_raw);
+                    // Leaf HMAC was validated in the Certificate arm (leaf_ed_pub is
+                    // only set after that check) and the signature just verified.
+                    cert_verified = true;
                 }
                 20 => {
                     // Server Finished
+                    if !cert_verified {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "REALITY Server Finished received before a verified Certificate/CertificateVerify",
+                        ));
+                    }
                     let srv_hs_sec = schedule.server_handshake_secret(&hello_hash);
                     let expected_fin = schedule.finished_verify_data(&srv_hs_sec, &transcript.current_hash());
                     if msg_body.len() != expected_fin.len() || msg_body.ct_eq(&expected_fin).unwrap_u8() != 1 {
@@ -1532,5 +1556,113 @@ mod tests {
         client_stream.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"REALITY_MLKEM768_PONG");
         srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reality_tls13_rejects_mitm_finished_without_certificate_verify() {
+        let srv_static_secret = X25519Secret::from([0x77u8; 32]);
+        let srv_static_pub = X25519Public::from(&srv_static_secret);
+        let srv_pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(srv_static_pub.as_bytes());
+
+        let (c_io, mut s_io) = tokio::io::duplex(65536);
+
+        // MITM does NOT know `srv_static_secret`: echoes `session_id`, performs fresh X25519 ECDH,
+        // and sends EncryptedExtensions + valid Finished skipping Certificate & CertificateVerify.
+        let mitm_task = tokio::spawn(async move {
+            let mut rhdr = [0u8; 5];
+            s_io.read_exact(&mut rhdr).await.unwrap();
+            let rlen = u16::from_be_bytes([rhdr[3], rhdr[4]]) as usize;
+            let mut ch_msg = vec![0u8; rlen];
+            s_io.read_exact(&mut ch_msg).await.unwrap();
+
+            let rx_sid: [u8; 32] = ch_msg[39..71].try_into().unwrap();
+            let cs_len = u16::from_be_bytes([ch_msg[71], ch_msg[72]]) as usize;
+            let ext_off = 73 + cs_len + 2;
+            let ext_total = u16::from_be_bytes([ch_msg[ext_off], ch_msg[ext_off + 1]]) as usize;
+            let mut p = ext_off + 2;
+            let mut cli_x_pub = [0u8; 32];
+            while p + 4 <= ext_off + 2 + ext_total {
+                let et = u16::from_be_bytes([ch_msg[p], ch_msg[p + 1]]);
+                let el = u16::from_be_bytes([ch_msg[p + 2], ch_msg[p + 3]]) as usize;
+                p += 4;
+                if et == 0x0033 {
+                    let mut sp = p + 2;
+                    while sp + 4 <= p + el {
+                        let g = u16::from_be_bytes([ch_msg[sp], ch_msg[sp + 1]]);
+                        let kl = u16::from_be_bytes([ch_msg[sp + 2], ch_msg[sp + 3]]) as usize;
+                        sp += 4;
+                        if g == NAMED_GROUP_X25519 && kl == 32 {
+                            cli_x_pub.copy_from_slice(&ch_msg[sp..sp + 32]);
+                        }
+                        sp += kl;
+                    }
+                }
+                p += el;
+            }
+
+            let mitm_eph = X25519Secret::from([0x99u8; 32]);
+            let mitm_eph_pub = X25519Public::from(&mitm_eph);
+            let x_ss = mitm_eph.diffie_hellman(&X25519Public::from(cli_x_pub));
+
+            let mut srv_ks_ext = Vec::new();
+            push_ext(&mut srv_ks_ext, 0x002b, &[0x03, 0x04]);
+            let mut ks_body = Vec::with_capacity(36);
+            ks_body.extend_from_slice(&NAMED_GROUP_X25519.to_be_bytes());
+            ks_body.extend_from_slice(&32u16.to_be_bytes());
+            ks_body.extend_from_slice(mitm_eph_pub.as_bytes());
+            push_ext(&mut srv_ks_ext, 0x0033, &ks_body);
+
+            let mut sh_body = Vec::new();
+            sh_body.extend_from_slice(&0x0303u16.to_be_bytes());
+            sh_body.extend_from_slice(&[0x44u8; 32]);
+            sh_body.push(32);
+            sh_body.extend_from_slice(&rx_sid);
+            sh_body.extend_from_slice(&0x1301u16.to_be_bytes());
+            sh_body.push(0x00);
+            sh_body.extend_from_slice(&(srv_ks_ext.len() as u16).to_be_bytes());
+            sh_body.extend_from_slice(&srv_ks_ext);
+
+            let mut sh_msg = vec![2u8, 0, (sh_body.len() >> 8) as u8, (sh_body.len() & 0xff) as u8];
+            sh_msg.extend_from_slice(&sh_body);
+
+            let mut sh_rec = vec![0x16, 0x03, 0x03];
+            sh_rec.extend_from_slice(&(sh_msg.len() as u16).to_be_bytes());
+            sh_rec.extend_from_slice(&sh_msg);
+            s_io.write_all(&sh_rec).await.unwrap();
+
+            let suite = Tls13Suite::Aes128GcmSha256;
+            let mut tr = Tls13Transcript::new(suite);
+            tr.update(&ch_msg);
+            tr.update(&sh_msg);
+            let hello_hash = tr.current_hash();
+            let sched = Tls13KeySchedule::new(suite, x_ss.as_bytes());
+            let mut srv_hs_prot = Tls13RecordProtector::new(suite, sched.server_handshake_secret(&hello_hash));
+
+            let ee_msg = [8u8, 0, 0, 2, 0, 0];
+            tr.update(&ee_msg);
+            let sfin_data = sched.finished_verify_data(&sched.server_handshake_secret(&hello_hash), &tr.current_hash());
+            let mut sfin_msg = vec![20u8, 0, 0, sfin_data.len() as u8];
+            sfin_msg.extend_from_slice(&sfin_data);
+
+            let mut flight = Vec::new();
+            flight.extend_from_slice(&ee_msg);
+            flight.extend_from_slice(&sfin_msg);
+            let enc_flight = srv_hs_prot.protect(22, &flight).unwrap();
+            let _ = s_io.write_all(&enc_flight).await;
+        });
+
+        let err = establish_reality_tls13_stream(
+            Box::new(c_io),
+            "www.microsoft.com",
+            &srv_pub_b64,
+            "01020304",
+            &["h2"],
+            false,
+        )
+        .await
+        .err()
+        .expect("MITM Finished without Certificate+CertificateVerify MUST be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        mitm_task.await.unwrap();
     }
 }

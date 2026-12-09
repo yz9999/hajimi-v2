@@ -190,7 +190,8 @@ impl MmdbDatabase {
         let mut node_count = 0usize;
         let mut record_size = 24usize;
         let mut ip_version = 6u16;
-        if let Some((val, _)) = mmdb_decode_value(meta, 0, meta) {
+        let mut budget = MMDB_DECODE_BUDGET;
+        if let Some((val, _)) = mmdb_decode_value(meta, 0, meta, 0, &mut budget) {
             if let MmdbVal::Map(entries) = val {
                 for (k, v) in entries {
                     match (k.as_str(), v) {
@@ -205,8 +206,10 @@ impl MmdbDatabase {
         if node_count == 0 || !matches!(record_size, 24 | 28 | 32) {
             return None;
         }
-        let search_tree_size = (node_count * record_size * 2) / 8;
-        if search_tree_size + 16 >= raw.len() {
+        // Audit C3: checked arithmetic – a hostile `node_count` must not overflow.
+        let node_byte_size = (record_size * 2) / 8;
+        let search_tree_size = node_count.checked_mul(node_byte_size)?;
+        if search_tree_size.checked_add(16)? >= raw.len() {
             return None;
         }
         let mut db = Self {
@@ -232,8 +235,8 @@ impl MmdbDatabase {
 
     fn read_node(&self, node_num: usize, bit: u8) -> Option<usize> {
         let node_byte_size = (self.record_size * 2) / 8;
-        let base = node_num * node_byte_size;
-        if base + node_byte_size > self.search_tree_size {
+        let base = node_num.checked_mul(node_byte_size)?;
+        if base.checked_add(node_byte_size)? > self.search_tree_size {
             return None;
         }
         let b = &self.raw[base..base + node_byte_size];
@@ -281,13 +284,16 @@ impl MmdbDatabase {
             }
             node = self.read_node(node, bit)?;
         }
+        // Record == node_count means "no data"; data pointers are `node_count + 16 + offset`, so any
+        // record in `node_count..node_count + 16` is invalid (audit C3: previously underflowed).
         if node <= self.node_count {
             return None;
         }
-        let data_section_start = self.search_tree_size + 16;
-        let offset_in_data = (node - self.node_count) - 16;
-        let data_slice = &self.raw[data_section_start..];
-        let (val, _) = mmdb_decode_value(data_slice, offset_in_data, data_slice)?;
+        let data_section_start = self.search_tree_size.checked_add(16)?;
+        let offset_in_data = node.checked_sub(self.node_count)?.checked_sub(16)?;
+        let data_slice = self.raw.get(data_section_start..)?;
+        let mut budget = MMDB_DECODE_BUDGET;
+        let (val, _) = mmdb_decode_value(data_slice, offset_in_data, data_slice, 0, &mut budget)?;
         extract_country_iso(&val)
     }
 }
@@ -317,7 +323,23 @@ fn extract_country_iso(v: &MmdbVal) -> Option<String> {
     None
 }
 
-fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(MmdbVal, usize)> {
+/// Maximum nesting depth (maps/arrays/pointers) accepted by the mmdb decoder (audit C3).
+const MMDB_MAX_DEPTH: u32 = 32;
+/// Maximum number of values decoded per top-level decode call; bounds the work a hostile file can
+/// cause via many pointers to the same large structure ("billion laughs").
+const MMDB_DECODE_BUDGET: u32 = 200_000;
+
+fn mmdb_decode_value(
+    section: &[u8],
+    mut pos: usize,
+    base: &[u8],
+    depth: u32,
+    budget: &mut u32,
+) -> Option<(MmdbVal, usize)> {
+    if depth > MMDB_MAX_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
     if pos >= section.len() {
         return None;
     }
@@ -355,7 +377,11 @@ fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(Mmd
                 (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
             }
         };
-        let (resolved, _) = mmdb_decode_value(base, ptr, base)?;
+        // Pointer -> pointer is invalid per the MaxMind DB spec (and enables trivial loops).
+        if (*base.get(ptr)? >> 5) == 1 {
+            return None;
+        }
+        let (resolved, _) = mmdb_decode_value(base, ptr, base, depth + 1, budget)?;
         return Some((resolved, pos));
     }
     if dtype == 0 {
@@ -384,6 +410,9 @@ fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(Mmd
             Some((MmdbVal::Str(s), end))
         }
         5 | 6 | 9 => {
+            if size > 8 {
+                return None;
+            }
             let end = pos.checked_add(size)?;
             let mut n = 0u64;
             for &b in section.get(pos..end)? {
@@ -394,8 +423,8 @@ fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(Mmd
         7 => {
             let mut entries = Vec::with_capacity(size.min(32));
             for _ in 0..size {
-                let (k_val, next_p) = mmdb_decode_value(section, pos, base)?;
-                let (v_val, after_v) = mmdb_decode_value(section, next_p, base)?;
+                let (k_val, next_p) = mmdb_decode_value(section, pos, base, depth + 1, budget)?;
+                let (v_val, after_v) = mmdb_decode_value(section, next_p, base, depth + 1, budget)?;
                 pos = after_v;
                 if let MmdbVal::Str(k) = k_val {
                     entries.push((k, v_val));
@@ -405,15 +434,26 @@ fn mmdb_decode_value(section: &[u8], mut pos: usize, base: &[u8]) -> Option<(Mmd
         }
         11 => {
             for _ in 0..size {
-                let (_, next_p) = mmdb_decode_value(section, pos, base)?;
+                let (_, next_p) = mmdb_decode_value(section, pos, base, depth + 1, budget)?;
                 pos = next_p;
             }
             Some((MmdbVal::Other, pos))
         }
-        8 => Some((MmdbVal::Other, pos.checked_add(8)?)),
-        15 => Some((MmdbVal::Other, pos.checked_add(4)?)),
         14 => Some((MmdbVal::Other, pos)),
-        _ => Some((MmdbVal::Other, pos.checked_add(size)?)),
+        15 => {
+            let end = pos.checked_add(4)?;
+            if end > section.len() {
+                return None;
+            }
+            Some((MmdbVal::Other, end))
+        }
+        _ => {
+            let end = pos.checked_add(size)?;
+            if end > section.len() {
+                return None;
+            }
+            Some((MmdbVal::Other, end))
+        }
     }
 }
 
@@ -536,5 +576,120 @@ mod tests {
         assert!(match_geoip("2001:67c:4e8::1".parse().unwrap(), "TELEGRAM", None));
         assert!(!match_geoip("8.8.8.8".parse().unwrap(), "CN", None));
         assert!(!match_geoip("198.18.0.42".parse().unwrap(), "CN", None));
+    }
+
+    #[test]
+    fn test_mmdb_self_referencing_pointer_is_rejected() {
+        // ctrl 0x20 = pointer (type 1), size-class 0, target offset 0 -> points to itself.
+        let buf = [0x20u8, 0x00];
+        let mut budget = MMDB_DECODE_BUDGET;
+        assert!(mmdb_decode_value(&buf, 0, &buf, 0, &mut budget).is_none());
+
+        // Map {"a": <pointer to offset 0>} -> the map contains itself: infinite recursion without a
+        // depth limit; must now return None instead of overflowing the stack.
+        let looped = [0xE1u8, 0x41, b'a', 0x20, 0x00];
+        let mut budget = MMDB_DECODE_BUDGET;
+        assert!(mmdb_decode_value(&looped, 0, &looped, 0, &mut budget).is_none());
+    }
+
+    #[test]
+    fn test_mmdb_deep_nesting_is_rejected() {
+        // 10_000 nested single-entry maps {"a": {"a": ...}}.
+        let mut buf = Vec::new();
+        for _ in 0..10_000 {
+            buf.extend_from_slice(&[0xE1, 0x41, b'a']);
+        }
+        buf.extend_from_slice(&[0x41, b'x']);
+        let mut budget = MMDB_DECODE_BUDGET;
+        assert!(mmdb_decode_value(&buf, 0, &buf, 0, &mut budget).is_none());
+
+        // A shallow, valid map still decodes.
+        let ok = [0xE1u8, 0x48, b'i', b's', b'o', b'_', b'c', b'o', b'd', b'e', 0x42, b'c', b'n'];
+        let mut budget = MMDB_DECODE_BUDGET;
+        let (val, end) = mmdb_decode_value(&ok, 0, &ok, 0, &mut budget).unwrap();
+        assert_eq!(end, ok.len());
+        assert_eq!(extract_country_iso(&val).as_deref(), Some("CN"));
+    }
+
+    #[test]
+    fn test_mmdb_overflowing_node_count_is_rejected() {
+        let mut raw = vec![0u8; 64];
+        raw.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        raw.push(0xE2); // map with 2 entries
+        raw.push(0x4A); // key: 10-byte string
+        raw.extend_from_slice(b"node_count");
+        raw.extend_from_slice(&[0x08, 0x02]); // extended type 9 (uint64), 8 bytes
+        raw.extend_from_slice(&[0xFF; 8]);
+        raw.push(0x4B); // key: 11-byte string
+        raw.extend_from_slice(b"record_size");
+        raw.extend_from_slice(&[0xA1, 24]); // uint16 = 24
+        assert!(MmdbDatabase::from_bytes(raw).is_none());
+    }
+
+    #[test]
+    fn test_mmdb_record_in_reserved_gap_does_not_underflow() {
+        // One 24-bit node whose both records point to node_count + 5 (inside the invalid 16-byte gap).
+        let mut raw = vec![0, 0, 6, 0, 0, 6];
+        raw.extend_from_slice(&[0u8; 16]);
+        raw.extend_from_slice(&[0u8; 8]);
+        let db = MmdbDatabase {
+            raw,
+            node_count: 1,
+            record_size: 24,
+            ip_version: 4,
+            search_tree_size: 6,
+            v4_start_node: 0,
+        };
+        assert_eq!(db.lookup_iso_code("1.2.3.4".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn test_mmdb_valid_lookup_and_pointer_resolution() {
+        // 2-node IPv4 tree (record_size = 24 -> 6 bytes/node, search_tree_size = 12):
+        // Node 0: bit 0 -> Node 1; bit 1 -> data offset 0 (`node_count + 16 + 0 = 18`) => "CN"
+        // Node 1: bit 0 -> `node_count` (2, empty leaf => None); bit 1 -> data offset 22 (`2 + 16 + 22 = 40`) => pointer to "US"
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0, 0, 1, 0, 0, 18]); // Node 0
+        raw.extend_from_slice(&[0, 0, 2, 0, 0, 40]); // Node 1
+        raw.extend_from_slice(&[0u8; 16]); // 16-byte null separator
+
+        // Data offset 0 (22 bytes): {"country": {"iso_code": "CN"}}
+        let mut data = Vec::new();
+        data.push((7u8 << 5) | 1);
+        data.push((2u8 << 5) | 7);
+        data.extend_from_slice(b"country");
+        data.push((7u8 << 5) | 1);
+        data.push((2u8 << 5) | 8);
+        data.extend_from_slice(b"iso_code");
+        data.push((2u8 << 5) | 2);
+        data.extend_from_slice(b"CN");
+        assert_eq!(data.len(), 22);
+
+        // Data offset 22: Map(1) { <ptr to offset 1 ("country")>: {"iso_code": "US"} }
+        data.push((7u8 << 5) | 1);
+        data.extend_from_slice(&[0x20, 1]); // 1-hop pointer to "country" string at data offset 1
+        data.push((7u8 << 5) | 1);
+        data.extend_from_slice(&[0x20, 10]); // 1-hop pointer to "iso_code" string at data offset 10
+        data.push((2u8 << 5) | 2);
+        data.extend_from_slice(b"US");
+        raw.extend_from_slice(&data);
+
+        // Metadata section
+        raw.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        raw.push((7u8 << 5) | 3);
+        raw.push((2u8 << 5) | 10);
+        raw.extend_from_slice(b"node_count");
+        raw.extend_from_slice(&[(6u8 << 5) | 1, 2]);
+        raw.push((2u8 << 5) | 11);
+        raw.extend_from_slice(b"record_size");
+        raw.extend_from_slice(&[(6u8 << 5) | 1, 24]);
+        raw.push((2u8 << 5) | 10);
+        raw.extend_from_slice(b"ip_version");
+        raw.extend_from_slice(&[(5u8 << 5) | 1, 4]);
+
+        let db = MmdbDatabase::from_bytes(raw).expect("valid MMDB v2 must parse");
+        assert_eq!(db.lookup_iso_code("223.5.5.5".parse().unwrap()).as_deref(), Some("CN"));
+        assert_eq!(db.lookup_iso_code("64.1.2.3".parse().unwrap()).as_deref(), Some("US"));
+        assert_eq!(db.lookup_iso_code("1.1.1.1".parse().unwrap()), None);
     }
 }

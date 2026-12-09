@@ -1,30 +1,33 @@
-# Rust & Daemon build artifacts
+# Rust build artifacts
 **/target/
 
-# Go build artifacts
+# Release / packaging outputs
 dist/
+dist-*/
+release-installer/
+release-bundle/
+release-bundle-*/
+portable/
+deb/
+universal-bins/
+dmg-*/
+
+# Native libraries (keep the pinned, SHA-256 verified Wintun driver)
 *.so
 *.dylib
 *.dll
-!daemon/assets/
-!daemon/assets/windows/
 !daemon/assets/windows/wintun.dll
 *.h.bak
-
-# Flutter / Dart build & ephemeral tool directories
-ui/.dart_tool/
-ui/.flutter-plugins
-ui/.flutter-plugins-dependencies
-ui/.packages
-ui/build/
-ui/windows/flutter/ephemeral/
-ui/linux/flutter/ephemeral/
-ui/macos/Flutter/ephemeral/
-ui/macos/Pods/
-ui/pubspec.lock
 
 # Local test binaries & OS cruft
 hajimi_c_test
 unix_ipc_test
 .DS_Store
 Thumbs.db
+
+# Local secrets / real-server configs used for live tests (never commit)
+*.local.conf
+*.local.yaml
+tests/fixtures/*.private.*
+.env
+.env.*

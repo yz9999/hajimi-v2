@@ -8,21 +8,13 @@
     <array>
         <string>/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper</string>
     </array>
-    <key>Sockets</key>
-    <dict>
-        <key>Listeners</key>
-        <dict>
-            <key>SockPathName</key>
-            <string>/var/run/hajimi-helper.sock</string>
-            <key>SockPathMode</key>
-            <integer>438</integer>
-        </dict>
-    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
-    <key>StandardErrorPath</key>
+    <key>StandardOutPath</key>
     <string>/var/log/hajimi-helper.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/hajimi-helper.err.log</string>
 </dict>
 </plist>

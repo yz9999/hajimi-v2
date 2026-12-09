@@ -359,7 +359,11 @@ pub fn render_logs_page(
 
     if export_clicked || copy_clicked {
         let mut buf = String::with_capacity(cache.logs.len() * 96 + 128);
-        buf.push_str("# Hajimi Desktop v0.9.4 Kernel Logs Export\n");
+        buf.push_str(concat!(
+            "# Hajimi Desktop v",
+            env!("CARGO_PKG_VERSION"),
+            " Kernel Logs Export\n"
+        ));
         for entry in &cache.logs {
             if !matches_query(entry) {
                 continue;

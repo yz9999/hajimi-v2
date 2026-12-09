@@ -1414,7 +1414,10 @@ enum OuterCarrierTx {
         sock: SyncMutex<Arc<UdpSocket>>,
         async_tx: mpsc::Sender<Vec<u8>>,
     },
-    Tcp(mpsc::UnboundedSender<Vec<u8>>),
+    Tcp {
+        tx: mpsc::Sender<Vec<u8>>,
+        drain_wakers: Arc<SyncMutex<Vec<Waker>>>,
+    },
 }
 
 pub struct QVeilClientSession {
@@ -1435,7 +1438,7 @@ pub struct QVeilClientSession {
     loss_ring: SyncMutex<([u8; 128], usize, usize, usize)>, // (ring, idx, sum, count)
     spare_cids: SyncMutex<(HashSet<u64>, VecDeque<[u8; CID_LEN]>)>,
     streams: SyncMutex<HashMap<u64, Arc<SyncMutex<StreamState>>>>,
-    udp_flows: SyncMutex<HashMap<u64, mpsc::UnboundedSender<(Vec<u8>, ProxyTargetAddr)>>>,
+    udp_flows: SyncMutex<HashMap<u64, mpsc::Sender<(Vec<u8>, ProxyTargetAddr)>>>,
     udp_frags: SyncMutex<HashMap<(u64, u16), UdpFragBucket>>,
     fec_enc: SyncMutex<FecEncoder>,
     fec_dec: SyncMutex<FecDecoder>,
@@ -1450,7 +1453,7 @@ impl QVeilClientSession {
         carrier: OuterCarrierTx,
         fec_mode: &str,
     ) -> Arc<Self> {
-        let is_tcp_carrier = matches!(carrier, OuterCarrierTx::Tcp(_));
+        let is_tcp_carrier = matches!(carrier, OuterCarrierTx::Tcp { .. });
         let fec_always = !is_tcp_carrier && fec_mode.eq_ignore_ascii_case("always");
         let sess = Arc::new(Self {
             c2s,
@@ -1578,6 +1581,12 @@ impl QVeilClientSession {
                 }
             }
             map.clear();
+            if let OuterCarrierTx::Tcp { drain_wakers, .. } = &self.carrier {
+                for w in drain_wakers.lock().drain(..) {
+                    w.wake();
+                }
+            }
+            self.udp_flows.lock().clear();
         }
     }
 
@@ -1611,9 +1620,14 @@ impl QVeilClientSession {
                     let _ = async_tx.try_send(wire_pkt);
                 }
             }
-            OuterCarrierTx::Tcp(tx) => {
+            OuterCarrierTx::Tcp { tx, .. } => {
                 let rec = wrap_tls_record(TLS_RECORD_APP_DATA, 0x03, &wire_pkt);
-                let _ = tx.send(rec);
+                match tx.try_send(rec) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.mark_closed();
+                    }
+                }
             }
         }
     }
@@ -2040,8 +2054,18 @@ impl QVeilClientSession {
                     };
 
                     if let Some(dgram) = complete_datagram {
-                        if let Some(tx) = self.udp_flows.lock().get(&fid) {
-                            let _ = tx.send((dgram, src_addr));
+                        let closed_flow = {
+                            let guard = self.udp_flows.lock();
+                            match guard.get(&fid) {
+                                Some(tx) => match tx.try_send((dgram, src_addr)) {
+                                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => false,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => true,
+                                },
+                                None => false,
+                            }
+                        };
+                        if closed_flow {
+                            self.udp_flows.lock().remove(&fid);
                         }
                     }
                 }
@@ -2161,7 +2185,7 @@ impl QVeilClientSession {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "QVeil session closed"));
         }
         let fid = self.next_flow_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(1024);
         self.udp_flows.lock().insert(fid, tx);
         Ok(Arc::new(QVeilUdpSession {
             session: self.clone(),
@@ -2220,6 +2244,22 @@ impl AsyncWrite for QVeilTcpStream {
             return Poll::Ready(Ok(0));
         }
         let is_tcp_outer = self.session.is_tcp_carrier;
+        if is_tcp_outer {
+            if let OuterCarrierTx::Tcp { tx, drain_wakers } = &self.session.carrier {
+                if tx.capacity() < 32 {
+                    drain_wakers.lock().push(cx.waker().clone());
+                    if self.session.is_closed() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "QVeil session closed",
+                        )));
+                    }
+                    if tx.capacity() < 32 {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
         let max_slice = if is_tcp_outer { 4096usize } else { 1140usize };
         let mut frames_to_send = Vec::new();
         let written: usize;
@@ -2350,7 +2390,7 @@ impl Drop for QVeilTcpStream {
 pub struct QVeilUdpSession {
     session: Arc<QVeilClientSession>,
     flow_id: u64,
-    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Vec<u8>, ProxyTargetAddr)>>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, ProxyTargetAddr)>>,
 }
 
 impl AsyncUdpSession for QVeilUdpSession {
@@ -2873,9 +2913,19 @@ async fn establish_qveil_tcp_session(
 
     let (rd_raw, mut wr) = tcp.into_split();
     let mut rd = tokio::io::BufReader::with_capacity(64 * 1024, rd_raw);
-    let (tx_rec, mut rx_rec) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx_rec, mut rx_rec) = mpsc::channel::<Vec<u8>>(1024);
+    let drain_wakers: Arc<SyncMutex<Vec<Waker>>> = Arc::new(SyncMutex::new(Vec::new()));
 
-    let sess = QVeilClientSession::new(c2s, s2c, dcid, OuterCarrierTx::Tcp(tx_rec), "off");
+    let sess = QVeilClientSession::new(
+        c2s,
+        s2c,
+        dcid,
+        OuterCarrierTx::Tcp {
+            tx: tx_rec,
+            drain_wakers: drain_wakers.clone(),
+        },
+        "off",
+    );
 
     // Coalesced 64KB TCP batch writer (combines queued TLS records into single write_all syscall!)
     let sess_wr = sess.clone();
@@ -2888,10 +2938,16 @@ async fn establish_qveil_tcp_session(
                 let Ok(more) = rx_rec.try_recv() else { break };
                 batch.extend_from_slice(&more);
             }
+            for w in drain_wakers.lock().drain(..) {
+                w.wake();
+            }
             if wr.write_all(&batch).await.is_err() {
                 sess_wr.mark_closed();
                 break;
             }
+        }
+        for w in drain_wakers.lock().drain(..) {
+            w.wake();
         }
     });
 
@@ -3410,7 +3466,7 @@ mod tests {
         let srv_sk = X25519Secret::from([0x77u8; 32]);
         let srv_pk = X25519Public::from(&srv_sk);
         let pk_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(srv_pk.as_bytes());
-        let expected_sid: [u8; 8] = [0xc7, 0x53, 0x33, 0xe6, 0x98, 0x41, 0xa4, 0x07];
+        let expected_sid: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
 
         let srv_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let srv_port = srv_udp.local_addr().unwrap().port();
@@ -3501,7 +3557,7 @@ mod tests {
             }
         });
 
-        let mut node = make_test_node(srv_port, &pk_b64, "c75333e69841a407", "auto");
+        let mut node = make_test_node(srv_port, &pk_b64, "0123456789abcdef", "auto");
         node.sni = Some("www.microsoft.com".to_string());
         node.extra.insert("fec".to_string(), "auto".to_string());
         node.extra.insert("hop".to_string(), "37500-41499".to_string());

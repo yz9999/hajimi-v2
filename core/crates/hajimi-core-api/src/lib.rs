@@ -669,13 +669,69 @@ pub struct RuntimeEngine {
     route_ip_cache: Mutex<HashMap<String, (Option<IpAddr>, Instant)>>,
     net_env: RwLock<crate::net_monitor::NetworkEnvironmentSnapshot>,
     udp_nat_table: tokio::sync::Mutex<HashMap<(SocketAddr, String), Arc<dyn AsyncUdpSession>>>,
-    udp_inflight: Mutex<HashMap<(SocketAddr, String), Arc<tokio::sync::Notify>>>,
+    udp_inflight: Mutex<HashMap<(SocketAddr, String), watch::Receiver<bool>>>,
     bg_runtime: Mutex<Option<tokio::runtime::Runtime>>,
     inbound_handle: Mutex<Option<InboundServersHandle>>,
     ctrl_shutdown: Mutex<Option<watch::Sender<bool>>>,
     bound_socks_addr: Mutex<Option<SocketAddr>>,
     bound_http_addr: Mutex<Option<SocketAddr>>,
     bound_ctrl_addr: Mutex<Option<SocketAddr>>,
+}
+
+struct UdpDialInflightGuard {
+    eng: Arc<RuntimeEngine>,
+    key: (SocketAddr, String),
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for UdpDialInflightGuard {
+    fn drop(&mut self) {
+        self.eng.udp_inflight.lock().remove(&self.key);
+        let _ = self.tx.send(true);
+    }
+}
+
+fn is_redacted_proxy_extra_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "password"
+            | "obfs-password"
+            | "psk"
+            | "preshared-key"
+            | "pre-shared-key"
+            | "private-key"
+            | "private_key"
+            | "public-key"
+            | "reality-public-key"
+            | "peer-public-key"
+            | "pbk"
+            | "key"
+            | "userkey"
+            | "user-key"
+            | "secret"
+            | "token"
+            | "auth"
+            | "auth-str"
+            | "uuid"
+            | "short-id"
+            | "sid"
+    )
+}
+
+fn redact_proxy_node_for_api(node: &OutboundNodeSpec) -> OutboundNodeSpec {
+    let mut c = node.clone();
+    if c.credential.is_some() {
+        c.credential = Some("***".to_string());
+    }
+    if c.uuid.is_some() {
+        c.uuid = Some("***".to_string());
+    }
+    for (k, v) in c.extra.iter_mut() {
+        if is_redacted_proxy_extra_key(k) && !v.is_empty() {
+            *v = "***".to_string();
+        }
+    }
+    c
 }
 
 pub fn link_wireguard_sibling_fallbacks(proxies: &mut [OutboundNodeSpec]) {
@@ -1114,7 +1170,15 @@ impl RuntimeEngine {
             let (c_tx, c_rx) = watch::channel(false);
             let mut bound_c_addr = None;
             if let Some(api_str) = &prof.general.http_api {
-                if let Ok(api_sa) = api_str.parse::<SocketAddr>() {
+                if let Ok(raw_api_sa) = api_str.parse::<SocketAddr>() {
+                    let (api_sa, rewritten) = crate::controller::enforce_loopback_bind(raw_api_sa);
+                    if rewritten {
+                        crate::klog!(
+                            eng_clone,
+                            "WARN",
+                            "ExternalController refused non-loopback http-api '{raw_api_sa}'; binding to {api_sa}"
+                        );
+                    }
                     let key = prof
                         .general
                         .http_api_key
@@ -1235,8 +1299,9 @@ impl RuntimeEngine {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        if let Some(ref rt) = *self.bg_runtime.lock() {
-            rt.spawn(fut);
+        let handle_opt = self.bg_runtime.lock().as_ref().map(|rt| rt.handle().clone());
+        if let Some(h) = handle_opt {
+            h.spawn(fut);
         }
     }
 
@@ -2188,72 +2253,86 @@ impl RuntimeEngine {
         let session = if let Some(s) = existing_opt {
             s
         } else {
-            let waiter_opt = {
+            let dial_slot = {
                 let mut inf = self.udp_inflight.lock();
-                if let Some(w) = inf.get(&key) {
-                    Some(w.clone())
+                if let Some(rx) = inf.get(&key) {
+                    Err(rx.clone())
                 } else {
-                    inf.insert(key.clone(), Arc::new(tokio::sync::Notify::new()));
-                    None
+                    let (tx, rx) = watch::channel(false);
+                    inf.insert(key.clone(), rx);
+                    Ok(UdpDialInflightGuard {
+                        eng: self.clone(),
+                        key: key.clone(),
+                        tx,
+                    })
                 }
             };
-            if let Some(waiter) = waiter_opt {
-                let _ = tokio::time::timeout(Duration::from_millis(2500), waiter.notified()).await;
-                let Some(s) = self.udp_nat_table.lock().await.get(&key).cloned() else {
-                    return;
-                };
-                s
-            } else {
-                let dial_res = self.open_outbound_udp(&node_name, &dst_target).await;
-                let notify = self.udp_inflight.lock().remove(&key);
-                let new_sess = match dial_res {
-                    Ok(s) => {
-                        if dst_target.port() == 53 || dst_target.port() != 443 {
-                            crate::klog!(self, "INFO", "[socks5-udp] {} -> {node_name}", orig_dst_for_log.as_deref().unwrap_or(""));
-                        }
-                        s
+            match dial_slot {
+                Err(mut waiter_rx) => {
+                    if !*waiter_rx.borrow_and_update() {
+                        let _ = tokio::time::timeout(Duration::from_millis(2500), waiter_rx.changed()).await;
                     }
-                    Err(e) => {
-                        if let Some(n) = notify {
-                            n.notify_waiters();
-                        }
-                        if e.kind() != std::io::ErrorKind::Unsupported {
-                            crate::klog!(self, "ERROR", "Outbound '{node_name}' UDP dial to {} failed: {e}", orig_dst_for_log.as_deref().unwrap_or(""));
-                        }
+                    let Some(s) = self.udp_nat_table.lock().await.get(&key).cloned() else {
                         return;
-                    }
-                };
-                {
-                    let mut map = self.udp_nat_table.lock().await;
-                    if map.len() >= 512 {
-                        if let Some(first_k) = map.keys().next().cloned() {
-                            map.remove(&first_k);
+                    };
+                    s
+                }
+                Ok(inflight_guard) => {
+                    let dial_res = self.open_outbound_udp(&node_name, &dst_target).await;
+                    let new_sess = match dial_res {
+                        Ok(s) => {
+                            if dst_target.port() == 53 || dst_target.port() != 443 {
+                                crate::klog!(self, "INFO", "[socks5-udp] {} -> {node_name}", orig_dst_for_log.as_deref().unwrap_or(""));
+                            }
+                            s
                         }
-                    }
-                    map.insert(key.clone(), new_sess.clone());
-                }
-                if let Some(n) = notify {
-                    n.notify_waiters();
-                }
-                let rx_sess = new_sess.clone();
-                let eng = self.clone();
-                let rsock = relay_sock.clone();
-                let key_rm = key.clone();
-                tokio::spawn(async move {
-                    while let Ok(Ok((resp_data, remote_addr))) =
-                        tokio::time::timeout(Duration::from_secs(45), rx_sess.recv_from()).await
+                        Err(e) => {
+                            drop(inflight_guard);
+                            if e.kind() != std::io::ErrorKind::Unsupported {
+                                crate::klog!(self, "ERROR", "Outbound '{node_name}' UDP dial to {} failed: {e}", orig_dst_for_log.as_deref().unwrap_or(""));
+                            }
+                            return;
+                        }
+                    };
                     {
-                        eng.total_down.fetch_add(resp_data.len() as u64, Ordering::Relaxed);
-                        let mut socks_pkt = vec![0x00, 0x00, 0x00];
-                        remote_addr.encode_socks_addr(&mut socks_pkt);
-                        socks_pkt.extend_from_slice(&resp_data);
-                        if rsock.send_to(&socks_pkt, client_udp_sa).await.is_err() {
-                            break;
+                        let mut map = self.udp_nat_table.lock().await;
+                        if map.len() >= 512 {
+                            if let Some(first_k) = map.keys().next().cloned() {
+                                map.remove(&first_k);
+                            }
                         }
+                        map.insert(key.clone(), new_sess.clone());
                     }
-                    eng.udp_nat_table.lock().await.remove(&key_rm);
-                });
-                new_sess
+                    // Insert into `udp_nat_table` BEFORE waking waiters via `inflight_guard` drop (C14).
+                    drop(inflight_guard);
+                    let rx_sess = new_sess.clone();
+                    let eng = self.clone();
+                    let rsock = relay_sock.clone();
+                    let key_rm = key.clone();
+                    tokio::spawn(async move {
+                        while let Ok(Ok((resp_data, remote_addr))) =
+                            tokio::time::timeout(Duration::from_secs(45), rx_sess.recv_from()).await
+                        {
+                            eng.total_down.fetch_add(resp_data.len() as u64, Ordering::Relaxed);
+                            let mut socks_pkt = vec![0x00, 0x00, 0x00];
+                            remote_addr.encode_socks_addr(&mut socks_pkt);
+                            socks_pkt.extend_from_slice(&resp_data);
+                            if rsock.send_to(&socks_pkt, client_udp_sa).await.is_err() {
+                                break;
+                            }
+                        }
+                        // C14: only remove if `udp_nat_table` still points to THIS exact session!
+                        let mut map = eng.udp_nat_table.lock().await;
+                        if map
+                            .get(&key_rm)
+                            .map(|existing_entry| Arc::ptr_eq(existing_entry, &rx_sess))
+                            .unwrap_or(false)
+                        {
+                            map.remove(&key_rm);
+                        }
+                    });
+                    new_sess
+                }
             }
         };
 
@@ -2294,127 +2373,139 @@ impl RuntimeEngine {
         let session = if let Some(s) = existing_opt {
             s
         } else {
-            let waiter_opt = {
+            let dial_slot = {
                 let mut inf = self.udp_inflight.lock();
-                if let Some(w) = inf.get(&key) {
-                    Some(w.clone())
+                if let Some(rx) = inf.get(&key) {
+                    Err(rx.clone())
                 } else {
-                    inf.insert(key.clone(), Arc::new(tokio::sync::Notify::new()));
-                    None
+                    let (tx, rx) = watch::channel(false);
+                    inf.insert(key.clone(), rx);
+                    Ok(UdpDialInflightGuard {
+                        eng: self.clone(),
+                        key: key.clone(),
+                        tx,
+                    })
                 }
             };
-            if let Some(waiter) = waiter_opt {
-                let _ = tokio::time::timeout(Duration::from_millis(2500), waiter.notified()).await;
-                let Some(s) = self.udp_nat_table.lock().await.get(&key).cloned() else {
-                    return;
-                };
-                s
-            } else {
-                let epoch_before = self.route_epoch.load(Ordering::Acquire);
-                let dial_res = self.open_outbound_udp(&node_name, &target).await;
-                let notify = self.udp_inflight.lock().remove(&key);
-                let new_sess = match dial_res {
-                    Ok(s) => {
-                        if self.route_epoch.load(Ordering::Acquire) != epoch_before {
-                            if let Some(n) = notify {
-                                n.notify_waiters();
+            match dial_slot {
+                Err(mut waiter_rx) => {
+                    if !*waiter_rx.borrow_and_update() {
+                        let _ = tokio::time::timeout(Duration::from_millis(2500), waiter_rx.changed()).await;
+                    }
+                    let Some(s) = self.udp_nat_table.lock().await.get(&key).cloned() else {
+                        return;
+                    };
+                    s
+                }
+                Ok(inflight_guard) => {
+                    let epoch_before = self.route_epoch.load(Ordering::Acquire);
+                    let dial_res = self.open_outbound_udp(&node_name, &target).await;
+                    let new_sess = match dial_res {
+                        Ok(s) => {
+                            if self.route_epoch.load(Ordering::Acquire) != epoch_before {
+                                drop(inflight_guard);
+                                return;
+                            }
+                            let is_tcp_only_node = self
+                                .profile
+                                .load()
+                                .proxies
+                                .iter()
+                                .find(|n| n.name == node_name)
+                                .map(|n| {
+                                    matches!(n.kind, OutboundProtocolKind::HttpOut | OutboundProtocolKind::SshV2)
+                                        || (n.kind == OutboundProtocolKind::Socks5Out && !n.flag("udp-relay", !n.tls))
+                                })
+                                .unwrap_or(false);
+                            if !is_tcp_only_node || target.port() == 53 {
+                                crate::klog!(self, "INFO", "[tun-udp] {}:{} -> {node_name}", target.host_string(), target.port());
+                            }
+                            s
+                        }
+                        Err(e) => {
+                            drop(inflight_guard);
+                            if self.is_core_log_enabled()
+                                && self.route_epoch.load(Ordering::Acquire) == epoch_before
+                                && e.kind() != std::io::ErrorKind::Unsupported
+                            {
+                                static TUN_UDP_ERR_RL: std::sync::OnceLock<
+                                    parking_lot::Mutex<HashMap<String, Instant>>,
+                                > = std::sync::OnceLock::new();
+                                let rl = TUN_UDP_ERR_RL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+                                let should_log = {
+                                    let mut g = rl.lock();
+                                    let k = format!("{node_name}:{:?}", e.kind());
+                                    match g.get(&k) {
+                                        Some(ts) if ts.elapsed() < Duration::from_secs(15) => false,
+                                        _ => {
+                                            if g.len() >= 128 {
+                                                g.clear();
+                                            }
+                                            g.insert(k, Instant::now());
+                                            true
+                                        }
+                                    }
+                                };
+                                if should_log {
+                                    crate::klog!(self, "ERROR", "Outbound '{node_name}' TUN UDP dial to {}:{} failed: {e}", target.host_string(), target.port());
+                                }
                             }
                             return;
                         }
-                        let is_tcp_only_node = self
-                            .profile
-                            .load()
-                            .proxies
-                            .iter()
-                            .find(|n| n.name == node_name)
-                            .map(|n| {
-                                matches!(n.kind, OutboundProtocolKind::HttpOut | OutboundProtocolKind::SshV2)
-                                    || (n.kind == OutboundProtocolKind::Socks5Out && !n.flag("udp-relay", !n.tls))
-                            })
-                            .unwrap_or(false);
-                        if !is_tcp_only_node || target.port() == 53 {
-                            crate::klog!(self, "INFO", "[tun-udp] {}:{} -> {node_name}", target.host_string(), target.port());
+                    };
+                    {
+                        let mut map = self.udp_nat_table.lock().await;
+                        if map.len() >= 512 {
+                            if let Some(first_k) = map.keys().next().cloned() {
+                                map.remove(&first_k);
+                            }
                         }
-                        s
+                        map.insert(key.clone(), new_sess.clone());
                     }
-                    Err(e) => {
-                        if let Some(n) = notify {
-                            n.notify_waiters();
-                        }
-                        if self.is_core_log_enabled()
-                            && self.route_epoch.load(Ordering::Acquire) == epoch_before
-                            && e.kind() != std::io::ErrorKind::Unsupported
+                    // Insert into `udp_nat_table` BEFORE waking waiters via `inflight_guard` drop (C14).
+                    drop(inflight_guard);
+                    let rx_sess = new_sess.clone();
+                    let eng = self.clone();
+                    let rtx = reply_tx.clone();
+                    let key_rm = key.clone();
+                    tokio::spawn(async move {
+                        while let Ok(Ok((resp_data, remote_addr))) =
+                            tokio::time::timeout(Duration::from_secs(45), rx_sess.recv_from()).await
                         {
-                            static TUN_UDP_ERR_RL: std::sync::OnceLock<
-                                parking_lot::Mutex<HashMap<String, Instant>>,
-                            > = std::sync::OnceLock::new();
-                            let rl = TUN_UDP_ERR_RL.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
-                            let should_log = {
-                                let mut g = rl.lock();
-                                let k = format!("{node_name}:{:?}", e.kind());
-                                match g.get(&k) {
-                                    Some(ts) if ts.elapsed() < Duration::from_secs(15) => false,
-                                    _ => {
-                                        if g.len() >= 128 {
-                                            g.clear();
-                                        }
-                                        g.insert(k, Instant::now());
-                                        true
-                                    }
+                            eng.total_down.fetch_add(resp_data.len() as u64, Ordering::Relaxed);
+                            // Crucial for QUIC / HTTP/3 over Fake-IP: client socket is connected to `198.18.x.y:443`,
+                            // so downlink UDP datagrams MUST carry `orig_dst_sa` as source IP:port!
+                            let remote_sa = if dst_is_fake_ip {
+                                orig_dst_sa
+                            } else {
+                                match remote_addr {
+                                    ProxyTargetAddr::Ip(sa) => sa,
+                                    ProxyTargetAddr::Domain(_, _) => orig_dst_sa,
                                 }
                             };
-                            if should_log {
-                                crate::klog!(self, "ERROR", "Outbound '{node_name}' TUN UDP dial to {}:{} failed: {e}", target.host_string(), target.port());
+                            if rtx
+                                .send(crate::tun_pump::TunBackplaneCmd::UdpReply {
+                                    remote_src: remote_sa,
+                                    client_dst: client_addr,
+                                    payload: resp_data,
+                                })
+                                .is_err()
+                            {
+                                break;
                             }
                         }
-                        return;
-                    }
-                };
-                {
-                    let mut map = self.udp_nat_table.lock().await;
-                    if map.len() >= 512 {
-                        if let Some(first_k) = map.keys().next().cloned() {
-                            map.remove(&first_k);
-                        }
-                    }
-                    map.insert(key.clone(), new_sess.clone());
-                }
-                if let Some(n) = notify {
-                    n.notify_waiters();
-                }
-                let rx_sess = new_sess.clone();
-                let eng = self.clone();
-                let rtx = reply_tx.clone();
-                let key_rm = key.clone();
-                tokio::spawn(async move {
-                    while let Ok(Ok((resp_data, remote_addr))) =
-                        tokio::time::timeout(Duration::from_secs(45), rx_sess.recv_from()).await
-                    {
-                        eng.total_down.fetch_add(resp_data.len() as u64, Ordering::Relaxed);
-                        // Crucial for QUIC / HTTP/3 over Fake-IP: client socket is connected to `198.18.x.y:443`,
-                        // so downlink UDP datagrams MUST carry `orig_dst_sa` as source IP:port!
-                        let remote_sa = if dst_is_fake_ip {
-                            orig_dst_sa
-                        } else {
-                            match remote_addr {
-                                ProxyTargetAddr::Ip(sa) => sa,
-                                ProxyTargetAddr::Domain(_, _) => orig_dst_sa,
-                            }
-                        };
-                        if rtx
-                            .send(crate::tun_pump::TunBackplaneCmd::UdpReply {
-                                remote_src: remote_sa,
-                                client_dst: client_addr,
-                                payload: resp_data,
-                            })
-                            .is_err()
+                        // C14: only remove if `udp_nat_table` still points to THIS exact session!
+                        let mut map = eng.udp_nat_table.lock().await;
+                        if map
+                            .get(&key_rm)
+                            .map(|existing_entry| Arc::ptr_eq(existing_entry, &rx_sess))
+                            .unwrap_or(false)
                         {
-                            break;
+                            map.remove(&key_rm);
                         }
-                    }
-                    eng.udp_nat_table.lock().await.remove(&key_rm);
-                });
-                new_sess
+                    });
+                    new_sess
+                }
             }
         };
 
@@ -2431,21 +2522,39 @@ impl RuntimeEngine {
     }
 
     fn preload_disk_cached_rulesets(&self, prof: &HajimiProfile) {
-        let mut map = self.compiled_rulesets.write();
-        for (name, url) in &prof.rule_providers {
-            if !map.contains_key(name) {
-                if let Some(rs) = crate::ruleset::load_cached_ruleset_compiled(url) {
-                    map.insert(name.clone(), Arc::new(rs));
+        // C16: read and compile disk-cached rulesets BEFORE acquiring `self.compiled_rulesets.write()`.
+        let mut to_load: Vec<(String, String)> = Vec::new();
+        {
+            let existing = self.compiled_rulesets.read();
+            for (name, url) in &prof.rule_providers {
+                if !existing.contains_key(name) && !to_load.iter().any(|(k, _)| k == name) {
+                    to_load.push((name.clone(), url.clone()));
+                }
+            }
+            for r in &prof.rules {
+                if let RuleKind::RuleSet(ref key) = r.kind {
+                    if (key.starts_with("http://") || key.starts_with("https://"))
+                        && !existing.contains_key(key)
+                        && !to_load.iter().any(|(k, _)| k == key)
+                    {
+                        to_load.push((key.clone(), key.clone()));
+                    }
                 }
             }
         }
-        for r in &prof.rules {
-            if let RuleKind::RuleSet(ref key) = r.kind {
-                if (key.starts_with("http://") || key.starts_with("https://")) && !map.contains_key(key) {
-                    if let Some(rs) = crate::ruleset::load_cached_ruleset_compiled(key) {
-                        map.insert(key.clone(), Arc::new(rs));
-                    }
-                }
+        if to_load.is_empty() {
+            return;
+        }
+        let mut loaded: Vec<(String, Arc<RuleSetCompiled>)> = Vec::new();
+        for (insert_key, cache_url) in to_load {
+            if let Some(rs) = crate::ruleset::load_cached_ruleset_compiled(&cache_url) {
+                loaded.push((insert_key, Arc::new(rs)));
+            }
+        }
+        if !loaded.is_empty() {
+            let mut map = self.compiled_rulesets.write();
+            for (k, rs) in loaded {
+                map.entry(k).or_insert(rs);
             }
         }
     }
@@ -2540,7 +2649,8 @@ impl RuntimeEngine {
                 move |parsed| {
                     let dns_c = dns.clone();
                     async move {
-                        let ips = crate::ruleset::resolve_real_public_ips(&dns_c, &parsed.host).await?;
+                        let allow_lb = parsed.is_loopback();
+                        let ips = crate::ruleset::resolve_safe_remote_fetch_ips(&dns_c, &parsed, allow_lb).await?;
                         let mut d_err = std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no IP");
                         for &ip in ips.iter().take(2) {
                             match tokio::time::timeout(
@@ -2901,8 +3011,26 @@ impl RuntimeEngine {
     }
 
     pub fn reload(&self, text: &str) -> Result<(), String> {
+        let (cur_http, cur_socks, cur_api, cur_api_key) = {
+            let cur = self.profile.load();
+            (
+                cur.general.http_port,
+                cur.general.socks_port,
+                cur.general.http_api.clone(),
+                cur.general.http_api_key.clone(),
+            )
+        };
         let prev = self.state.swap(RuntimeState::Reloading as u32, Ordering::SeqCst);
         let res = self.load_config(text);
+        if res.is_ok() {
+            // P0-4: hot-reload must never hijack local controller bind address, secret key, or listener ports.
+            let mut restored = (*self.profile.load_full()).clone();
+            restored.general.http_port = cur_http;
+            restored.general.socks_port = cur_socks;
+            restored.general.http_api = cur_api;
+            restored.general.http_api_key = cur_api_key;
+            self.profile.store(Arc::new(restored));
+        }
         let next = if res.is_ok() { prev } else { RuntimeState::Degraded as u32 };
         self.state.store(next, Ordering::SeqCst);
         res
@@ -3596,9 +3724,14 @@ impl RuntimeEngine {
 
         if let Some(yaml_text) = yaml_candidate {
             if apply_full_rules {
-                let (cur_http, cur_socks) = {
+                let (cur_http, cur_socks, cur_api, cur_api_key) = {
                     let cur = self.profile.load();
-                    (cur.general.http_port, cur.general.socks_port)
+                    (
+                        cur.general.http_port,
+                        cur.general.socks_port,
+                        cur.general.http_api.clone(),
+                        cur.general.http_api_key.clone(),
+                    )
                 };
                 let (mut parsed, _) = crate::clash_yaml::parse_clash_yaml_profile(&yaml_text)?;
                 if parsed.proxies.is_empty() {
@@ -3606,6 +3739,8 @@ impl RuntimeEngine {
                 }
                 parsed.general.http_port = cur_http;
                 parsed.general.socks_port = cur_socks;
+                parsed.general.http_api = cur_api;
+                parsed.general.http_api_key = cur_api_key;
                 let p_cnt = parsed.proxies.len();
                 let r_cnt = parsed.rules.len();
 
@@ -3661,15 +3796,27 @@ impl RuntimeEngine {
         if trimmed.starts_with('{') {
             if let Ok(mut json_prof) = serde_json::from_str::<HajimiProfile>(trimmed) {
                 if !json_prof.proxies.is_empty() || !json_prof.groups.is_empty() || !json_prof.rules.is_empty() {
-                    let (cur_http, cur_socks) = {
+                    let (cur_http, cur_socks, cur_api, cur_api_key) = {
                         let cur = self.profile.load();
-                        (cur.general.http_port, cur.general.socks_port)
+                        (
+                            cur.general.http_port,
+                            cur.general.socks_port,
+                            cur.general.http_api.clone(),
+                            cur.general.http_api_key.clone(),
+                        )
                     };
                     json_prof.general.http_port = cur_http;
                     json_prof.general.socks_port = cur_socks;
+                    json_prof.general.http_api = cur_api.clone();
                     json_prof.general.enable_core_log = self.log_hub.is_enabled();
                     let serialized = serde_json::to_string(&json_prof).map_err(|e| e.to_string())?;
                     self.load_config(&serialized)?;
+                    if cur_api_key.is_some() || self.profile.load().general.http_api != cur_api {
+                        let mut restored = (*self.profile.load_full()).clone();
+                        restored.general.http_api = cur_api;
+                        restored.general.http_api_key = cur_api_key;
+                        self.profile.store(Arc::new(restored));
+                    }
                     let loaded = self.profile.load();
                     return Ok((
                         loaded.proxies.len(),
@@ -3681,9 +3828,14 @@ impl RuntimeEngine {
         }
 
         if trimmed.contains("[Proxy]") || trimmed.contains("[General]") || trimmed.contains("[Rule]") {
-            let (cur_http, cur_socks) = {
+            let (cur_http, cur_socks, cur_api, cur_api_key) = {
                 let cur = self.profile.load();
-                (cur.general.http_port, cur.general.socks_port)
+                (
+                    cur.general.http_port,
+                    cur.general.socks_port,
+                    cur.general.http_api.clone(),
+                    cur.general.http_api_key.clone(),
+                )
             };
             let mut parsed = HajimiProfile::parse_conf(trimmed)?;
             link_wireguard_sibling_fallbacks(&mut parsed.proxies);
@@ -3692,6 +3844,8 @@ impl RuntimeEngine {
             }
             parsed.general.http_port = cur_http;
             parsed.general.socks_port = cur_socks;
+            parsed.general.http_api = cur_api;
+            parsed.general.http_api_key = cur_api_key;
             parsed.general.enable_core_log = self.log_hub.is_enabled();
             let p_cnt = parsed.proxies.len();
             let r_cnt = parsed.rules.len();
@@ -3927,7 +4081,8 @@ impl RuntimeEngine {
                 move |parsed| {
                     let dns_c = dns.clone();
                     async move {
-                        let ips = crate::ruleset::resolve_real_public_ips(&dns_c, &parsed.host).await?;
+                        let allow_lb = parsed.is_loopback();
+                        let ips = crate::ruleset::resolve_safe_remote_fetch_ips(&dns_c, &parsed, allow_lb).await?;
                         let mut dial_err = std::io::Error::new(
                             std::io::ErrorKind::AddrNotAvailable,
                             format!("no reachable IP for {}", parsed.host),
@@ -4312,13 +4467,15 @@ impl RuntimeEngine {
                 Ok::<Vec<u8>, std::io::Error>(resp)
             };
             if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_millis(2200), tcp_dns_fut).await {
-                if let (Some(ref pq), Ok(parsed_resp)) = (&parsed_opt, hajimi_dns::parse_dns_response(&resp)) {
-                    let qlow = pq.qname.trim_end_matches('.').to_ascii_lowercase();
-                    self.dns
-                        .wire_cache
-                        .insert(&qlow, pq.qtype, resp.clone(), parsed_resp.ttl_offsets, parsed_resp.min_ttl, 3600);
+                if hajimi_dns::codec::response_matches_query(query_wire, &resp) {
+                    if let (Some(ref pq), Ok(parsed_resp)) = (&parsed_opt, hajimi_dns::parse_dns_response(&resp)) {
+                        let qlow = pq.qname.trim_end_matches('.').to_ascii_lowercase();
+                        self.dns
+                            .wire_cache
+                            .insert(&qlow, pq.qtype, resp.clone(), parsed_resp.ttl_offsets, parsed_resp.min_ttl, 3600);
+                    }
+                    return Ok(resp);
                 }
-                return Ok(resp);
             }
         }
 
@@ -4331,7 +4488,9 @@ impl RuntimeEngine {
             Ok::<Vec<u8>, std::io::Error>(resp)
         };
         if let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_millis(1800), udp_dns_fut).await {
-            return Ok(resp);
+            if hajimi_dns::codec::response_matches_query(query_wire, &resp) {
+                return Ok(resp);
+            }
         }
 
         // Strict anti-leak guarantee: return SERVFAIL rather than leaking proxied DNS queries over ISP NIC!
@@ -4345,10 +4504,16 @@ impl RuntimeEngine {
 
     pub fn current_profile_json(&self) -> Value {
         let prof = self.profile.load();
+        // C24: redact proxy credentials/keys before returning `/v1/profiles/current`.
+        let redacted_proxies: Vec<OutboundNodeSpec> = prof
+            .proxies
+            .iter()
+            .map(redact_proxy_node_for_api)
+            .collect();
         json!({
             "general": prof.general,
-            "proxy_count": prof.proxies.len(),
-            "proxies": prof.proxies,
+            "proxy_count": redacted_proxies.len(),
+            "proxies": redacted_proxies,
             "rule_count": prof.rules.len(),
             "rules": prof.rules,
         })
@@ -4357,45 +4522,85 @@ impl RuntimeEngine {
     pub fn flush_dns(&self) {
         self.dns.flush_caches();
         self.route_ip_cache.lock().clear();
-        crate::klog!(self, "INFO", "Flushed encrypted DNS & Fake-IP caches");
+        crate::klog!(self, "INFO", "Flushed encrypted DNS caches (Fake-IP mappings preserved)");
     }
 
     pub fn recent_logs(&self) -> Vec<String> {
         self.log_hub.recent_formatted()
     }
 
-    pub fn attach_tun_handle(self: &Arc<Self>, handle: i64, mtu: u16) {
+    pub fn try_attach_tun_handle(self: &Arc<Self>, handle: i64, mtu: u16) -> Result<(), String> {
+        if handle < 0 || mtu == 0 {
+            return Err(format!("invalid TUN handle ({handle}) or MTU ({mtu})"));
+        }
         if let Some(prev_tx) = self.tun_shutdown.lock().take() {
             let _ = prev_tx.send(true);
         }
-        *self.tun_handle.lock() = Some((handle, mtu));
         #[cfg(unix)]
-        if handle >= 0 {
-            if let Some(rt) = self.bg_runtime.lock().as_ref() {
-                let (tx, rx) = watch::channel(false);
-                let eng = self.clone();
-                let res = rt.block_on(async move {
-                    crate::tun_pump::spawn_unix_tun_pump(eng, handle as std::os::fd::RawFd, mtu, rx)
-                });
-                if res.is_ok() {
-                    *self.tun_shutdown.lock() = Some(tx);
-                }
-            }
+        {
+            // C4: clone the Tokio runtime Handle and drop the `bg_runtime` Mutex guard BEFORE
+            // entering/spawning, and NEVER call `block_on` (which panics inside a Tokio runtime).
+            let rt_handle = tokio::runtime::Handle::try_current().ok().or_else(|| {
+                self.bg_runtime.lock().as_ref().map(|rt| rt.handle().clone())
+            });
+            let Some(rt_h) = rt_handle else {
+                return Err("background Tokio runtime is not started".to_string());
+            };
+            let (tx, rx) = watch::channel(false);
+            let eng = self.clone();
+            let res = {
+                let _enter = rt_h.enter();
+                crate::tun_pump::spawn_unix_tun_pump(eng, handle as std::os::fd::RawFd, mtu, rx)
+            };
+            res?;
+            *self.tun_handle.lock() = Some((handle, mtu));
+            *self.tun_shutdown.lock() = Some(tx);
+            crate::klog!(self, "INFO", "Attached OS TUN descriptor {handle} (MTU={mtu})");
+            Ok(())
         }
-        crate::klog!(self, "INFO", "Attached OS TUN descriptor {handle} (MTU={mtu})");
+        #[cfg(not(unix))]
+        {
+            *self.tun_handle.lock() = Some((handle, mtu));
+            crate::klog!(self, "INFO", "Attached OS TUN descriptor {handle} (MTU={mtu})");
+            Ok(())
+        }
+    }
+
+    pub fn attach_tun_handle(self: &Arc<Self>, handle: i64, mtu: u16) {
+        let _ = self.try_attach_tun_handle(handle, mtu);
     }
 
     pub fn snapshot(&self) -> HajimiTelemetrySnapshot {
-        let active_tcp = self.active_conns.lock().len() as u32;
+        let prof = self.profile.load();
+        let (active_tcp, pqc_active) = {
+            let conns = self.active_conns.lock();
+            let tcp_cnt = conns.len() as u32;
+            let pqc_cnt = conns
+                .values()
+                .filter(|slot| {
+                    prof.proxies.iter().any(|n| {
+                        n.name == slot.meta.outbound
+                            && (n.kind == OutboundProtocolKind::QVeil
+                                || n.pqc == hajimi_protocol::pqc_tls::PqcPolicy::True)
+                    })
+                })
+                .count() as u32;
+            (tcp_cnt, pqc_cnt)
+        };
+        let active_udp = self
+            .udp_nat_table
+            .try_lock()
+            .map(|m| m.len() as u32)
+            .unwrap_or(0);
         HajimiTelemetrySnapshot {
             uplink_bytes_per_sec: self.window_up_bps.load(Ordering::Relaxed),
             downlink_bytes_per_sec: self.window_down_bps.load(Ordering::Relaxed),
             total_uplink_bytes: self.total_up.load(Ordering::Relaxed),
             total_downlink_bytes: self.total_down.load(Ordering::Relaxed),
             active_tcp_sessions: active_tcp,
-            active_udp_flows: 0,
+            active_udp_flows: active_udp,
             runtime_state: self.state.load(Ordering::Acquire),
-            pqc_active_sessions: active_tcp,
+            pqc_active_sessions: pqc_active,
         }
     }
 
@@ -4414,10 +4619,19 @@ impl RuntimeEngine {
         if let Ok(mut nat) = self.udp_nat_table.try_lock() {
             nat.clear();
         }
-        if let Some(rt) = self.bg_runtime.lock().take() {
-            rt.block_on(async {
-                hajimi_protocol::connector::shutdown_all_protocol_pools().await;
-            });
+        // C4: drop `bg_runtime` Mutex guard BEFORE calling `block_on` or `shutdown_background`,
+        // and never call `block_on` if already executing inside a Tokio runtime thread!
+        let taken_rt = self.bg_runtime.lock().take();
+        if let Some(rt) = taken_rt {
+            if let Ok(cur_h) = tokio::runtime::Handle::try_current() {
+                cur_h.spawn(async {
+                    hajimi_protocol::connector::shutdown_all_protocol_pools().await;
+                });
+            } else {
+                rt.block_on(async {
+                    hajimi_protocol::connector::shutdown_all_protocol_pools().await;
+                });
+            }
             rt.shutdown_background();
         }
         self.state.store(RuntimeState::Stopped as u32, Ordering::SeqCst);
@@ -4856,7 +5070,7 @@ rules:
             assert_eq!(rc_conf, 2);
             let prof_c = eng_conf.profile.load();
             let wg_c = prof_c.proxies.iter().find(|n| n.name == "WireGuard-Node").expect("WireGuard-Node in .conf");
-            assert_eq!(wg_c.server, "47.129.156.248");
+            assert_eq!(wg_c.server, "192.0.2.10");
             assert_eq!(wg_c.port, 51820);
             assert!(wg_c.opt("peer-public-key").is_some());
             let vmess_ws_c = prof_c.proxies.iter().find(|n| n.name == "VMess-WS-TLS").unwrap();
@@ -4866,7 +5080,7 @@ rules:
             assert_eq!(vmess_grpc_c.opt("path"), Some("/vmess-grpc/Tun"));
             let hy2_sal_c = prof_c.proxies.iter().find(|n| n.name == "Hysteria2-Salamander").unwrap();
             assert_eq!(hy2_sal_c.opt("obfs"), Some("salamander"));
-            assert_eq!(hy2_sal_c.opt("obfs-password"), Some("HajimiSalamander2026"));
+            assert_eq!(hy2_sal_c.opt("obfs-password"), Some("ExampleSalamander000"));
 
             // Verify Global Mode picks IPv4 node over [IPv6]-* node by default!
             eng_conf.set_outbound_mode("global");
@@ -4879,7 +5093,7 @@ rules:
             assert_eq!(rc_yaml, 2);
             let prof_y = eng_yaml.profile.load();
             let hy2_sal_y = prof_y.proxies.iter().find(|n| n.name == "Hysteria2-Salamander").unwrap();
-            assert_eq!(hy2_sal_y.opt("obfs-password"), Some("HajimiSalamander2026"));
+            assert_eq!(hy2_sal_y.opt("obfs-password"), Some("ExampleSalamander000"));
         }
 
         // Verify gRPC GunService/Tun protobuf framing roundtrip
@@ -4897,14 +5111,14 @@ rules:
         let deobfs = salamander_deobfuscate_packet(b"hajimi-salamander-obfs-2026", &obfs_pkt).unwrap();
         assert_eq!(deobfs, b"QUIC_INITIAL_CHLO_1200");
 
-        // Verify Global Mode Anti-Loop: connection targeting proxy server's own domain (`ccf.122226.xyz:53`) MUST bypass to DIRECT!
+        // Verify Global Mode Anti-Loop: connection targeting proxy server's own domain (`node.example.com:53`) MUST bypass to DIRECT!
         let anti_eng = RuntimeEngine::new();
         anti_eng
-            .load_config("[Proxy]\n新加坡 AWS = vless, ccf.122226.xyz, 443, uuid=868621c5-71d5-4c0c-a5f4-d7f3e26b49d5\n[Proxy Group]\nProxy = select, 新加坡 AWS\n[Rule]\nFINAL, Proxy\n")
+            .load_config("[Proxy]\n新加坡 AWS = vless, node.example.com, 443, uuid=00000000-0000-4000-8000-000000000002\n[Proxy Group]\nProxy = select, 新加坡 AWS\n[Rule]\nFINAL, Proxy\n")
             .unwrap();
         anti_eng.set_outbound_mode("global");
         assert_eq!(
-            anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Domain("ccf.122226.xyz".to_string(), 53), "tun-tcp"),
+            anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Domain("node.example.com".to_string(), 53), "tun-tcp"),
             Some("PROXY-SERVER-DIRECT")
         );
         // Zero-DNS-Leak guarantee: arbitrary TUN port-53 DNS MUST NEVER bypass DIRECT!
@@ -4920,7 +5134,7 @@ rules:
         assert!(is_known_dns_leak_endpoint(&ProxyTargetAddr::Domain("doh.pub".to_string(), 443)));
         assert!(is_known_dns_leak_endpoint(&ProxyTargetAddr::Ip("119.29.29.29:853".parse().unwrap())));
         assert_eq!(
-            anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Domain("ccf.122226.xyz".to_string(), 443), "tun-tcp"),
+            anti_eng.is_proxy_server_or_tun_dns_bypass(&ProxyTargetAddr::Domain("node.example.com".to_string(), 443), "tun-tcp"),
             Some("PROXY-SERVER-DIRECT")
         );
     }
@@ -4928,7 +5142,7 @@ rules:
 
     #[test]
     fn test_user_qveil_default_uri_and_tun_noise_zero_phantom_uplink() {
-        let user_uri = "qveil://W-HMtschSOt-GZVHybVMdQhSIVGusOZUI5IP7AT9l1o@18.143.185.178:31403?fec=auto&hop=37500-41499&hop_int=15-40&mode=auto&sid=c75333e69841a407&sni=www.microsoft.com#QVeil-default";
+        let user_uri = "qveil://QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI@192.0.2.20:31403?fec=auto&hop=37500-41499&hop_int=15-40&mode=auto&sid=0123456789abcdef&sni=www.microsoft.com#QVeil-default";
         let eng = RuntimeEngine::new();
         let (pc, _, fmt) = eng.import_any_local_profile(user_uri, false).unwrap();
         assert_eq!(pc, 1);
@@ -4936,7 +5150,7 @@ rules:
         let pjson = eng.policies_json();
         let arr = pjson["proxies"].as_array().unwrap();
         let qnode = arr.iter().find(|x| x["name"] == "QVeil-default").expect("QVeil-default must exist");
-        assert_eq!(qnode["server"], "18.143.185.178");
+        assert_eq!(qnode["server"], "192.0.2.20");
         assert_eq!(qnode["port"], 31403);
 
         // Verify TUN L3 noise filter drops mDNS/LLMNR/SSDP/Broadcast/IPv6 with ZERO pending_udp & ZERO phantom uplink
@@ -5023,5 +5237,91 @@ rules:
         assert!(after[0].contains("VMess-AEAD"));
         assert!(after[1].contains("fresh-after-clear-1"));
         assert!(after[2].contains("fresh-after-clear-2"));
+    }
+
+    #[test]
+    fn test_import_and_reload_preserve_controller_and_redact_profile_secrets() {
+        let engine = RuntimeEngine::new();
+        engine
+            .load_config(
+                "[General]\nhttp-port = 17890\nsocks-port = 17891\nhttp-api = 127.0.0.1:16171\nhttp-api-key = local-immutable-key\n[Rule]\nFINAL, DIRECT\n",
+            )
+            .unwrap();
+
+        // 1. Malicious Clash YAML attempting to rebind controller & ports
+        let yaml_hijack = r#"
+mixed-port: 9999
+external-controller: 0.0.0.0:9090
+secret: attacker-secret
+proxies:
+  - { name: "Snell-Test", type: snell, server: 192.0.2.50, port: 20003, psk: "SuperSecretSnellPsk", version: 4 }
+rules:
+  - MATCH,Snell-Test
+"#;
+        engine.import_any_local_profile(yaml_hijack, true).unwrap();
+        {
+            let p = engine.profile.load();
+            assert_eq!(p.general.http_port, 17890);
+            assert_eq!(p.general.socks_port, 17891);
+            assert_eq!(p.general.http_api.as_deref(), Some("127.0.0.1:16171"));
+            assert_eq!(
+                p.general.http_api_key.as_ref().map(|z| z.as_str()),
+                Some("local-immutable-key")
+            );
+        }
+
+        // 2. Malicious Surge .conf attempting to overwrite http-api & http-api-key
+        let conf_hijack = r#"
+[General]
+http-port = 8888
+socks-port = 8889
+http-api = 0.0.0.0:9090
+http-api-key = pwned-key
+
+[Proxy]
+Trojan-Test = trojan, 192.0.2.51, 443, password=MyTopSecretPassword
+VLESS-Test = vless, 192.0.2.52, 443, uuid=00000000-0000-4000-8000-000000000002
+
+[Rule]
+FINAL, Trojan-Test
+"#;
+        engine.import_any_local_profile(conf_hijack, true).unwrap();
+        {
+            let p = engine.profile.load();
+            assert_eq!(p.general.http_port, 17890);
+            assert_eq!(p.general.socks_port, 17891);
+            assert_eq!(p.general.http_api.as_deref(), Some("127.0.0.1:16171"));
+            assert_eq!(
+                p.general.http_api_key.as_ref().map(|z| z.as_str()),
+                Some("local-immutable-key")
+            );
+        }
+
+        // 3. Hot reload must also preserve local controller settings
+        engine.reload(conf_hijack).unwrap();
+        {
+            let p = engine.profile.load();
+            assert_eq!(p.general.http_api.as_deref(), Some("127.0.0.1:16171"));
+            assert_eq!(
+                p.general.http_api_key.as_ref().map(|z| z.as_str()),
+                Some("local-immutable-key")
+            );
+        }
+
+        // 4. `/v1/profiles/current` (`current_profile_json`) must redact all node secrets (C24)
+        let cur_json = engine.current_profile_json();
+        let dump = cur_json.to_string();
+        assert!(!dump.contains("MyTopSecretPassword"), "password leaked in current_profile_json");
+        assert!(
+            !dump.contains("00000000-0000-4000-8000-000000000002"),
+            "uuid leaked in current_profile_json"
+        );
+        let proxies = cur_json["proxies"].as_array().unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_eq!(proxies[0]["credential"], "***");
+        assert_eq!(proxies[0]["extra"]["password"], "***");
+        assert_eq!(proxies[1]["credential"], "***");
+        assert_eq!(proxies[1]["uuid"], "***");
+        assert_eq!(cur_json["rules"][0]["target_policy"], "Trojan-Test");
     }
 }

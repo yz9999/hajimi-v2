@@ -80,33 +80,155 @@ pub fn encode_ipc_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Unix-style path sanity: absolute, no `.`/`..` components, no NUL bytes.
+fn unix_path_is_clean_absolute(p: &str) -> bool {
+    p.starts_with('/')
+        && !p.contains('\0')
+        && !p.split('/').any(|seg| seg == ".." || seg == ".")
+}
+
+/// Linux allowlist of administrator-only install locations for the desktop client.
+/// (`/usr/bin/`, `/usr/local/bin/`, `/usr/lib/hajimi*`, `/opt/hajimi*`.)
+pub fn is_trusted_linux_install_path(p: &str) -> bool {
+    if !unix_path_is_clean_absolute(p) || p.ends_with(" (deleted)") {
+        return false;
+    }
+    for pre in ["/usr/bin/", "/usr/local/bin/"] {
+        if p.len() > pre.len() && p.starts_with(pre) {
+            return true;
+        }
+    }
+    // `/usr/lib/hajimi*/<...>` and `/opt/hajimi*/<...>`
+    for root in ["/usr/lib/", "/opt/"] {
+        if let Some(rest) = p.strip_prefix(root) {
+            if let Some((top, tail)) = rest.split_once('/') {
+                if top.to_ascii_lowercase().starts_with("hajimi") && !tail.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// For `/Applications/<Name>.app/Contents/MacOS/<exe>` returns `Some("/Applications/<Name>.app")`.
+pub fn macos_app_bundle_root(p: &str) -> Option<&str> {
+    if !unix_path_is_clean_absolute(p) {
+        return None;
+    }
+    const APPS: &str = "/Applications/";
+    let rest = p.strip_prefix(APPS)?;
+    let (bundle, tail) = rest.split_once('/')?;
+    if bundle.len() <= ".app".len() || !bundle.ends_with(".app") {
+        return None;
+    }
+    let exe = tail.strip_prefix("Contents/MacOS/")?;
+    if exe.is_empty() || exe.contains('/') {
+        return None;
+    }
+    Some(&p[..APPS.len() + bundle.len()])
+}
+
+/// macOS allowlist: `/Applications/*.app/Contents/MacOS/*` or `/Library/PrivilegedHelperTools/*`.
+pub fn is_trusted_macos_install_path(p: &str) -> bool {
+    if macos_app_bundle_root(p).is_some() {
+        return true;
+    }
+    match p.strip_prefix("/Library/PrivilegedHelperTools/") {
+        Some(name) => unix_path_is_clean_absolute(p) && !name.is_empty() && !name.contains('/'),
+        None => false,
+    }
+}
+
+/// Windows allowlist: executable must live under one of `trusted_roots` (Program Files dirs).
+/// Comparison is ASCII case-insensitive; `/` is normalized to `\`; `\\?\` prefix is stripped.
+pub fn is_trusted_windows_install_path(p: &str, trusted_roots: &[String]) -> bool {
+    let mut norm = p.replace('/', "\\").to_ascii_lowercase();
+    if let Some(stripped) = norm.strip_prefix(r"\\?\") {
+        norm = stripped.to_string();
+    }
+    if norm.contains('\0') || norm.split('\\').any(|seg| seg == ".." || seg == ".") {
+        return false;
+    }
+    trusted_roots.iter().any(|root| {
+        let mut r = root.replace('/', "\\").to_ascii_lowercase();
+        while r.ends_with('\\') {
+            r.pop();
+        }
+        // Require at least `X:\something` (explicit drive letter + `:\` + subdir, no `.`/`..`).
+        let rb = r.as_bytes();
+        if rb.len() < 4
+            || !rb[0].is_ascii_alphabetic()
+            || rb[1] != b':'
+            || rb[2] != b'\\'
+            || r.contains('\0')
+            || r.split('\\').any(|seg| seg == ".." || seg == ".")
+        {
+            return false;
+        }
+        match norm.strip_prefix(r.as_str()) {
+            Some(rest) => rest.starts_with('\\') && rest.len() > 1,
+            None => false,
+        }
+    })
+}
+
+/// Program Files roots as seen by the (SYSTEM) service process plus the stock defaults.
+/// Machine-level environment of a SYSTEM service can only be changed by administrators.
+pub fn windows_trusted_install_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                roots.push(v);
+            }
+        }
+    }
+    roots.push(r"C:\Program Files".to_string());
+    roots.push(r"C:\Program Files (x86)".to_string());
+    roots
+}
+
+/// Fail-closed **allowlist** path guard for the IPC peer executable (replaces the former blacklist).
 pub fn verify_trusted_client_binary_path(canonical_exe_path: &Path) -> Result<(), IpcSecurityError> {
-    let s = canonical_exe_path.to_string_lossy();
-    let lower = s.to_ascii_lowercase();
-    if lower.ends_with(" (deleted)") || s.is_empty() {
-        return Err(IpcSecurityError::UntrustedClientBinaryPath(s.into_owned()));
+    let lossy = canonical_exe_path.to_string_lossy().into_owned();
+    let Some(s) = canonical_exe_path.to_str() else {
+        return Err(IpcSecurityError::UntrustedClientBinaryPath(lossy));
+    };
+    let trusted = if cfg!(target_os = "windows") {
+        is_trusted_windows_install_path(s, &windows_trusted_install_roots())
+    } else if cfg!(target_os = "macos") {
+        is_trusted_macos_install_path(s)
+    } else {
+        is_trusted_linux_install_path(s)
+    };
+    if trusted {
+        Ok(())
+    } else {
+        Err(IpcSecurityError::UntrustedClientBinaryPath(lossy))
     }
-    let forbidden_prefixes = [
-        "/tmp/",
-        "/private/tmp/",
-        "/var/tmp/",
-        "/private/var/tmp/",
-        "/dev/shm/",
-        "/run/user/",
-        r"c:\windows\temp\",
-    ];
-    for bad in &forbidden_prefixes {
-        if lower.starts_with(bad) {
-            return Err(IpcSecurityError::UntrustedClientBinaryPath(s.into_owned()));
-        }
+}
+
+/// Unix ownership guard: file/dir must be owned by root (or `extra_trusted_uid`)
+/// and must not be group- or world-writable (`mode & 0o022 == 0`).
+#[cfg(unix)]
+pub fn verify_unix_trusted_owner(
+    meta: &std::fs::Metadata,
+    extra_trusted_uid: Option<u32>,
+) -> Result<(), IpcSecurityError> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = meta.uid();
+    if owner != 0 && extra_trusted_uid != Some(owner) {
+        return Err(IpcSecurityError::SignatureVerificationFailed(format!(
+            "client binary owned by uid {owner}, expected root"
+        )));
     }
-    for bad_seg in [
-        r"\appdata\local\temp\",
-        "/.local/share/trash/",
-    ] {
-        if lower.contains(bad_seg) {
-            return Err(IpcSecurityError::UntrustedClientBinaryPath(s.into_owned()));
-        }
+    let mode = meta.mode();
+    if (mode & 0o022) != 0 {
+        return Err(IpcSecurityError::SignatureVerificationFailed(format!(
+            "client binary / directory is group- or world-writable (mode {:o})",
+            mode & 0o7777
+        )));
     }
     Ok(())
 }
@@ -167,14 +289,41 @@ pub mod scm_rights {
                 return Err(io::Error::last_os_error());
             }
 
-            let mut received_fd = None;
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            if !cmsg.is_null()
-                && (*cmsg).cmsg_level == libc::SOL_SOCKET
-                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-            {
-                let fd = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const RawFd);
-                received_fd = Some(fd);
+            // Collect every passed fd: keep the first one, close any surplus descriptors.
+            let mut received_fd: Option<RawFd> = None;
+            let mut surplus_fds: Vec<RawFd> = Vec::new();
+            let hdr_len = libc::CMSG_LEN(0) as usize;
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let total_len = (*cmsg).cmsg_len as usize;
+                    let count = total_len.saturating_sub(hdr_len) / std::mem::size_of::<RawFd>();
+                    let data = libc::CMSG_DATA(cmsg) as *const RawFd;
+                    for i in 0..count {
+                        let fd = std::ptr::read_unaligned(data.add(i));
+                        if fd >= 0 {
+                            if received_fd.is_none() {
+                                received_fd = Some(fd);
+                            } else {
+                                surplus_fds.push(fd);
+                            }
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+            for fd in surplus_fds {
+                libc::close(fd);
+            }
+            // D10: a truncated control message means fds may have been silently dropped – fail closed.
+            if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+                if let Some(fd) = received_fd {
+                    libc::close(fd);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SCM_RIGHTS control message truncated (MSG_CTRUNC)",
+                ));
             }
             Ok((n as usize, received_fd))
         }
@@ -188,9 +337,79 @@ mod tests {
 
     #[test]
     fn test_path_quarantine() {
+        // Allowlist semantics: temp dirs, home dirs and Downloads are all rejected on every OS.
         assert!(verify_trusted_client_binary_path(&PathBuf::from("/tmp/evil-client")).is_err());
-        assert!(verify_trusted_client_binary_path(&PathBuf::from("/Applications/Hajimi.app/Contents/MacOS/hajimi")).is_ok());
-        assert!(verify_trusted_client_binary_path(&PathBuf::from(r"C:\Users\云龙\Downloads\Hajimi-Desktop\Hajimi-Desktop.exe")).is_ok());
+        assert!(verify_trusted_client_binary_path(&PathBuf::from("/home/u/Downloads/Hajimi-Desktop")).is_err());
+        assert!(verify_trusted_client_binary_path(&PathBuf::from(
+            r"C:\Users\云龙\Downloads\Hajimi-Desktop\Hajimi-Desktop.exe"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn test_linux_allowlist() {
+        assert!(is_trusted_linux_install_path("/usr/bin/hajimi-desktop"));
+        assert!(is_trusted_linux_install_path("/opt/hajimi-desktop/Hajimi-Desktop"));
+        assert!(is_trusted_linux_install_path("/usr/lib/hajimi-desktop/Hajimi-Desktop"));
+        assert!(is_trusted_linux_install_path("/usr/lib/hajimi/Hajimi-Desktop"));
+        assert!(is_trusted_linux_install_path("/usr/lib/hajimi-v2/Hajimi-Desktop"));
+        assert!(is_trusted_linux_install_path("/usr/local/bin/hajimi-core"));
+        assert!(!is_trusted_linux_install_path("/usr/bin/"));
+        assert!(!is_trusted_linux_install_path("/usr/bin/../../tmp/x"));
+        assert!(!is_trusted_linux_install_path("/usr/lib/evil/hajimi"));
+        assert!(!is_trusted_linux_install_path("/usr/lib/hajimi"));
+        assert!(!is_trusted_linux_install_path("/opt/evil/hajimi"));
+        assert!(!is_trusted_linux_install_path("/opt/hajimi-desktop"));
+        assert!(!is_trusted_linux_install_path("/home/u/.local/bin/hajimi"));
+        assert!(!is_trusted_linux_install_path("/usr/bin/hajimi (deleted)"));
+        assert!(!is_trusted_linux_install_path("usr/bin/hajimi"));
+    }
+
+    #[test]
+    fn test_macos_allowlist() {
+        assert_eq!(
+            macos_app_bundle_root("/Applications/Hajimi.app/Contents/MacOS/Hajimi-Desktop"),
+            Some("/Applications/Hajimi.app")
+        );
+        assert!(is_trusted_macos_install_path("/Applications/Hajimi Desktop.app/Contents/MacOS/hajimi"));
+        assert!(is_trusted_macos_install_path("/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper"));
+        assert!(!is_trusted_macos_install_path("/Applications/.app/Contents/MacOS/x"));
+        assert!(!is_trusted_macos_install_path("/Applications/Hajimi.app/Contents/Resources/x"));
+        assert!(!is_trusted_macos_install_path("/Applications/Hajimi.app/Contents/MacOS/sub/x"));
+        assert!(!is_trusted_macos_install_path("/Applications/Hajimi.app/Contents/MacOS/../../../../tmp/x"));
+        assert!(!is_trusted_macos_install_path("/Users/u/Applications/Hajimi.app/Contents/MacOS/x"));
+        assert!(!is_trusted_macos_install_path("/Library/PrivilegedHelperTools/sub/x"));
+    }
+
+    #[test]
+    fn test_windows_allowlist() {
+        let roots = vec![r"C:\Program Files".to_string(), r"C:\Program Files (x86)\".to_string()];
+        assert!(is_trusted_windows_install_path(r"C:\Program Files\Hajimi\Hajimi-Desktop.exe", &roots));
+        assert!(is_trusted_windows_install_path(r"c:\program files (x86)\Hajimi\x.exe", &roots));
+        assert!(is_trusted_windows_install_path(r"\\?\C:\Program Files\Hajimi\x.exe", &roots));
+        assert!(!is_trusted_windows_install_path(r"C:\Program Files Evil\x.exe", &roots));
+        assert!(!is_trusted_windows_install_path(r"C:\Program Files\..\Users\x.exe", &roots));
+        assert!(!is_trusted_windows_install_path(r"C:\Users\u\Downloads\x.exe", &roots));
+        assert!(!is_trusted_windows_install_path(r"C:\Program Files", &roots));
+        assert!(!is_trusted_windows_install_path(r"C:\x.exe", &[r"C:\".to_string()]));
+        assert!(!is_trusted_windows_install_path(r"C:foo\x.exe", &[r"C:foo".to_string()]));
+        assert!(!is_trusted_windows_install_path(r"C:\Users\x.exe", &[r"C:\Program Files\..\Users".to_string()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_owner_and_mode_guard() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let p = std::env::temp_dir().join(format!("hajimi-ipc-owner-test-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        let my_uid = std::fs::metadata(&p).unwrap().uid();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let meta = std::fs::metadata(&p).unwrap();
+        assert!(verify_unix_trusted_owner(&meta, Some(my_uid)).is_ok());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let meta = std::fs::metadata(&p).unwrap();
+        assert!(verify_unix_trusted_owner(&meta, Some(my_uid)).is_err());
+        let _ = std::fs::remove_file(&p);
     }
 
     #[cfg(unix)]

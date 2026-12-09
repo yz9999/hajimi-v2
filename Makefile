@@ -1,34 +1,73 @@
-# Hajimi Cross-Platform Desktop Build System (Windows / macOS / Linux)
-# Pure-Rust Async Networking Stack (Zero sing-box / mihomo dependency)
+# Hajimi Desktop build entry points (Windows / macOS / Linux)
+# Pure-Rust stack: core/ (proxy engine), daemon/ (privileged TUN helper), native-gui/ (egui desktop)
 BUILD_MODE ?= release
-PYTHON     ?= python3
+CARGO      ?= cargo
+CC         ?= cc
 
-.PHONY: all core daemon prepare-ui ui-macos ui-windows ui-linux test
+ifeq ($(BUILD_MODE),release)
+  CARGO_PROFILE := --release
+  TARGET_SUBDIR := release
+else
+  CARGO_PROFILE :=
+  TARGET_SUBDIR := debug
+endif
 
-all: core daemon
+.PHONY: all core daemon gui test test-c fmt fmt-check clippy audit package clean
+
+all: core daemon gui
 
 core:
-	cd core && RUSTFLAGS="-D warnings" cargo build --$(BUILD_MODE) --workspace
+	$(CARGO) build --manifest-path core/Cargo.toml --workspace $(CARGO_PROFILE)
 
 daemon:
-	cd daemon && RUSTFLAGS="-D warnings" cargo build --$(BUILD_MODE) --workspace
+	$(CARGO) build --manifest-path daemon/Cargo.toml --workspace $(CARGO_PROFILE)
 
-prepare-ui:
-	$(PYTHON) scripts/prepare_flutter_desktop.py
-	cd ui && flutter pub get
+gui:
+	$(CARGO) build --manifest-path native-gui/Cargo.toml $(CARGO_PROFILE)
 
-ui-macos: core daemon prepare-ui
-	cd ui && flutter build macos --release
+test:
+	$(CARGO) test --manifest-path core/Cargo.toml --workspace
+	$(CARGO) test --manifest-path daemon/Cargo.toml --workspace
+	$(CARGO) test --manifest-path native-gui/Cargo.toml
 
-ui-windows: core daemon prepare-ui
-	cd ui && flutter build windows --release
+# C11 ABI, Linux IPC, and wire-vector regression tests (Linux / macOS)
+test-c:
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Icore/crates/hajimi-core-api/include \
+	  tests/c_abi_and_algorithms_test.c -o ./hajimi_c_test
+	./hajimi_c_test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/wire_protocols_v090_test.c -lm -o ./wire_v090_test
+	./wire_v090_test
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+	  $(CC) -std=c11 -O2 -Wall -Wextra -Werror tests/unix_ipc_scm_rights_test.c -o ./unix_ipc_test && ./unix_ipc_test; \
+	fi
+	rm -f ./hajimi_c_test ./wire_v090_test ./unix_ipc_test
 
-ui-linux: core daemon prepare-ui
-	cd ui && flutter build linux --release
+fmt:
+	$(CARGO) fmt --manifest-path core/Cargo.toml --all
+	$(CARGO) fmt --manifest-path daemon/Cargo.toml --all
+	$(CARGO) fmt --manifest-path native-gui/Cargo.toml
 
-test: core
-	cc -std=c11 -O2 -Wall -Wextra -Werror -Icore/crates/hajimi-core-api/include tests/c_abi_and_algorithms_test.c -Lcore/target/release -lhajimi_core -Wl,-rpath,core/target/release -o ./hajimi_c_test && ./hajimi_c_test
-	@$(PYTHON) -c "import pathlib; pathlib.Path('hajimi_c_test').unlink(missing_ok=True)"
-	cd core && RUSTFLAGS="-D warnings" cargo test --workspace
-	cd daemon && RUSTFLAGS="-D warnings" cargo test --workspace
-	cd ui && flutter analyze --no-fatal-infos lib test && flutter test
+fmt-check:
+	$(CARGO) fmt --manifest-path core/Cargo.toml --all -- --check
+	$(CARGO) fmt --manifest-path daemon/Cargo.toml --all -- --check
+	$(CARGO) fmt --manifest-path native-gui/Cargo.toml -- --check
+
+clippy:
+	$(CARGO) clippy --manifest-path core/Cargo.toml --workspace --all-targets
+	$(CARGO) clippy --manifest-path daemon/Cargo.toml --workspace --all-targets
+	$(CARGO) clippy --manifest-path native-gui/Cargo.toml --all-targets
+
+audit:
+	cargo audit --file core/Cargo.lock
+	cargo audit --file daemon/Cargo.lock
+	cargo audit --file native-gui/Cargo.lock
+
+# Builds + packages for the current host (macOS .dmg / Linux .deb + tar.gz)
+package:
+	bash scripts/build-all-platforms.sh
+
+clean:
+	$(CARGO) clean --manifest-path core/Cargo.toml
+	$(CARGO) clean --manifest-path daemon/Cargo.toml
+	$(CARGO) clean --manifest-path native-gui/Cargo.toml
+	rm -rf release-installer release-bundle portable deb universal-bins dmg-*

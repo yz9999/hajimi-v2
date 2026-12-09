@@ -1,15 +1,14 @@
 //! Production macOS Privileged Helper (`launchd` / `SMAppService.daemon`)
-//! - Direct `libproc` `proc_pidpath` peer binary resolution + path quarantine
-//! - Supports both Apple Developer ID signed builds AND ad-hoc signed GitHub Actions `.dmg` builds (console owner UID check)
+//! - Direct `libproc` `proc_pidpath` peer binary resolution + allowlist path & permission verification
+//! - Console owner / root UID verification + `/usr/bin/codesign --verify --strict` signature check
 //! - Kernel `utun` (`PF_SYSTEM` / `SYSPROTO_CONTROL` / `com.apple.net.utun_control`) creation + `SCM_RIGHTS` FD handoff
 //! - Complete 9-CIDR IPv4 split routes (`1/8 .. 128/1` + `198.18.0.0/15`) preserving physical default gateway for `IP_BOUND_IF`
 
 use crate::journal::NetworkRollbackJournal;
 use crate::platform::{PlatformPrivilegeController, TunActivationResult};
-use hajimi_ipc::{verify_trusted_client_binary_path, DaemonStatusPayload};
-use std::ffi::c_void;
-use std::fs;
-use std::path::PathBuf;
+use crate::validate::validate_interface_name;
+use hajimi_ipc::DaemonStatusPayload;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 
 const MACOS_SPLIT_ROUTES: &[&str] = &[
@@ -24,10 +23,26 @@ const MACOS_SPLIT_ROUTES: &[&str] = &[
     "198.18.0.0/15",
 ];
 
+fn cidr_to_addr_and_netmask(ipv4_cidr: &str) -> (String, String) {
+    if let Some((addr_s, prefix_s)) = ipv4_cidr.split_once('/') {
+        if let (Ok(addr), Ok(prefix)) = (addr_s.parse::<Ipv4Addr>(), prefix_s.parse::<u8>()) {
+            if (1..=32).contains(&prefix) {
+                let mask = Ipv4Addr::from(!0u32 << (32 - prefix));
+                return (addr.to_string(), mask.to_string());
+            }
+        }
+    }
+    ("198.18.0.1".to_string(), "255.254.0.0".to_string())
+}
+
 #[cfg(target_os = "macos")]
 mod darwin_security_ffi {
-    use super::*;
+    use hajimi_ipc::macos_app_bundle_root;
+    use std::ffi::c_void;
+    use std::fs;
     use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     #[link(name = "System", kind = "dylib")]
     extern "C" {
@@ -55,26 +70,77 @@ mod darwin_security_ffi {
                 return Ok(());
             }
         }
-        if (500..65534).contains(&uid) {
-            return Ok(());
+        Err(format!(
+            "unauthorized macOS peer UID {uid} (must be root or active /dev/console owner)"
+        ))
+    }
+
+    pub fn verify_darwin_binary_and_codesign(exe_path: &Path) -> Result<(), String> {
+        let exe_meta = fs::symlink_metadata(exe_path)
+            .map_err(|e| format!("failed to stat client binary {}: {e}", exe_path.display()))?;
+        if exe_meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink client binary {}", exe_path.display()));
         }
-        Err(format!("unauthorized macOS peer UID {uid}"))
+        if (exe_meta.mode() & 0o022) != 0 {
+            return Err(format!(
+                "client binary {} is group- or world-writable (mode {:o})",
+                exe_path.display(),
+                exe_meta.mode() & 0o7777
+            ));
+        }
+        if exe_path.starts_with("/Library/PrivilegedHelperTools") && exe_meta.uid() != 0 {
+            return Err(format!(
+                "privileged helper {} owned by uid {}, expected root",
+                exe_path.display(),
+                exe_meta.uid()
+            ));
+        }
+        if let Some(parent) = exe_path.parent() {
+            let pmeta = fs::symlink_metadata(parent)
+                .map_err(|e| format!("failed to stat client parent dir {}: {e}", parent.display()))?;
+            if pmeta.file_type().is_symlink() || (pmeta.mode() & 0o002) != 0 {
+                return Err(format!(
+                    "client parent directory {} is a symlink or world-writable",
+                    parent.display()
+                ));
+            }
+        }
+
+        let exe_str = exe_path
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 macOS client executable path".to_string())?;
+        let sign_target = macos_app_bundle_root(exe_str).unwrap_or(exe_str);
+        if sign_target != exe_str {
+            let bmeta = fs::symlink_metadata(sign_target)
+                .map_err(|e| format!("failed to stat app bundle {sign_target}: {e}"))?;
+            if bmeta.file_type().is_symlink() || (bmeta.mode() & 0o002) != 0 {
+                return Err(format!("app bundle {sign_target} is a symlink or world-writable"));
+            }
+        }
+
+        let out = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", sign_target])
+            .output()
+            .map_err(|e| format!("failed to invoke /usr/bin/codesign: {e}"))?;
+        if !out.status.success() {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!(
+                "codesign verification failed for '{sign_target}': {detail}"
+            ));
+        }
+        Ok(())
     }
 }
 
 pub struct MacOsLaunchdHelper {
-    proxy_enabled: bool,
     tun_interface: Option<String>,
-    autostart_enabled: bool,
     journal: NetworkRollbackJournal,
 }
 
 impl MacOsLaunchdHelper {
     pub fn new() -> Self {
         Self {
-            proxy_enabled: false,
             tun_interface: None,
-            autostart_enabled: false,
             journal: NetworkRollbackJournal::load(),
         }
     }
@@ -95,7 +161,39 @@ impl MacOsLaunchdHelper {
     }
 
     #[cfg(target_os = "macos")]
+    fn snapshot_service_dns_entry(svc: &str) -> String {
+        let Ok(out) = Command::new("/usr/sbin/networksetup")
+            .args(["-getdnsservers", svc])
+            .output()
+        else {
+            return format!("{svc}\tEmpty");
+        };
+        let ips: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.parse::<IpAddr>().ok())
+            .filter(|ip| match ip {
+                IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    !(o[0] == 198 && (o[1] & 0xFE) == 18)
+                }
+                IpAddr::V6(v6) => {
+                    let s = v6.segments();
+                    !(s[0] == 0xfd00 && s[1] == 0x1a71 && s[2] == 0 && s[3] == 0)
+                }
+            })
+            .map(|ip| ip.to_string())
+            .collect();
+        if ips.is_empty() {
+            format!("{svc}\tEmpty")
+        } else {
+            format!("{svc}\t{}", ips.join(","))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn open_kernel_utun() -> Result<(i32, String), String> {
+        use std::ffi::c_void;
         unsafe {
             const PF_SYSTEM: i32 = 32;
             const SYSPROTO_CONTROL: i32 = 2;
@@ -183,15 +281,21 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
     }
 
     fn privilege_mechanism(&self) -> &'static str {
-        "launchd Privileged Helper (LOCAL_PEERPID + Console Owner Check + utun SCM_RIGHTS)"
+        "launchd Privileged Helper (LOCAL_PEERPID + Console Owner + codesign + utun SCM_RIGHTS)"
     }
 
     fn verify_ipc_peer(&self, peer_pid: u32, peer_uid: Option<u32>) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
+            #[cfg(debug_assertions)]
+            if std::env::var("HAJIMI_ALLOW_UNSIGNED_DEV").as_deref() == Ok("1") {
+                return Ok(());
+            }
+
             let exe_path = darwin_security_ffi::resolve_darwin_pid_path(peer_pid)?;
-            verify_trusted_client_binary_path(&exe_path).map_err(|e| e.to_string())?;
+            hajimi_ipc::verify_trusted_client_binary_path(&exe_path).map_err(|e| e.to_string())?;
             darwin_security_ffi::verify_darwin_console_owner_or_root(peer_uid)?;
+            darwin_security_ffi::verify_darwin_binary_and_codesign(&exe_path)?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
@@ -201,78 +305,38 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
         }
     }
 
-    fn set_system_proxy(
-        &mut self,
-        enabled: bool,
-        http_host: &str,
-        http_port: u16,
-        socks_port: u16,
-        bypass: &[String],
-    ) -> Result<(), String> {
-        let services = Self::list_active_network_services();
-        self.journal.dirty = enabled;
-        let _ = self.journal.save();
-
-        for svc in &services {
-            if enabled {
-                let p_http = http_port.to_string();
-                let p_socks = socks_port.to_string();
-                let _ = Command::new("/usr/sbin/networksetup")
-                    .args(["-setwebproxy", svc, http_host, &p_http])
-                    .status();
-                let _ = Command::new("/usr/sbin/networksetup")
-                    .args(["-setsecurewebproxy", svc, http_host, &p_http])
-                    .status();
-                let _ = Command::new("/usr/sbin/networksetup")
-                    .args(["-setsocksfirewallproxy", svc, http_host, &p_socks])
-                    .status();
-                if !bypass.is_empty() {
-                    let mut cmd = Command::new("/usr/sbin/networksetup");
-                    cmd.args(["-setproxybypassdomains", svc]);
-                    cmd.args(bypass);
-                    let _ = cmd.status();
-                }
-            } else {
-                for flag in [
-                    "-setwebproxystate",
-                    "-setsecurewebproxystate",
-                    "-setsocksfirewallproxystate",
-                ] {
-                    let _ = Command::new("/usr/sbin/networksetup")
-                        .args([flag, svc, "off"])
-                        .status();
-                }
-            }
-        }
-        self.proxy_enabled = enabled;
-        if !enabled {
-            let _ = self.journal.mark_clean();
-        }
-        Ok(())
-    }
-
     fn activate_tun(
         &mut self,
         _interface_name: &str,
         mtu: u16,
-        _ipv4_cidr: &str,
+        ipv4_cidr: &str,
         dns_hijack_ip: &str,
         _strict_route: bool,
     ) -> Result<TunActivationResult, String> {
         #[cfg(target_os = "macos")]
         {
             let _ = self.deactivate_tun();
+            let services = Self::list_active_network_services();
+            let dns_snapshot: Vec<String> = services
+                .iter()
+                .map(|svc| Self::snapshot_service_dns_entry(svc))
+                .collect();
+
             let (fd, utun_name) = Self::open_kernel_utun()?;
             self.journal.dirty = true;
+            self.journal.mutated_interface = Some(utun_name.clone());
+            self.journal.previous_dns_servers = dns_snapshot;
             let _ = self.journal.save();
+
+            let (tun_addr, tun_mask) = cidr_to_addr_and_netmask(ipv4_cidr);
             let _ = Command::new("/sbin/ifconfig")
                 .args([
                     &utun_name,
                     "inet",
-                    "198.18.0.1",
-                    "198.18.0.1",
+                    &tun_addr,
+                    &tun_addr,
                     "netmask",
-                    "255.254.0.0",
+                    &tun_mask,
                     "mtu",
                     &mtu.to_string(),
                     "up",
@@ -291,10 +355,16 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
                     .args(["-n", "add", "-inet6", net6, "-interface", &utun_name])
                     .status();
             }
-            for svc in Self::list_active_network_services() {
-                let _ = Command::new("/usr/sbin/networksetup")
-                    .args(["-setdnsservers", &svc, dns_hijack_ip, "fd00:1a71::2"])
-                    .status();
+            for svc in services {
+                if dns_hijack_ip.contains(':') {
+                    let _ = Command::new("/usr/sbin/networksetup")
+                        .args(["-setdnsservers", &svc, dns_hijack_ip])
+                        .status();
+                } else {
+                    let _ = Command::new("/usr/sbin/networksetup")
+                        .args(["-setdnsservers", &svc, dns_hijack_ip, "fd00:1a71::2"])
+                        .status();
+                }
             }
             self.tun_interface = Some(utun_name.clone());
             Ok(TunActivationResult {
@@ -304,67 +374,62 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (mtu, dns_hijack_ip);
+            let _ = (mtu, ipv4_cidr, dns_hijack_ip);
             Err("macOS utun is only supported on Darwin hosts".to_string())
         }
     }
 
     fn deactivate_tun(&mut self) -> Result<(), String> {
-        if let Some(utun_name) = self.tun_interface.take() {
-            for &net in MACOS_SPLIT_ROUTES {
-                let _ = Command::new("/sbin/route")
-                    .args(["-n", "delete", "-net", net, "-interface", &utun_name])
+        if let Some(utun_name) = self
+            .tun_interface
+            .take()
+            .or_else(|| self.journal.mutated_interface.take())
+        {
+            if !utun_name.is_empty() && validate_interface_name(&utun_name).is_ok() {
+                for &net in MACOS_SPLIT_ROUTES {
+                    let _ = Command::new("/sbin/route")
+                        .args(["-n", "delete", "-net", net, "-interface", &utun_name])
+                        .status();
+                }
+                for net6 in ["::/1", "8000::/1"] {
+                    let _ = Command::new("/sbin/route")
+                        .args(["-n", "delete", "-inet6", net6, "-interface", &utun_name])
+                        .status();
+                }
+            }
+        }
+        if self.journal.previous_dns_servers.is_empty() {
+            for svc in Self::list_active_network_services() {
+                let _ = Command::new("/usr/sbin/networksetup")
+                    .args(["-setdnsservers", &svc, "Empty"])
                     .status();
             }
-            for net6 in ["::/1", "8000::/1"] {
-                let _ = Command::new("/sbin/route")
-                    .args(["-n", "delete", "-inet6", net6, "-interface", &utun_name])
-                    .status();
+        } else {
+            let saved = std::mem::take(&mut self.journal.previous_dns_servers);
+            for entry in saved {
+                if let Some((svc, csv)) = entry.split_once('\t') {
+                    let valid_ips: Vec<&str> = csv
+                        .split(',')
+                        .filter(|s| *s != "Empty" && s.parse::<IpAddr>().is_ok())
+                        .collect();
+                    if valid_ips.is_empty() {
+                        let _ = Command::new("/usr/sbin/networksetup")
+                            .args(["-setdnsservers", svc, "Empty"])
+                            .status();
+                    } else {
+                        let mut cmd = Command::new("/usr/sbin/networksetup");
+                        cmd.args(["-setdnsservers", svc]);
+                        cmd.args(&valid_ips);
+                        let _ = cmd.status();
+                    }
+                }
             }
         }
-        for svc in Self::list_active_network_services() {
-            let _ = Command::new("/usr/sbin/networksetup")
-                .args(["-setdnsservers", &svc, "Empty"])
-                .status();
-        }
-        Ok(())
-    }
-
-    fn set_autostart(&mut self, enabled: bool, app_executable: &str) -> Result<(), String> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/Shared".to_string());
-        let plist_path = PathBuf::from(home).join("Library/LaunchAgents/com.yz9999.hajimi.desktop.plist");
-        if enabled {
-            if let Some(parent) = plist_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let plist = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.yz9999.hajimi.desktop</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{app_executable}</string>
-        <string>--minimized</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-</dict>
-</plist>
-"#
-            );
-            fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
-        } else if plist_path.exists() {
-            let _ = fs::remove_file(&plist_path);
-        }
-        self.autostart_enabled = enabled;
+        let _ = self.journal.mark_clean();
         Ok(())
     }
 
     fn emergency_restore(&mut self) -> Result<(), String> {
-        let _ = self.set_system_proxy(false, "127.0.0.1", 7890, 7891, &[]);
         let _ = self.deactivate_tun();
         let _ = self.journal.mark_clean();
         Ok(())
@@ -374,11 +439,28 @@ impl PlatformPrivilegeController for MacOsLaunchdHelper {
         DaemonStatusPayload {
             platform: "macos".to_string(),
             privilege_mechanism: self.privilege_mechanism().to_string(),
-            system_proxy_enabled: self.proxy_enabled,
+            system_proxy_enabled: false,
             tun_active: self.tun_interface.is_some(),
             tun_interface: self.tun_interface.clone(),
-            autostart_enabled: self.autostart_enabled,
+            autostart_enabled: false,
             peer_verified: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_cidr_to_addr_and_netmask() {
+        assert_eq!(
+            cidr_to_addr_and_netmask("198.18.0.1/15"),
+            ("198.18.0.1".to_string(), "255.254.0.0".to_string())
+        );
+        assert_eq!(
+            cidr_to_addr_and_netmask("198.18.0.1/24"),
+            ("198.18.0.1".to_string(), "255.255.255.0".to_string())
+        );
     }
 }

@@ -1,6 +1,7 @@
 mod installer;
 mod journal;
 mod platform;
+mod validate;
 
 #[cfg(unix)]
 use crate::journal::NetworkRollbackJournal;
@@ -10,6 +11,29 @@ use crate::platform::{create_platform_controller, dispatch_request, PlatformPriv
 use hajimi_ipc::{
     default_ipc_endpoint, encode_ipc_frame, DaemonRequest, DaemonResponse, MAX_IPC_FRAME_BYTES,
 };
+
+#[cfg(unix)]
+const IPC_SOCKET_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(unix)]
+const MAX_ACTIVE_UNIX_IPC_CLIENTS: usize = 16;
+
+#[cfg(unix)]
+struct ActiveClientSlotGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(unix)]
+impl Drop for ActiveClientSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// D7: Only dedicated Hajimi runtime subdirectories may be created and chmod'd (`0o755`).
+/// System directories such as `/var/run`, `/run`, or `/tmp` must NEVER have their permissions altered.
+#[cfg(any(unix, test))]
+fn should_manage_socket_parent_dir(parent: &std::path::Path) -> bool {
+    parent == std::path::Path::new("/run/hajimi")
+        || parent == std::path::Path::new("/var/run/hajimi")
+}
 
 #[cfg(target_os = "linux")]
 fn inspect_unix_peer_credentials(fd: std::os::unix::io::RawFd) -> Result<(u32, u32), String> {
@@ -64,10 +88,13 @@ fn inspect_unix_peer_credentials(_fd: std::os::unix::io::RawFd) -> Result<(u32, 
 #[cfg(unix)]
 pub fn handle_single_unix_client(
     mut stream: std::os::unix::net::UnixStream,
-    ctrl: &mut dyn PlatformPrivilegeController,
+    ctrl: &std::sync::RwLock<Box<dyn PlatformPrivilegeController>>,
 ) {
     use std::io::{Read, Write};
     use std::os::unix::io::AsRawFd;
+
+    let _ = stream.set_read_timeout(Some(IPC_SOCKET_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IPC_SOCKET_IO_TIMEOUT));
 
     let peer_creds = inspect_unix_peer_credentials(stream.as_raw_fd());
     let mut len_buf = [0u8; 4];
@@ -86,11 +113,16 @@ pub fn handle_single_unix_client(
         return;
     };
 
-    let peer_check = peer_creds.and_then(|(pid, uid)| ctrl.verify_ipc_peer(pid, Some(uid)));
-    let (resp, maybe_tun_fd) = match (&req, peer_check) {
-        (DaemonRequest::GetStatus, check_res) => {
-            let mut st = ctrl.current_status();
-            st.peer_verified = check_res.is_ok();
+    let peer_check = peer_creds.and_then(|(pid, uid)| {
+        let guard = ctrl.read().unwrap_or_else(|e| e.into_inner());
+        guard.verify_ipc_peer(pid, Some(uid))
+    });
+
+    let (resp, maybe_tun_fd) = match req {
+        DaemonRequest::GetStatus => {
+            let guard = ctrl.read().unwrap_or_else(|e| e.into_inner());
+            let mut st = guard.current_status();
+            st.peer_verified = peer_check.is_ok();
             (
                 DaemonResponse {
                     ok: true,
@@ -101,16 +133,24 @@ pub fn handle_single_unix_client(
                 None,
             )
         }
-        (_, Ok(())) => dispatch_request(ctrl, req),
-        (_, Err(auth_err)) => (
-            DaemonResponse {
-                ok: false,
-                message: format!("IPC zero-trust peer check rejected: {auth_err}"),
-                status: Some(ctrl.current_status()),
-                attached_scm_rights_fd: false,
-            },
-            None,
-        ),
+        other_req => match peer_check {
+            Ok(()) => {
+                let mut guard = ctrl.write().unwrap_or_else(|e| e.into_inner());
+                dispatch_request(guard.as_mut(), other_req)
+            }
+            Err(auth_err) => {
+                let guard = ctrl.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    DaemonResponse {
+                        ok: false,
+                        message: format!("IPC zero-trust peer check rejected: {auth_err}"),
+                        status: Some(guard.current_status()),
+                        attached_scm_rights_fd: false,
+                    },
+                    None,
+                )
+            }
+        },
     };
 
     let Ok(wire) = encode_ipc_frame(&resp) else { return };
@@ -126,35 +166,76 @@ pub fn handle_single_unix_client(
 
 #[cfg(unix)]
 fn run_unix_ipc_loop(sock_path: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
     use std::path::Path;
 
     if let Some(parent) = Path::new(sock_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+        if should_manage_socket_parent_dir(parent) {
+            crate::journal::ensure_not_symlink_or_reparse(parent)?;
+            std::fs::create_dir_all(parent)?;
+            crate::journal::ensure_not_symlink_or_reparse(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))?;
+        }
     }
-    let _ = std::fs::remove_file(sock_path);
+    if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(sock_path);
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to unlink non-socket path at {sock_path}"),
+            ));
+        }
+    }
     let listener = UnixListener::bind(sock_path)?;
     // Allow unprivileged desktop GUI user to connect; kernel SO_PEERCRED / LOCAL_PEERPID enforces peer check!
     let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
 
-    let mut ctrl = create_platform_controller();
+    let mut init_ctrl = create_platform_controller();
     if NetworkRollbackJournal::load().dirty {
         eprintln!("[hajimi-daemon] detected dirty rollback journal from unclean shutdown; restoring network...");
-        let _ = ctrl.emergency_restore();
+        let _ = init_ctrl.emergency_restore();
     }
 
     println!(
         "[hajimi-daemon] listening on {} ({})",
         sock_path,
-        ctrl.privilege_mechanism()
+        init_ctrl.privilege_mechanism()
     );
 
+    let ctrl = std::sync::Arc::new(std::sync::RwLock::new(init_ctrl));
+    let active_clients = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
     for stream_res in listener.incoming() {
-        if let Ok(stream) = stream_res {
-            handle_single_unix_client(stream, ctrl.as_mut());
+        let Ok(stream) = stream_res else {
+            continue;
+        };
+        let acquired = active_clients
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| {
+                    if cur < MAX_ACTIVE_UNIX_IPC_CLIENTS {
+                        Some(cur + 1)
+                    } else {
+                        None
+                    }
+                },
+            )
+            .is_ok();
+        if !acquired {
+            drop(stream);
+            continue;
         }
+        let slot_guard = ActiveClientSlotGuard(std::sync::Arc::clone(&active_clients));
+        let ctrl_clone = std::sync::Arc::clone(&ctrl);
+        let _ = std::thread::Builder::new()
+            .name("hajimi-ipc".to_string())
+            .spawn(move || {
+                let _slot = slot_guard;
+                handle_single_unix_client(stream, &ctrl_clone);
+            });
     }
     Ok(())
 }
@@ -196,12 +277,28 @@ fn main() {
     }
 }
 
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn socket_parent_chmod_guard_never_touches_system_run_dirs() {
+        assert!(should_manage_socket_parent_dir(Path::new("/run/hajimi")));
+        assert!(should_manage_socket_parent_dir(Path::new("/var/run/hajimi")));
+        assert!(!should_manage_socket_parent_dir(Path::new("/var/run")));
+        assert!(!should_manage_socket_parent_dir(Path::new("/run")));
+        assert!(!should_manage_socket_parent_dir(Path::new("/tmp")));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, RwLock};
 
     #[test]
     fn test_unix_peer_credentials_and_ipc_status_roundtrip() {
@@ -209,9 +306,10 @@ mod tests {
         let (pid, _uid) = inspect_unix_peer_credentials(server.as_raw_fd()).unwrap();
         assert_eq!(pid, std::process::id());
 
+        let ctrl = Arc::new(RwLock::new(create_platform_controller()));
+        let ctrl_server = Arc::clone(&ctrl);
         let handle = std::thread::spawn(move || {
-            let mut ctrl = create_platform_controller();
-            handle_single_unix_client(server, ctrl.as_mut());
+            handle_single_unix_client(server, &ctrl_server);
         });
 
         let req_wire = encode_ipc_frame(&DaemonRequest::GetStatus).unwrap();
@@ -226,5 +324,37 @@ mod tests {
         assert!(resp.ok);
         assert!(resp.status.is_some());
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_idle_connection_does_not_block_concurrent_client() {
+        let (idle_client, idle_server) = UnixStream::pair().unwrap();
+        let (mut active_client, active_server) = UnixStream::pair().unwrap();
+        let ctrl = Arc::new(RwLock::new(create_platform_controller()));
+
+        let ctrl_idle = Arc::clone(&ctrl);
+        let idle_handle = std::thread::spawn(move || {
+            handle_single_unix_client(idle_server, &ctrl_idle);
+        });
+
+        let ctrl_active = Arc::clone(&ctrl);
+        let active_handle = std::thread::spawn(move || {
+            handle_single_unix_client(active_server, &ctrl_active);
+        });
+
+        let req_wire = encode_ipc_frame(&DaemonRequest::GetStatus).unwrap();
+        active_client.write_all(&req_wire).unwrap();
+
+        let mut hdr = [0u8; 4];
+        active_client.read_exact(&mut hdr).unwrap();
+        let len = u32::from_be_bytes(hdr) as usize;
+        let mut body = vec![0u8; len];
+        active_client.read_exact(&mut body).unwrap();
+        let resp: DaemonResponse = serde_json::from_slice(&body).unwrap();
+        assert!(resp.ok);
+        active_handle.join().unwrap();
+
+        drop(idle_client);
+        idle_handle.join().unwrap();
     }
 }

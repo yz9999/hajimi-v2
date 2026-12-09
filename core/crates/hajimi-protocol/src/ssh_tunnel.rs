@@ -261,9 +261,44 @@ fn build_kexinit_payload() -> Vec<u8> {
     p
 }
 
+/// OpenSSH-style host key fingerprint: `SHA256:<base64-no-pad(sha256(K_S))>`.
+pub fn ssh_host_key_fingerprint(k_s: &[u8]) -> String {
+    format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(k_s))
+    )
+}
+
+/// Fail-closed host key check. Without a configured pin the connection is refused
+/// (the error message carries the server's fingerprint so the user can pin it).
 pub fn verify_ssh_host_key_pin(k_s: &[u8], expected_host_key_pin: Option<&str>) -> io::Result<()> {
+    verify_ssh_host_key_pin_ext(k_s, expected_host_key_pin, false)
+}
+
+/// Like [`verify_ssh_host_key_pin`], but `allow_unpinned = true` (explicit
+/// `skip-cert-verify` on the node) accepts any host key when no pin is configured.
+/// SECURITY (P0-5): previously an empty pin silently accepted any host key, letting
+/// a MITM harvest the password sent during `ssh-userauth`.
+pub fn verify_ssh_host_key_pin_ext(
+    k_s: &[u8],
+    expected_host_key_pin: Option<&str>,
+    allow_unpinned: bool,
+) -> io::Result<()> {
     let Some(raw_pins) = expected_host_key_pin.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
+        if allow_unpinned {
+            // Explicit insecure opt-in by the user (`skip-cert-verify`). This crate has
+            // no logging facility, so this is accepted silently by design.
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "SSH host key is not pinned; refusing to authenticate to an unverified server. \
+                 Set `host-key: \"{}\"` on this node (server fingerprint), \
+                 or set skip-cert-verify=true to accept any host key (insecure)",
+                ssh_host_key_fingerprint(k_s)
+            ),
+        ));
     };
     let actual_sha256_b64 = base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(k_s));
     let actual_sha256_hex = hex::encode(Sha256::digest(k_s));
@@ -313,10 +348,22 @@ pub fn verify_ssh_host_key_pin(k_s: &[u8], expected_host_key_pin: Option<&str>) 
 }
 
 pub async fn establish_ssh_direct_tcpip(
+    inner: BoxedByteStream,
+    username: &str,
+    password: &str,
+    expected_host_key_pin: Option<&str>,
+    target: &ProxyTargetAddr,
+) -> io::Result<BoxedByteStream> {
+    establish_ssh_direct_tcpip_ext(inner, username, password, expected_host_key_pin, false, target).await
+}
+
+/// `allow_unpinned`: accept any host key when no pin is configured (explicit insecure opt-in).
+pub async fn establish_ssh_direct_tcpip_ext(
     mut inner: BoxedByteStream,
     username: &str,
     password: &str,
     expected_host_key_pin: Option<&str>,
+    allow_unpinned: bool,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
     // 1. Version banner exchange
@@ -382,7 +429,7 @@ pub async fn establish_ssh_direct_tcpip(
     }
 
     // Fail-closed host-key pin check supporting both `SHA256:<b64>` and OpenSSH `ssh-ed25519 <b64>` formats
-    verify_ssh_host_key_pin(&k_s, expected_host_key_pin)?;
+    verify_ssh_host_key_pin_ext(&k_s, expected_host_key_pin, allow_unpinned)?;
 
     let mut q_s_arr = [0u8; 32];
     q_s_arr.copy_from_slice(&q_s_vec);
@@ -627,6 +674,11 @@ impl SshChannelStream {
         while self.rx_raw.len() >= 20 {
             let aad: [u8; 4] = self.rx_raw[0..4].try_into().unwrap();
             let plen = u32::from_be_bytes(aad) as usize;
+            // P6: bound the declared length (same limit as `read_encrypted_ssh_packet`)
+            // so a peer cannot make `rx_raw` grow without bound waiting for a huge packet.
+            if plen > 262_144 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized SSH GCM packet"));
+            }
             if self.rx_raw.len() < 4 + plen + 16 {
                 break;
             }
@@ -811,5 +863,46 @@ mod tests {
         let aad: [u8; 4] = sealed[0..4].try_into().unwrap();
         let plain = dec.open_packet(&aad, &sealed[4..]).unwrap();
         assert_eq!(plain, b"SSH_DIRECT_TCPIP_PAYLOAD");
+    }
+
+    #[test]
+    fn test_ssh_host_key_unpinned_fails_closed_with_fingerprint() {
+        let k_s = b"fake-ssh-ed25519-host-key-blob";
+        let fp = ssh_host_key_fingerprint(k_s);
+        assert!(fp.starts_with("SHA256:"));
+        let err = verify_ssh_host_key_pin(k_s, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains(&fp));
+        assert!(verify_ssh_host_key_pin(k_s, Some("  ")).is_err());
+        // Explicit insecure opt-in.
+        assert!(verify_ssh_host_key_pin_ext(k_s, None, true).is_ok());
+        // Pinned by fingerprint.
+        assert!(verify_ssh_host_key_pin(k_s, Some(&fp)).is_ok());
+        assert!(verify_ssh_host_key_pin_ext(k_s, Some("SHA256:AAAA"), true).is_err());
+    }
+
+    #[test]
+    fn test_ssh_channel_stream_rejects_oversized_packet_length() {
+        let (c_io, _s_io) = tokio::io::duplex(64);
+        let key = [0x42u8; 32];
+        let iv = [0x11u8; 12];
+        let mut raw = Vec::with_capacity(20);
+        raw.extend_from_slice(&(262_145u32).to_be_bytes());
+        raw.extend_from_slice(&[0u8; 16]);
+        let mut ch = SshChannelStream {
+            inner: Box::new(c_io),
+            tx_gcm: SshAes256GcmState::new(&key, &iv),
+            rx_gcm: SshAes256GcmState::new(&key, &iv),
+            remote_channel: 0,
+            peer_max_pkt: 32768,
+            rx_raw: raw,
+            rx_plain: Vec::new(),
+            rx_pos: 0,
+            tx_buf: Vec::new(),
+            tx_pos: 0,
+            eof: false,
+        };
+        let err = ch.try_decode_packets().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

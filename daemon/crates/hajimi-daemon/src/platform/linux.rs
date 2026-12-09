@@ -1,38 +1,64 @@
 //! Linux `systemd` + Polkit Least-Privilege Controller
-//! - Runs under hardened `hajimi-daemon.service` (`CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW`)
-//! - Verifies client via `SO_PEERCRED` + `/proc/<pid>/exe` canonical path
+//! - Runs under hardened `hajimi-daemon.service`
+//! - Verifies client via `SO_PEERCRED` + `/proc/<pid>/exe` allowlist & root ownership + Polkit `pkcheck`
 //! - Opens `/dev/net/tun` (`IFF_TUN | IFF_NO_PI`), configures both physical source IP bypass rule (`priority 8990`)
 //!   AND `fwmark 0x1a71` bypass (`priority 8995`) before policy routing table `2026` (`priority 9000`)
 //!   so BOTH unprivileged (`SCM_RIGHTS`) and privileged `Hajimi-Desktop` sockets never loop into `hajimi0`!
 
 use crate::journal::NetworkRollbackJournal;
 use crate::platform::{PlatformPrivilegeController, TunActivationResult};
-use hajimi_ipc::{verify_trusted_client_binary_path, DaemonStatusPayload};
+use crate::validate::validate_interface_name;
+use hajimi_ipc::{verify_trusted_client_binary_path, verify_unix_trusted_owner, DaemonStatusPayload};
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::net::Ipv4Addr;
+use std::path::Path;
 use std::process::Command;
 
+/// Extracts field 22 (`starttime` in clock ticks) from `/proc/<pid>/stat` so `pkcheck --process`
+/// binds authorization to `(pid, start_time, uid)` rather than a recyclable PID alone.
+fn parse_proc_stat_starttime(stat_line: &str) -> Option<u64> {
+    let close_paren = stat_line.rfind(')')?;
+    let rest = stat_line.get(close_paren + 1..)?.trim_start();
+    // After `(comm)`, whitespace-separated fields start at field 3 (`state`); field 22 is index 19.
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn read_proc_start_time(pid: u32) -> Option<u64> {
+    let content = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_starttime(&content)
+}
+
+fn delete_matching_ip_rules(args: &[&str]) {
+    for _ in 0..16 {
+        let deleted = Command::new("ip")
+            .args(args)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !deleted {
+            break;
+        }
+    }
+}
+
 pub struct LinuxSystemdPolkitController {
-    proxy_enabled: bool,
     tun_interface: Option<String>,
     phys_bypass_ipv4: Option<Ipv4Addr>,
-    autostart_enabled: bool,
     journal: NetworkRollbackJournal,
 }
 
 impl LinuxSystemdPolkitController {
     pub fn new() -> Self {
         Self {
-            proxy_enabled: false,
             tun_interface: None,
             phys_bypass_ipv4: None,
-            autostart_enabled: false,
             journal: NetworkRollbackJournal::load(),
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn detect_physical_ipv4() -> Option<Ipv4Addr> {
+        use std::net::{SocketAddr, UdpSocket};
         for probe in ["223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"] {
             if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
                 if sock.connect(probe).is_ok() {
@@ -98,30 +124,50 @@ impl PlatformPrivilegeController for LinuxSystemdPolkitController {
     }
 
     fn privilege_mechanism(&self) -> &'static str {
-        "systemd Hardened Service (CAP_NET_ADMIN) + SO_PEERCRED + /dev/net/tun SCM_RIGHTS"
+        "systemd Hardened Service (CAP_NET_ADMIN) + SO_PEERCRED + Polkit + /dev/net/tun SCM_RIGHTS"
     }
 
     fn verify_ipc_peer(&self, peer_pid: u32, peer_uid: Option<u32>) -> Result<(), String> {
-        let exe_link = fs::read_link(format!("/proc/{peer_pid}/exe"))
-            .map_err(|e| format!("failed to resolve /proc/{peer_pid}/exe: {e}"))?;
-        verify_trusted_client_binary_path(&exe_link).map_err(|e| e.to_string())?;
-
-        if let Some(uid) = peer_uid {
-            // Root or authenticated interactive desktop user (already authorized during systemd service install)
-            if uid == 0 || (500..65534).contains(&uid) {
-                return Ok(());
-            }
-        }
+        #[cfg(debug_assertions)]
         if std::env::var("HAJIMI_ALLOW_UNSIGNED_DEV").as_deref() == Ok("1") {
             return Ok(());
         }
 
-        match Command::new("pkcheck")
+        let exe_link = fs::read_link(format!("/proc/{peer_pid}/exe"))
+            .map_err(|e| format!("failed to resolve /proc/{peer_pid}/exe: {e}"))?;
+        verify_trusted_client_binary_path(&exe_link).map_err(|e| e.to_string())?;
+
+        let exe_meta = fs::metadata(&exe_link)
+            .map_err(|e| format!("failed to stat client binary {}: {e}", exe_link.display()))?;
+        verify_unix_trusted_owner(&exe_meta, None).map_err(|e| e.to_string())?;
+        if let Some(parent) = exe_link.parent() {
+            let dir_meta = fs::metadata(parent)
+                .map_err(|e| format!("failed to stat client parent dir {}: {e}", parent.display()))?;
+            verify_unix_trusted_owner(&dir_meta, None).map_err(|e| e.to_string())?;
+        }
+
+        let Some(uid) = peer_uid else {
+            return Err("missing SO_PEERCRED UID on Linux IPC socket".to_string());
+        };
+        if uid == 0 {
+            return Ok(());
+        }
+
+        let proc_arg = match read_proc_start_time(peer_pid) {
+            Some(start_ticks) => format!("{peer_pid},{start_ticks},{uid}"),
+            None => peer_pid.to_string(),
+        };
+        let pkcheck_bin = if Path::new("/usr/bin/pkcheck").is_file() {
+            "/usr/bin/pkcheck"
+        } else {
+            "pkcheck"
+        };
+        match Command::new(pkcheck_bin)
             .args([
                 "--action-id",
                 "org.yz9999.hajimi.manage-network",
                 "--process",
-                &peer_pid.to_string(),
+                &proc_arg,
                 "--allow-user-interaction",
             ])
             .status()
@@ -130,75 +176,6 @@ impl PlatformPrivilegeController for LinuxSystemdPolkitController {
             Ok(_) => Err("Polkit authorization denied for org.yz9999.hajimi.manage-network".to_string()),
             Err(e) => Err(format!("Polkit pkcheck unavailable ({e})")),
         }
-    }
-
-    fn set_system_proxy(
-        &mut self,
-        enabled: bool,
-        http_host: &str,
-        http_port: u16,
-        socks_port: u16,
-        bypass: &[String],
-    ) -> Result<(), String> {
-        self.journal.dirty = enabled;
-        let _ = self.journal.save();
-
-        if enabled {
-            let p_http = http_port.to_string();
-            let p_socks = socks_port.to_string();
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy", "mode", "'manual'"])
-                .status();
-            for proto in ["http", "https"] {
-                let schema = format!("org.gnome.system.proxy.{proto}");
-                let _ = Command::new("gsettings").args(["set", &schema, "host", http_host]).status();
-                let _ = Command::new("gsettings").args(["set", &schema, "port", &p_http]).status();
-            }
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy.socks", "host", http_host])
-                .status();
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy.socks", "port", &p_socks])
-                .status();
-            if !bypass.is_empty() {
-                let formatted = format!(
-                    "[{}]",
-                    bypass.iter().map(|d| format!("'{d}'")).collect::<Vec<_>>().join(", ")
-                );
-                let _ = Command::new("gsettings")
-                    .args(["set", "org.gnome.system.proxy", "ignore-hosts", &formatted])
-                    .status();
-            }
-            for kw in ["kwriteconfig6", "kwriteconfig5"] {
-                let _ = Command::new(kw)
-                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"])
-                    .status();
-                let _ = Command::new(kw)
-                    .args([
-                        "--file", "kioslaverc", "--group", "Proxy Settings",
-                        "--key", "httpProxy", &format!("http://{http_host} {http_port}"),
-                    ])
-                    .status();
-                let _ = Command::new(kw)
-                    .args([
-                        "--file", "kioslaverc", "--group", "Proxy Settings",
-                        "--key", "socksProxy", &format!("socks://{http_host} {socks_port}"),
-                    ])
-                    .status();
-            }
-        } else {
-            let _ = Command::new("gsettings")
-                .args(["set", "org.gnome.system.proxy", "mode", "'none'"])
-                .status();
-            for kw in ["kwriteconfig6", "kwriteconfig5"] {
-                let _ = Command::new(kw)
-                    .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"])
-                    .status();
-            }
-            let _ = self.journal.mark_clean();
-        }
-        self.proxy_enabled = enabled;
-        Ok(())
     }
 
     fn activate_tun(
@@ -216,6 +193,8 @@ impl PlatformPrivilegeController for LinuxSystemdPolkitController {
             let phys_v4 = Self::detect_physical_ipv4();
             let (fd, actual_if) = Self::open_linux_tun(req_name)?;
             self.journal.dirty = true;
+            self.journal.mutated_interface = Some(actual_if.clone());
+            self.journal.phys_bypass_ipv4 = phys_v4.map(|v| v.to_string());
             let _ = self.journal.save();
 
             let cidr = if ipv4_cidr.is_empty() { "198.18.0.1/15" } else { ipv4_cidr };
@@ -245,7 +224,11 @@ impl PlatformPrivilegeController for LinuxSystemdPolkitController {
             let _ = Command::new("ip").args(["-6", "route", "replace", "default", "dev", &actual_if, "table", "2026"]).status();
             let _ = Command::new("ip").args(["-6", "rule", "add", "fwmark", "0x1a71", "lookup", "main", "priority", "8995"]).status();
             let _ = Command::new("ip").args(["-6", "rule", "add", "not", "fwmark", "0x1a71", "lookup", "2026", "priority", "9000"]).status();
-            let _ = Command::new("resolvectl").args(["dns", &actual_if, dns_hijack_ip, "fd00:1a71::2"]).status();
+            if dns_hijack_ip.contains(':') {
+                let _ = Command::new("resolvectl").args(["dns", &actual_if, dns_hijack_ip]).status();
+            } else {
+                let _ = Command::new("resolvectl").args(["dns", &actual_if, dns_hijack_ip, "fd00:1a71::2"]).status();
+            }
             let _ = Command::new("resolvectl").args(["domain", &actual_if, "~."]).status();
 
             self.tun_interface = Some(actual_if.clone());
@@ -262,55 +245,40 @@ impl PlatformPrivilegeController for LinuxSystemdPolkitController {
     }
 
     fn deactivate_tun(&mut self) -> Result<(), String> {
-        while Command::new("ip")
-            .args(["rule", "del", "priority", "9000"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {}
-        while Command::new("ip")
-            .args(["rule", "del", "priority", "8995"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {}
-        while Command::new("ip")
-            .args(["rule", "del", "priority", "8990"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {}
-        let _ = Command::new("ip").args(["route", "flush", "table", "2026"]).status();
-        self.phys_bypass_ipv4 = None;
-        if let Some(ifname) = self.tun_interface.take() {
-            let _ = Command::new("ip").args(["link", "del", "dev", &ifname]).status();
-        }
-        Ok(())
-    }
-
-    fn set_autostart(&mut self, enabled: bool, app_executable: &str) -> Result<(), String> {
-        let config_home = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-            format!("{home}/.config")
+        // D8: match explicit Hajimi `fwmark 0x1a71` / `lookup 2026` / `from <phys_v4>/32` selectors
+        // instead of deleting arbitrary rules owned by other networking tools at priority 8990/8995/9000.
+        delete_matching_ip_rules(&["rule", "del", "not", "fwmark", "0x1a71", "lookup", "2026", "priority", "9000"]);
+        delete_matching_ip_rules(&["rule", "del", "fwmark", "0x1a71", "lookup", "main", "priority", "8995"]);
+        let bypass_v4 = self.phys_bypass_ipv4.take().or_else(|| {
+            self.journal
+                .phys_bypass_ipv4
+                .take()
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
         });
-        let desktop_file = PathBuf::from(config_home).join("autostart/hajimi-desktop.desktop");
-        if enabled {
-            if let Some(parent) = desktop_file.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let entry = format!(
-                "[Desktop Entry]\nType=Application\nName=Hajimi Desktop\nComment=Hajimi Cross-Platform Proxy Client\nExec={app_executable} --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-            );
-            fs::write(&desktop_file, entry).map_err(|e| e.to_string())?;
-        } else if desktop_file.exists() {
-            let _ = fs::remove_file(&desktop_file);
+        if let Some(v4) = bypass_v4 {
+            let src = format!("{v4}/32");
+            delete_matching_ip_rules(&["rule", "del", "from", &src, "lookup", "main", "priority", "8990"]);
         }
-        self.autostart_enabled = enabled;
+        let _ = Command::new("ip").args(["route", "flush", "table", "2026"]).status();
+
+        delete_matching_ip_rules(&["-6", "rule", "del", "not", "fwmark", "0x1a71", "lookup", "2026", "priority", "9000"]);
+        delete_matching_ip_rules(&["-6", "rule", "del", "fwmark", "0x1a71", "lookup", "main", "priority", "8995"]);
+        let _ = Command::new("ip").args(["-6", "route", "flush", "table", "2026"]).status();
+
+        if let Some(ifname) = self
+            .tun_interface
+            .take()
+            .or_else(|| self.journal.mutated_interface.take())
+        {
+            if !ifname.is_empty() && validate_interface_name(&ifname).is_ok() {
+                let _ = Command::new("ip").args(["link", "del", "dev", &ifname]).status();
+            }
+        }
+        let _ = self.journal.mark_clean();
         Ok(())
     }
 
     fn emergency_restore(&mut self) -> Result<(), String> {
-        let _ = self.set_system_proxy(false, "127.0.0.1", 7890, 7891, &[]);
         let _ = self.deactivate_tun();
         let _ = self.journal.mark_clean();
         Ok(())
@@ -320,11 +288,23 @@ impl PlatformPrivilegeController for LinuxSystemdPolkitController {
         DaemonStatusPayload {
             platform: "linux".to_string(),
             privilege_mechanism: self.privilege_mechanism().to_string(),
-            system_proxy_enabled: self.proxy_enabled,
+            system_proxy_enabled: false,
             tun_active: self.tun_interface.is_some(),
             tun_interface: self.tun_interface.clone(),
-            autostart_enabled: self.autostart_enabled,
+            autostart_enabled: false,
             peer_verified: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_starttime_with_spaces_and_parens_in_comm() {
+        let sample = "4242 (Hajimi (Desktop) v2) S 1 4242 4242 0 -1 4194304 120 0 1 0 15 4 0 0 20 0 5 0 987654321 1048576 256";
+        assert_eq!(parse_proc_stat_starttime(sample), Some(987654321));
+        assert_eq!(parse_proc_stat_starttime("malformed"), None);
     }
 }

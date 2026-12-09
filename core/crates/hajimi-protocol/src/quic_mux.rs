@@ -1,6 +1,7 @@
 use crate::pqc_tls::PqcPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 
 pub const QUIC_VERSION_V1: u32 = 0x0000_0001;
 pub const QUIC_VERSION_V2: u32 = 0x6b33_43cf;
@@ -55,7 +56,7 @@ pub enum OutboundProtocolKind {
     Reject,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OutboundNodeSpec {
     pub name: String,
     pub kind: OutboundProtocolKind,
@@ -109,4 +110,107 @@ impl OutboundNodeSpec {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_sensitive_extra_key(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    kl.contains("psk")
+        || kl.contains("password")
+        || kl.contains("secret")
+        || kl.contains("token")
+        || kl.contains("cred")
+        || kl.contains("private")
+        || kl.contains("pre-shared-key")
+        || matches!(
+            kl.as_str(),
+            "key" | "userkey" | "user-key" | "obfs-param" | "protocol-param" | "short-id" | "reality-short-id"
+        )
+}
+
+struct RedactedExtra<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedExtra<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (k, v) in self.0 {
+            if is_sensitive_extra_key(k) {
+                map.entry(k, &"<redacted>");
+            } else {
+                map.entry(k, v);
+            }
+        }
+        map.finish()
+    }
+}
+
+impl fmt::Debug for OutboundNodeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_cred = self.credential.as_ref().map(|_| "<redacted>");
+        let redacted_uuid = self.uuid.as_ref().map(|_| "<redacted>");
+        f.debug_struct("OutboundNodeSpec")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("cipher", &self.cipher)
+            .field("username", &self.username)
+            .field("credential", &redacted_cred)
+            .field("uuid", &redacted_uuid)
+            .field("tls", &self.tls)
+            .field("sni", &self.sni)
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("ws_path", &self.ws_path)
+            .field("pqc", &self.pqc)
+            .field("quic_version", &self.quic_version)
+            .field("quic_bit_greasing", &self.quic_bit_greasing)
+            .field("dplpmtud_dontfrag", &self.dplpmtud_dontfrag)
+            .field("h2_ext_priority", &self.h2_ext_priority)
+            .field("extra", &RedactedExtra(&self.extra))
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_outbound_node_spec_debug_redacts_secrets() {
+        let mut extra = BTreeMap::new();
+        extra.insert("psk".to_string(), "TopSecretPsk123".to_string());
+        extra.insert("private-key".to_string(), "WgPrivateKeyBase64".to_string());
+        extra.insert("obfs-password".to_string(), "SalamanderSecret".to_string());
+        extra.insert("network".to_string(), "ws".to_string());
+
+        let spec = OutboundNodeSpec {
+            name: "Node-A".to_string(),
+            kind: OutboundProtocolKind::Hysteria2,
+            server: "192.0.2.10".to_string(),
+            port: 443,
+            cipher: Some("2022-blake3-aes-256-gcm".to_string()),
+            username: Some("alice".to_string()),
+            credential: Some("SuperSecretPassword999".to_string()),
+            uuid: Some("00000000-0000-4000-8000-000000000002".to_string()),
+            tls: true,
+            sni: Some("example.com".to_string()),
+            skip_cert_verify: false,
+            ws_path: None,
+            pqc: PqcPolicy::Auto,
+            quic_version: QuicVersionPolicy::Auto,
+            quic_bit_greasing: true,
+            dplpmtud_dontfrag: true,
+            h2_ext_priority: true,
+            extra,
+        };
+
+        let dbg = format!("{spec:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("192.0.2.10"));
+        assert!(dbg.contains("ws"));
+        assert!(!dbg.contains("SuperSecretPassword999"));
+        assert!(!dbg.contains("00000000-0000-4000-8000-000000000002"));
+        assert!(!dbg.contains("TopSecretPsk123"));
+        assert!(!dbg.contains("WgPrivateKeyBase64"));
+        assert!(!dbg.contains("SalamanderSecret"));
+    }
 }

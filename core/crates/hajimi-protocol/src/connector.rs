@@ -29,7 +29,7 @@ use crate::carriers::{
 };
 use crate::mieru::{establish_mieru_tcp_stream_versioned, establish_mieru_udp_stream_versioned};
 use crate::quic_mux::{OutboundNodeSpec, OutboundProtocolKind};
-use crate::ssh_tunnel::establish_ssh_direct_tcpip;
+use crate::ssh_tunnel::establish_ssh_direct_tcpip_ext;
 use crate::ssr::{establish_ss_legacy_stream, establish_ssr_stream, is_ss_legacy_stream_cipher, AesCfb128};
 use crate::sudoku::{dial_sudoku_smart_tcp, SudokuDialOptions, SudokuHttpMaskMode, SudokuProtoVersion};
 use crate::vision_reality::VisionStream;
@@ -290,6 +290,7 @@ impl OutboundConnector {
                     xplus_obfs,
                     wechat_video,
                     node.skip_cert_verify,
+                    self.fwmark,
                     target,
                 )
                 .await
@@ -315,6 +316,7 @@ impl OutboundConnector {
                     salamander_psk,
                     use_gecko,
                     node.skip_cert_verify,
+                    self.fwmark,
                     target,
                 )
                 .await
@@ -338,6 +340,7 @@ impl OutboundConnector {
                         alpn_str,
                         token,
                         node.skip_cert_verify,
+                        self.fwmark,
                         target,
                     )
                     .await
@@ -349,6 +352,7 @@ impl OutboundConnector {
                         uuid_trim,
                         node.credential.as_deref().unwrap_or(""),
                         node.skip_cert_verify,
+                        self.fwmark,
                         target,
                     )
                     .await
@@ -473,11 +477,13 @@ impl OutboundConnector {
             }
             OutboundProtocolKind::SshV2 => {
                 let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
-                establish_ssh_direct_tcpip(
+                // Unpinned host keys are only accepted with explicit skip-cert-verify.
+                establish_ssh_direct_tcpip_ext(
                     Box::new(tcp),
                     node.username.as_deref().unwrap_or("root"),
                     node.credential.as_deref().unwrap_or(""),
                     node.opt("host-key"),
+                    node.skip_cert_verify,
                     target,
                 )
                 .await
@@ -773,11 +779,12 @@ impl OutboundConnector {
                 establish_http_connect_outbound(base, node.username.as_deref(), node.credential.as_deref(), target).await
             }
             OutboundProtocolKind::SshV2 => {
-                establish_ssh_direct_tcpip(
+                establish_ssh_direct_tcpip_ext(
                     pre_tcp,
                     node.username.as_deref().unwrap_or("root"),
                     node.credential.as_deref().unwrap_or(""),
                     node.opt("host-key"),
+                    node.skip_cert_verify,
                     target,
                 )
                 .await
@@ -1000,11 +1007,22 @@ impl OutboundConnector {
         let tcp = dial_protected_tcp(server_sa, self.fwmark).await?;
         if let Some(r_pub) = reality_key {
             let short_id = node.opt("short-id").or_else(|| node.opt("reality-short-id")).unwrap_or("");
-            let pqc_on = matches!(node.pqc, crate::pqc_tls::PqcPolicy::True)
-                || node
-                    .opt("pqc")
-                    .map(|p| p.eq_ignore_ascii_case("true") || p == "1")
+            let strict_pqc = matches!(node.pqc, crate::pqc_tls::PqcPolicy::True);
+            let peer_cached_no_pqc = !strict_pqc
+                && PQC_UNSUPPORTED_PEERS
+                    .get()
+                    .map(|m| m.lock().contains(&server_sa))
                     .unwrap_or(false);
+            let pqc_on = !peer_cached_no_pqc
+                && (strict_pqc
+                    || node
+                        .opt("pqc")
+                        .map(|p| {
+                            p.eq_ignore_ascii_case("true")
+                                || p == "1"
+                                || p.eq_ignore_ascii_case("auto")
+                        })
+                        .unwrap_or(false));
             let alpns: Vec<&str> = if net == "ws" {
                 vec!["http/1.1"]
             } else if net == "h2" || net == "http2" || net == "grpc" || net == "xhttp" || net == "splithttp" {
@@ -1029,9 +1047,13 @@ impl OutboundConnector {
             .await
             {
                 Ok(s) => s,
-                Err(e) if pqc_on => {
+                // P1: only downgrade to classic X25519 when (a) PQC was not demanded
+                // strictly (`PqcPolicy::True`) and (b) the failure looks like a genuine
+                // handshake/protocol rejection — never on resets/timeouts/EOF, which an
+                // on-path attacker can trivially inject to force a downgrade.
+                Err(e) if pqc_on && !strict_pqc && pqc_fallback_allowed(&e) => {
                     if let Ok(tcp_retry) = dial_protected_tcp(server_sa, self.fwmark).await {
-                        crate::reality_tls13::establish_reality_tls13_stream_with_splice(
+                        let s = crate::reality_tls13::establish_reality_tls13_stream_with_splice(
                             Box::new(tcp_retry),
                             sni_host,
                             r_pub,
@@ -1040,7 +1062,15 @@ impl OutboundConnector {
                             false,
                             splice_ctrl.clone(),
                         )
-                        .await?
+                        .await?;
+                        let cache = PQC_UNSUPPORTED_PEERS
+                            .get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+                        let mut guard = cache.lock();
+                        if guard.len() >= 1024 {
+                            guard.clear();
+                        }
+                        guard.insert(server_sa);
+                        s
                     } else {
                         return Err(e);
                     }
@@ -1130,6 +1160,24 @@ impl OutboundConnector {
             stream = upgrade_h2_carrier(stream, sni_host, h2_path).await?;
         }
         Ok((wrap_stream_with_morphing(stream, morph_mode), None))
+    }
+}
+
+static PQC_UNSUPPORTED_PEERS: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashSet<SocketAddr>>> =
+    std::sync::OnceLock::new();
+
+/// Audit P1: allow fallback from hybrid `X25519MLKEM768` (`0x11EC`) to classic `X25519`
+/// ONLY when the TLS 1.3 peer explicitly rejected the hybrid group/key-share (HelloRetryRequest
+/// or unsupported group / ML-KEM error) — never on active resets/timeouts/EOF or auth mismatches.
+fn pqc_fallback_allowed(err: &io::Error) -> bool {
+    match err.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => {
+            let msg = err.to_string();
+            msg.contains("HelloRetryRequest")
+                || msg.contains("unsupported ServerHello group")
+                || msg.contains("ML-KEM-768")
+        }
+        _ => false,
     }
 }
 
@@ -2067,16 +2115,45 @@ impl SsActiveCipher {
 
 pub fn ss_derive_master_key(password_or_b64: &str, key_len: usize, is_2022: bool) -> io::Result<Vec<u8>> {
     if is_2022 {
-        let leaf_secret = password_or_b64.trim().rsplit(':').next().unwrap_or(password_or_b64.trim()).trim();
+        let trimmed = password_or_b64.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SS2022 PSK cannot be empty",
+            ));
+        }
+        // Audit P3: explicitly reject multi-user EIH / colon-separated iPSKs instead of
+        // silently discarding leading iPSK segments and producing undecryptable headers.
+        if trimmed.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SS2022 multi-user EIH (colon-separated iPSK) is not supported",
+            ));
+        }
         if let Ok(decoded) = base64::engine::general_purpose::STANDARD
-            .decode(leaf_secret)
-            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(leaf_secret))
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
         {
             if decoded.len() == key_len {
                 return Ok(decoded);
             }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "SS2022 base64 PSK length mismatch: expected {key_len} bytes, got {}",
+                    decoded.len()
+                ),
+            ));
         }
-        return Ok(blake3::hash(leaf_secret.as_bytes()).as_bytes()[..key_len].to_vec());
+        if trimmed.ends_with('=') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SS2022 invalid base64 PSK",
+            ));
+        }
+        // Passphrase compatibility fallback (kept for non-base64 test/example keys such as
+        // `hajimi-2022-master-secret` in `hajimi-core-api` e2e tests).
+        return Ok(blake3::hash(trimmed.as_bytes()).as_bytes()[..key_len].to_vec());
     }
     let mut derived = Vec::with_capacity(32);
     let mut prev = Vec::new();
@@ -2116,6 +2193,60 @@ fn increment_le_nonce(nonce: &mut [u8; 24]) {
             break;
         }
     }
+}
+
+const SIP022_SALT_CACHE_WINDOW_SECS: u64 = 60;
+const SIP022_SALT_CACHE_CAP: usize = 4096;
+
+static SIP022_SEEN_REQUEST_SALTS: std::sync::OnceLock<
+    parking_lot::Mutex<(
+        std::collections::HashMap<Vec<u8>, u64>,
+        std::collections::VecDeque<(Vec<u8>, u64)>,
+    )>,
+> = std::sync::OnceLock::new();
+
+/// Audit P2: records an authenticated SIP022 client request salt for 60s and returns
+/// `false` if the exact salt was already seen within the active replay window.
+fn check_and_record_sip022_request_salt(salt: &[u8], now_secs: u64) -> bool {
+    let cache = SIP022_SEEN_REQUEST_SALTS.get_or_init(|| {
+        parking_lot::Mutex::new((
+            std::collections::HashMap::new(),
+            std::collections::VecDeque::new(),
+        ))
+    });
+    let mut guard = cache.lock();
+    let (ref mut map, ref mut order) = *guard;
+    while let Some((front_salt, ts)) = order.front() {
+        if now_secs.saturating_sub(*ts) > SIP022_SALT_CACHE_WINDOW_SECS {
+            let expired = front_salt.clone();
+            let expired_ts = *ts;
+            order.pop_front();
+            if map.get(&expired) == Some(&expired_ts) {
+                map.remove(&expired);
+            }
+        } else {
+            break;
+        }
+    }
+    if let Some(&prev_ts) = map.get(salt) {
+        if now_secs.saturating_sub(prev_ts) <= SIP022_SALT_CACHE_WINDOW_SECS {
+            return false;
+        }
+    }
+    while map.len() >= SIP022_SALT_CACHE_CAP {
+        if let Some((oldest_salt, oldest_ts)) = order.pop_front() {
+            if map.get(&oldest_salt) == Some(&oldest_ts) {
+                map.remove(&oldest_salt);
+            }
+        } else {
+            map.clear();
+            break;
+        }
+    }
+    let owned = salt.to_vec();
+    map.insert(owned.clone(), now_secs);
+    order.push_back((owned, now_secs));
+    true
 }
 
 pub struct ShadowsocksAeadStream {
@@ -2408,6 +2539,23 @@ impl ShadowsocksAeadStream {
                     increment_le_nonce(&mut self.rx_nonce);
                     if f_ct[0] != 0x00 {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "SIP022 request header type != 0"));
+                    }
+                    let cli_ts = u64::from_be_bytes([
+                        f_ct[1], f_ct[2], f_ct[3], f_ct[4],
+                        f_ct[5], f_ct[6], f_ct[7], f_ct[8],
+                    ]);
+                    let now_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                    if now_ts.abs_diff(cli_ts) > 30 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "SIP022 request timestamp outside ±30s window",
+                        ));
+                    }
+                    if !check_and_record_sip022_request_salt(&self.peer_rx_salt, now_ts) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "SIP022 replayed client request salt rejected",
+                        ));
                     }
                     let vlen = u16::from_be_bytes([f_ct[9], f_ct[10]]) as usize;
                     self.rx_2022_srv_var_len = Some(vlen);
@@ -2780,6 +2928,7 @@ async fn spawn_salamander_udp_bridge(
     remote_sa: SocketAddr,
     psk: String,
     enable_gecko: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<(std::net::UdpSocket, SocketAddr)> {
     let local_bridge = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let bridge_sa = local_bridge.local_addr()?;
@@ -2787,7 +2936,7 @@ async fn spawn_salamander_udp_bridge(
     quinn_sock.set_nonblocking(true)?;
     let quinn_local_sa = quinn_sock.local_addr()?;
 
-    let remote_udp = Arc::new(crate::carriers::dial_protected_udp(remote_sa.is_ipv6(), Some(0x1a71))?);
+    let remote_udp = Arc::new(crate::carriers::dial_protected_udp(remote_sa.is_ipv6(), fwmark)?);
     remote_udp.connect(remote_sa).await?;
     let local_arc = Arc::new(local_bridge);
     let psk_bytes = Arc::new(psk.into_bytes());
@@ -2846,8 +2995,9 @@ pub(crate) async fn open_quic_connection(
     sni: &str,
     alpn: &[u8],
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
-    open_quic_connection_ext(server_sa, sni, alpn, None, skip_verify).await
+    open_quic_connection_ext(server_sa, sni, alpn, None, skip_verify, fwmark).await
 }
 
 fn build_high_throughput_quinn_transport() -> Arc<quinn::TransportConfig> {
@@ -2873,8 +3023,9 @@ pub(crate) async fn open_quic_endpoint_and_conn(
     alpn: &[u8],
     salamander_psk: Option<&str>,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
-    open_quic_endpoint_and_conn_ext(server_sa, sni, alpn, salamander_psk, false, skip_verify).await
+    open_quic_endpoint_and_conn_ext(server_sa, sni, alpn, salamander_psk, false, skip_verify, fwmark).await
 }
 
 pub(crate) async fn open_quic_endpoint_and_conn_ext(
@@ -2884,6 +3035,7 @@ pub(crate) async fn open_quic_endpoint_and_conn_ext(
     salamander_psk: Option<&str>,
     enable_gecko: bool,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<(quinn::Endpoint, quinn::Connection)> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -2918,9 +3070,9 @@ pub(crate) async fn open_quic_endpoint_and_conn_ext(
     client_cfg.transport_config(build_high_throughput_quinn_transport());
 
     let (std_udp, target_sa) = if let Some(psk) = salamander_psk.filter(|s| !s.is_empty()) {
-        spawn_salamander_udp_bridge(server_sa, psk.to_string(), enable_gecko).await?
+        spawn_salamander_udp_bridge(server_sa, psk.to_string(), enable_gecko, fwmark).await?
     } else {
-        let prot_udp = crate::carriers::dial_protected_udp(server_sa.is_ipv6(), Some(0x1a71))?;
+        let prot_udp = crate::carriers::dial_protected_udp(server_sa.is_ipv6(), fwmark)?;
         (prot_udp.into_std()?, server_sa)
     };
 
@@ -2953,8 +3105,9 @@ pub(crate) async fn open_quic_connection_ext(
     alpn: &[u8],
     salamander_psk: Option<&str>,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
-    let (_ep, conn) = open_quic_endpoint_and_conn(server_sa, sni, alpn, salamander_psk, skip_verify).await?;
+    let (_ep, conn) = open_quic_endpoint_and_conn(server_sa, sni, alpn, salamander_psk, skip_verify, fwmark).await?;
     Ok(conn)
 }
 
@@ -3037,6 +3190,7 @@ async fn spawn_hysteria_v1_udp_bridge(
     remote_sa: SocketAddr,
     xplus_key: Option<String>,
     wechat_video: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<(std::net::UdpSocket, SocketAddr)> {
     let local_bridge = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
     let bridge_sa = local_bridge.local_addr()?;
@@ -3044,7 +3198,7 @@ async fn spawn_hysteria_v1_udp_bridge(
     quinn_sock.set_nonblocking(true)?;
     let quinn_local_sa = quinn_sock.local_addr()?;
 
-    let remote_udp = Arc::new(crate::carriers::dial_protected_udp(remote_sa.is_ipv6(), Some(0x1a71))?);
+    let remote_udp = Arc::new(crate::carriers::dial_protected_udp(remote_sa.is_ipv6(), fwmark)?);
     remote_udp.connect(remote_sa).await?;
     let local_arc = Arc::new(local_bridge);
     let k_opt = xplus_key.map(|s| Arc::new(s.into_bytes()));
@@ -3111,7 +3265,7 @@ async fn spawn_hysteria_v1_udp_bridge(
     Ok((quinn_sock, bridge_sa))
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) async fn dial_authenticated_hysteria_v1_quic(
     server_sa: SocketAddr,
     sni: &str,
@@ -3120,6 +3274,7 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic(
     down_bps: u64,
     auth_str: &str,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
     dial_authenticated_hysteria_v1_quic_ext(
         server_sa,
@@ -3131,6 +3286,7 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic(
         None,
         false,
         skip_verify,
+        fwmark,
     )
     .await
 }
@@ -3146,6 +3302,7 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic_ext(
     xplus_obfs: Option<&str>,
     wechat_video: bool,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
     let obfs_tag = format!("{}:{wechat_video}", xplus_obfs.unwrap_or(""));
     let key: QuicMuxKey = (
@@ -3195,7 +3352,7 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic_ext(
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
         client_cfg.transport_config(build_high_throughput_quinn_transport());
         let (std_udp, target_sa) =
-            spawn_hysteria_v1_udp_bridge(server_sa, xplus_obfs.map(str::to_string), wechat_video).await?;
+            spawn_hysteria_v1_udp_bridge(server_sa, xplus_obfs.map(str::to_string), wechat_video, fwmark).await?;
         let mut ep = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
@@ -3213,7 +3370,7 @@ pub(crate) async fn dial_authenticated_hysteria_v1_quic_ext(
             .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string()))?;
         (ep, conn)
     } else {
-        open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify).await?
+        open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify, fwmark).await?
     };
     let (mut auth_send, mut auth_recv) = conn
         .open_bi()
@@ -3268,6 +3425,7 @@ async fn establish_hysteria_v1_quic_stream_ext(
     xplus_obfs: Option<&str>,
     wechat_video: bool,
     skip_verify: bool,
+    fwmark: Option<u32>,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
     let conn = dial_authenticated_hysteria_v1_quic_ext(
@@ -3280,6 +3438,7 @@ async fn establish_hysteria_v1_quic_stream_ext(
         xplus_obfs,
         wechat_video,
         skip_verify,
+        fwmark,
     )
     .await?;
 
@@ -3379,6 +3538,7 @@ pub fn hysteria2_h3_response_is_233(mut resp: &[u8]) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_authenticated_hysteria2_quic(
     server_sa: SocketAddr,
     sni: &str,
@@ -3387,6 +3547,7 @@ pub(crate) async fn dial_authenticated_hysteria2_quic(
     salamander_psk: Option<&str>,
     enable_gecko: bool,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
     let key: QuicMuxKey = (
         server_sa,
@@ -3412,6 +3573,7 @@ pub(crate) async fn dial_authenticated_hysteria2_quic(
         salamander_psk,
         enable_gecko,
         skip_verify,
+        fwmark,
     )
     .await?;
     if let Ok(mut ctrl) = conn.open_uni().await {
@@ -3590,6 +3752,7 @@ impl AsyncWrite for Hysteria2TcpStream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn establish_hysteria2_quic_stream(
     server_sa: SocketAddr,
     sni: &str,
@@ -3598,6 +3761,7 @@ async fn establish_hysteria2_quic_stream(
     salamander_psk: Option<&str>,
     enable_gecko: bool,
     skip_verify: bool,
+    fwmark: Option<u32>,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
     let conn = dial_authenticated_hysteria2_quic(
@@ -3608,6 +3772,7 @@ async fn establish_hysteria2_quic_stream(
         salamander_psk,
         enable_gecko,
         skip_verify,
+        fwmark,
     )
     .await?;
 
@@ -3741,6 +3906,7 @@ pub(crate) async fn dial_authenticated_tuic_v5_quic(
     uuid_str: &str,
     password: &str,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
     let key: QuicMuxKey = (
         server_sa,
@@ -3759,7 +3925,7 @@ pub(crate) async fn dial_authenticated_tuic_v5_quic(
             guard.remove(&key);
         }
     }
-    let (ep, c) = open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify).await?;
+    let (ep, c) = open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify, fwmark).await?;
     send_tuic_v5_auth(&c, uuid_str, password).await?;
     let mut guard = pool.lock().await;
     if guard.len() > 32 {
@@ -3769,6 +3935,7 @@ pub(crate) async fn dial_authenticated_tuic_v5_quic(
     Ok(c)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn establish_tuic_v5_quic_stream(
     server_sa: SocketAddr,
     sni: &str,
@@ -3776,9 +3943,10 @@ async fn establish_tuic_v5_quic_stream(
     uuid_str: &str,
     password: &str,
     skip_verify: bool,
+    fwmark: Option<u32>,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
-    let conn = dial_authenticated_tuic_v5_quic(server_sa, sni, alpn_str, uuid_str, password, skip_verify).await?;
+    let conn = dial_authenticated_tuic_v5_quic(server_sa, sni, alpn_str, uuid_str, password, skip_verify, fwmark).await?;
 
     let (mut send, recv) = conn
         .open_bi()
@@ -3832,6 +4000,7 @@ pub(crate) async fn dial_authenticated_tuic_v4_quic(
     alpn_str: &str,
     token: &str,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
     let key: QuicMuxKey = (
         server_sa,
@@ -3850,7 +4019,7 @@ pub(crate) async fn dial_authenticated_tuic_v4_quic(
             guard.remove(&key);
         }
     }
-    let (ep, c) = open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify).await?;
+    let (ep, c) = open_quic_endpoint_and_conn(server_sa, sni, alpn_str.as_bytes(), None, skip_verify, fwmark).await?;
     send_tuic_v4_auth(&c, token).await?;
     let mut guard = pool.lock().await;
     if guard.len() > 32 {
@@ -3932,9 +4101,10 @@ async fn establish_tuic_v4_quic_stream(
     alpn_str: &str,
     token: &str,
     skip_verify: bool,
+    fwmark: Option<u32>,
     target: &ProxyTargetAddr,
 ) -> io::Result<BoxedByteStream> {
-    let conn = dial_authenticated_tuic_v4_quic(server_sa, sni, alpn_str, token, skip_verify).await?;
+    let conn = dial_authenticated_tuic_v4_quic(server_sa, sni, alpn_str, token, skip_verify, fwmark).await?;
     let (mut send, recv) = conn
         .open_bi()
         .await
@@ -4287,5 +4457,92 @@ mod tests {
             hex::encode(out),
             "53e9d7e1bd7bd25022b71ead07d8a596efc8a845c7888652fd684b4903dc8892"
         );
+    }
+
+    #[test]
+    fn test_pqc_fallback_policy_blocks_network_and_auth_downgrade_attacks() {
+        for blocked in [
+            io::Error::new(io::ErrorKind::ConnectionReset, "connection reset by peer"),
+            io::Error::new(io::ErrorKind::UnexpectedEof, "early eof"),
+            io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"),
+            io::Error::new(io::ErrorKind::ConnectionAborted, "REALITY peer sent TLS alert"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "REALITY ServerHello session_id echo mismatch"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "REALITY leaf certificate HMAC-SHA512 mismatch"),
+        ] {
+            assert!(!pqc_fallback_allowed(&blocked), "must NOT downgrade on {blocked:?}");
+        }
+
+        for allowed in [
+            io::Error::new(io::ErrorKind::PermissionDenied, "REALITY received HelloRetryRequest (likely fell back to real site)"),
+            io::Error::new(io::ErrorKind::InvalidData, "unsupported ServerHello group 0x0017"),
+            io::Error::new(io::ErrorKind::InvalidData, "ML-KEM-768 decaps failed"),
+        ] {
+            assert!(pqc_fallback_allowed(&allowed), "must allow fallback on {allowed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ss2022_psk_validation_and_server_salt_replay_rejection() {
+        let psk32 = base64::engine::general_purpose::STANDARD.encode([0x5Au8; 32]);
+        let psk16 = base64::engine::general_purpose::STANDARD.encode([0x5Au8; 16]);
+
+        assert_eq!(ss_derive_master_key(&psk32, 32, true).unwrap(), vec![0x5Au8; 32]);
+        assert_eq!(ss_derive_master_key(&psk16, 16, true).unwrap(), vec![0x5Au8; 16]);
+        // Wrong base64 byte length must fail closed instead of hashing!
+        assert!(ss_derive_master_key(&psk16, 32, true).is_err());
+        assert!(ss_derive_master_key(&psk32, 16, true).is_err());
+        // Empty and multi-user EIH (colon-separated iPSKs) must fail closed!
+        assert!(ss_derive_master_key("", 32, true).is_err());
+        assert!(ss_derive_master_key(&format!("{psk32}:{psk32}"), 32, true).is_err());
+        // Passphrase compatibility fallback used by `hajimi-core-api` e2e test must remain valid.
+        assert_eq!(ss_derive_master_key("hajimi-2022-master-secret", 32, true).unwrap().len(), 32);
+
+        // Capture a valid client SIP022 first-flight wire stream and verify server accepts once, then rejects replay!
+        let target = ProxyTargetAddr::Ip("192.0.2.10:443".parse().unwrap());
+        let (c_io, mut wire_capture) = tokio::io::duplex(4096);
+        let mut cli = ShadowsocksAeadStream::establish(
+            Box::new(c_io),
+            "2022-blake3-aes-256-gcm",
+            &psk32,
+            &target,
+            true,
+        )
+        .unwrap();
+        cli.write_all(b"PING").await.unwrap();
+        cli.flush().await.unwrap();
+        drop(cli);
+
+        let mut captured = Vec::new();
+        wire_capture.read_to_end(&mut captured).await.unwrap();
+
+        // First server instance accepts the fresh stream.
+        let (mut feed1, srv_io1) = tokio::io::duplex(4096);
+        feed1.write_all(&captured).await.unwrap();
+        drop(feed1);
+        let mut srv1 = ShadowsocksAeadStream::new_server_side(
+            Box::new(srv_io1),
+            "2022-blake3-aes-256-gcm",
+            &psk32,
+            true,
+        )
+        .unwrap();
+        let mut plain1 = [0u8; 11];
+        srv1.read_exact(&mut plain1).await.unwrap();
+        assert_eq!(&plain1[7..11], b"PING");
+
+        // Second server instance receiving the exact replayed bytes within 60s must reject with PermissionDenied!
+        let (mut feed2, srv_io2) = tokio::io::duplex(4096);
+        feed2.write_all(&captured).await.unwrap();
+        drop(feed2);
+        let mut srv2 = ShadowsocksAeadStream::new_server_side(
+            Box::new(srv_io2),
+            "2022-blake3-aes-256-gcm",
+            &psk32,
+            true,
+        )
+        .unwrap();
+        let mut plain2 = [0u8; 11];
+        let replay_err = srv2.read_exact(&mut plain2).await.unwrap_err();
+        assert_eq!(replay_err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

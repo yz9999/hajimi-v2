@@ -605,6 +605,8 @@ fn build_simple_obfs_tls_client_hello(sni_host: &str, first_payload: &[u8]) -> V
     record
 }
 
+const MAX_SIMPLE_OBFS_HTTP_HDR_BYTES: usize = 16384;
+
 pub struct SimpleObfsStream {
     inner: BoxedByteStream,
     is_tls: bool,
@@ -613,6 +615,7 @@ pub struct SimpleObfsStream {
     port: u16,
     first_tx_done: bool,
     first_rx_stripped: bool,
+    http_scan_cursor: usize,
     rx_raw: Vec<u8>,
     rx_plain: Vec<u8>,
     rx_pos: usize,
@@ -653,6 +656,7 @@ impl SimpleObfsStream {
             port,
             first_tx_done: false,
             first_rx_stripped: false,
+            http_scan_cursor: 0,
             rx_raw: Vec::with_capacity(16384),
             rx_plain: Vec::with_capacity(16384),
             rx_pos: 0,
@@ -699,10 +703,26 @@ impl AsyncRead for SimpleObfsStream {
                 self.drain_tls_obfs_rx()?;
             } else if !self.first_rx_stripped {
                 let this = &mut *self;
-                if let Some(pos) = this.rx_raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    this.rx_plain.extend_from_slice(&this.rx_raw[pos + 4..]);
+                let scan_from = this.http_scan_cursor;
+                if let Some(rel) = this.rx_raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr_end = scan_from + rel + 4;
+                    if hdr_end > MAX_SIMPLE_OBFS_HTTP_HDR_BYTES {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "simple-obfs HTTP response header exceeds 16 KiB limit",
+                        )));
+                    }
+                    this.rx_plain.extend_from_slice(&this.rx_raw[hdr_end..]);
                     this.rx_raw.clear();
+                    this.http_scan_cursor = 0;
                     this.first_rx_stripped = true;
+                } else if this.rx_raw.len() > MAX_SIMPLE_OBFS_HTTP_HDR_BYTES {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "simple-obfs HTTP response header exceeds 16 KiB limit",
+                    )));
+                } else {
+                    this.http_scan_cursor = this.rx_raw.len().saturating_sub(3);
                 }
             } else if !self.rx_raw.is_empty() {
                 let this = &mut *self;
@@ -3972,7 +3992,7 @@ mod tests {
         let srv = tokio::spawn(async move {
             let mut c_salt = [0u8; 16];
             server_io.read_exact(&mut c_salt).await.unwrap();
-            let mut dec = SnellDecoder::from_salt_versioned("SnellPSK-Hajimi-2026-TestKey", &c_salt, 4).unwrap();
+            let mut dec = SnellDecoder::from_salt_versioned("ExampleSnellPskPlaceholder00", &c_salt, 4).unwrap();
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
@@ -3984,7 +4004,7 @@ mod tests {
                 }
             }
 
-            let mut enc = SnellEncoder::new_versioned("SnellPSK-Hajimi-2026-TestKey", 4, 0).unwrap();
+            let mut enc = SnellEncoder::new_versioned("ExampleSnellPskPlaceholder00", 4, 0).unwrap();
             server_io.write_all(&enc.encode_frame(&[0x00]).unwrap()).await.unwrap();
             // Send exact 16384-byte (`0x4000`) frames, a 32768-byte frame, and a 65535-byte frame!
             let sizes = [16384usize, 16384, 16384, 32768, 65535];
@@ -4009,7 +4029,7 @@ mod tests {
 
         let mut s = establish_snell_stream_versioned(
             Box::new(client_io),
-            "SnellPSK-Hajimi-2026-TestKey",
+            "ExampleSnellPskPlaceholder00",
             4,
             true,
             None,
@@ -4028,5 +4048,33 @@ mod tests {
         let mut extra = [0u8; 16];
         assert_eq!(s.read(&mut extra).await.unwrap(), 0);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_simple_obfs_http_incremental_scan_and_16kib_cap() {
+        // 1. Split `\r\n\r\n` boundary + >16 KiB trailing body in a single chunk must succeed.
+        let (c1, mut s1) = tokio::io::duplex(65536);
+        let mut obfs1 = SimpleObfsStream::new(Box::new(c1), false, "www.bing.com", 80);
+        tokio::spawn(async move {
+            s1.write_all(b"HTTP/1.1 200 OK\r\nServer: nginx\r").await.unwrap();
+            s1.flush().await.unwrap();
+            let mut rest = b"\n\r\n".to_vec();
+            rest.extend_from_slice(&vec![0x5Au8; 20_000]);
+            s1.write_all(&rest).await.unwrap();
+        });
+        let mut out = vec![0u8; 20_000];
+        obfs1.read_exact(&mut out).await.unwrap();
+        assert_eq!(out, vec![0x5Au8; 20_000]);
+
+        // 2. Unbounded HTTP header (>16384 bytes without `\r\n\r\n`) must reject with InvalidData.
+        let (c2, mut s2) = tokio::io::duplex(65536);
+        let mut obfs2 = SimpleObfsStream::new(Box::new(c2), false, "www.bing.com", 80);
+        tokio::spawn(async move {
+            let huge_hdr = vec![b'A'; 17_000];
+            let _ = s2.write_all(&huge_hdr).await;
+        });
+        let mut buf = [0u8; 64];
+        let err = obfs2.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

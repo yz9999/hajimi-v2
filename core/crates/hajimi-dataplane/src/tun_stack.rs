@@ -4,7 +4,7 @@
 //! into user-space virtual sockets, intercepting port-53 DNS datagrams and NAT-splicing TCP flows.
 //!
 //! Throughput & Zero-Loss Hardening (v0.8.1):
-//! - `256 KiB` RX / `256 KiB` TX `smoltcp` socket buffers unlocking high-BDP WAN throughput
+//! - `64 KiB` RX / `64 KiB` TX `smoltcp` socket buffers (8x memory reduction vs 512 KiB while preserving high throughput)
 //! - Lossless bidirectional TCP flow control (`rx_paused` uplink TCP `rwnd` throttling + zero-truncation
 //!   `pending_tx` with exact `pop_tx_drained` byte accounting for async `Poll::Pending` backpressure)
 //! - Full IPv4 (`198.18.0.1/15`) + IPv6 (`fd00:1a71::1/126`) dual-stack TCP, UDP, and DNS interception
@@ -19,7 +19,10 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 const MAX_TRACKED_TCP_FLOWS: usize = 768;
-const PER_SOCKET_BUF_BYTES: usize = 512 * 1024;
+const MAX_HALF_OPEN_TCP_FLOWS: usize = 256;
+const PER_SOCKET_BUF_BYTES: usize = 64 * 1024;
+const MAX_PENDING_DNS_INTERCEPTS: usize = 1024;
+const MAX_PENDING_UDP_INTERCEPTS: usize = 1024;
 const CLOSING_REAP_MS: i64 = 3_500;
 const UNANNOUNCED_SYN_REAP_MS: i64 = 4_000;
 const IDLE_FLOW_REAP_MS: i64 = 180_000;
@@ -149,6 +152,10 @@ pub struct VirtualTunStack {
     tcp_events: VecDeque<VirtualTcpEvent>,
     tx_drained_events: VecDeque<(u64, usize)>,
     tracked_tcp: HashMap<u64, TrackedTcpFlow>,
+    /// Audit C2: O(1) `(client_addr, target_addr) -> flow_id` index synchronized across all insert/remove paths.
+    flow_index: HashMap<(SocketAddr, SocketAddr), u64>,
+    /// Audit C2: count of half-open (`!announced`) TCP listeners so SYN floods cannot evict established flows.
+    half_open_count: usize,
     next_flow_id: u64,
 }
 
@@ -180,12 +187,22 @@ impl VirtualTunStack {
             tcp_events: VecDeque::new(),
             tx_drained_events: VecDeque::new(),
             tracked_tcp: HashMap::with_capacity(128),
+            flow_index: HashMap::with_capacity(128),
+            half_open_count: 0,
             next_flow_id: 1,
         }
     }
 
     pub fn active_flow_count(&self) -> usize {
         self.tracked_tcp.len()
+    }
+
+    pub fn half_open_flow_count(&self) -> usize {
+        self.half_open_count
+    }
+
+    pub fn pending_dns_len(&self) -> usize {
+        self.pending_dns.len()
     }
 
     pub fn set_flow_uplink_paused(&mut self, flow_id: u64, paused: bool) {
@@ -228,30 +245,71 @@ impl VirtualTunStack {
         out
     }
 
-    fn evict_one_stale_flow(&mut self) {
+    /// Removes `fid` from `tracked_tcp` while keeping `flow_index` and `half_open_count` strictly in sync.
+    fn remove_tracked_tcp_entry(&mut self, fid: u64) -> Option<TrackedTcpFlow> {
+        let removed = self.tracked_tcp.remove(&fid)?;
+        let key = (removed.client_addr, removed.target_addr);
+        if self.flow_index.get(&key) == Some(&fid) {
+            self.flow_index.remove(&key);
+        }
+        if !removed.announced {
+            self.half_open_count = self.half_open_count.saturating_sub(1);
+        }
+        Some(removed)
+    }
+
+    /// Evicts the oldest half-open (`!announced`) listener when the half-open cap is reached (audit C2).
+    fn evict_one_half_open_flow(&mut self) -> bool {
         let victim = self
             .tracked_tcp
             .iter()
-            .filter(|(_, f)| f.closing_since_ms.is_some() || !f.announced)
-            .min_by_key(|(_, f)| f.last_active_ms)
-            .map(|(&fid, _)| fid)
-            .or_else(|| {
-                self.tracked_tcp
-                    .iter()
-                    .min_by_key(|(_, f)| f.last_active_ms)
-                    .map(|(&fid, _)| fid)
-            });
+            .filter(|(_, f)| !f.announced)
+            .min_by_key(|(&fid, f)| (f.created_ms, fid))
+            .map(|(&fid, _)| fid);
 
         if let Some(fid) = victim {
-            if let Some(removed) = self.tracked_tcp.remove(&fid) {
+            if let Some(removed) = self.remove_tracked_tcp_entry(fid) {
                 let sock = self.sockets.get_mut::<TcpSocket>(removed.handle);
                 sock.abort();
                 self.sockets.remove(removed.handle);
+                if !removed.pending_tx.is_empty() {
+                    self.tx_drained_events.push_back((fid, removed.pending_tx.len()));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evicts a reclaimable flow (half-open, closing, or idle past `IDLE_FLOW_REAP_MS`).
+    /// Audit C2: never evicts live, non-closing established connections during a SYN flood.
+    fn evict_one_stale_flow(&mut self, now_ms: i64) -> bool {
+        let victim = self
+            .tracked_tcp
+            .iter()
+            .filter(|(_, f)| {
+                f.closing_since_ms.is_some()
+                    || !f.announced
+                    || now_ms.saturating_sub(f.last_active_ms) > IDLE_FLOW_REAP_MS
+            })
+            .min_by_key(|(&fid, f)| (f.announced as u8, f.last_active_ms, fid))
+            .map(|(&fid, _)| fid);
+
+        if let Some(fid) = victim {
+            if let Some(removed) = self.remove_tracked_tcp_entry(fid) {
+                let sock = self.sockets.get_mut::<TcpSocket>(removed.handle);
+                sock.abort();
+                self.sockets.remove(removed.handle);
+                if !removed.pending_tx.is_empty() {
+                    self.tx_drained_events.push_back((fid, removed.pending_tx.len()));
+                }
                 if removed.announced && !removed.peer_eof_sent {
                     self.tcp_events.push_back(VirtualTcpEvent::PeerClosed { flow_id: fid });
                 }
+                return true;
             }
         }
+        false
     }
 
     #[inline]
@@ -281,56 +339,66 @@ impl VirtualTunStack {
     }
 
     fn register_syn_listener(&mut self, c_sa: SocketAddr, t_sa: SocketAddr, now_ms: i64) {
-        let dup_fid = self
-            .tracked_tcp
-            .iter()
-            .find(|(_, f)| f.client_addr == c_sa && f.target_addr == t_sa)
-            .map(|(&fid, f)| (fid, f.closing_since_ms.is_some()));
-        if let Some((old_fid, is_closing)) = dup_fid {
-            if is_closing {
-                if let Some(rem) = self.tracked_tcp.remove(&old_fid) {
-                    self.sockets.remove(rem.handle);
+        if let Some(&old_fid) = self.flow_index.get(&(c_sa, t_sa)) {
+            let is_closing = self
+                .tracked_tcp
+                .get(&old_fid)
+                .map(|f| f.closing_since_ms.is_some())
+                .unwrap_or(true);
+            if !is_closing {
+                return;
+            }
+            if let Some(rem) = self.remove_tracked_tcp_entry(old_fid) {
+                let sock = self.sockets.get_mut::<TcpSocket>(rem.handle);
+                sock.abort();
+                self.sockets.remove(rem.handle);
+                if !rem.pending_tx.is_empty() {
+                    self.tx_drained_events.push_back((old_fid, rem.pending_tx.len()));
+                }
+                if rem.announced && !rem.peer_eof_sent {
+                    self.tcp_events.push_back(VirtualTcpEvent::PeerClosed { flow_id: old_fid });
                 }
             }
         }
-        let already = self
-            .tracked_tcp
-            .values()
-            .any(|f| f.client_addr == c_sa && f.target_addr == t_sa);
-        if !already {
-            if self.tracked_tcp.len() >= MAX_TRACKED_TCP_FLOWS {
-                self.evict_one_stale_flow();
-            }
-            let rx_buf = TcpSocketBuffer::new(vec![0u8; PER_SOCKET_BUF_BYTES]);
-            let tx_buf = TcpSocketBuffer::new(vec![0u8; PER_SOCKET_BUF_BYTES]);
-            let mut sock = TcpSocket::new(rx_buf, tx_buf);
-            sock.set_nagle_enabled(false);
-            sock.set_ack_delay(None);
-            sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
-            let listen_ip = match t_sa.ip() {
-                IpAddr::V4(v4) => IpAddress::Ipv4(v4.into()),
-                IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from_bytes(&v6.octets())),
-            };
-            let _ = sock.listen((listen_ip, t_sa.port()));
-            let handle = self.sockets.add(sock);
-            let fid = self.next_flow_id;
-            self.next_flow_id += 1;
-            self.tracked_tcp.insert(
-                fid,
-                TrackedTcpFlow {
-                    handle,
-                    client_addr: c_sa,
-                    target_addr: t_sa,
-                    announced: false,
-                    peer_eof_sent: false,
-                    rx_paused: false,
-                    pending_tx: VecDeque::new(),
-                    created_ms: now_ms,
-                    last_active_ms: now_ms,
-                    closing_since_ms: None,
-                },
-            );
+
+        if self.half_open_count >= MAX_HALF_OPEN_TCP_FLOWS && !self.evict_one_half_open_flow() {
+            return;
         }
+        if self.tracked_tcp.len() >= MAX_TRACKED_TCP_FLOWS && !self.evict_one_stale_flow(now_ms) {
+            return;
+        }
+
+        let rx_buf = TcpSocketBuffer::new(vec![0u8; PER_SOCKET_BUF_BYTES]);
+        let tx_buf = TcpSocketBuffer::new(vec![0u8; PER_SOCKET_BUF_BYTES]);
+        let mut sock = TcpSocket::new(rx_buf, tx_buf);
+        sock.set_nagle_enabled(false);
+        sock.set_ack_delay(None);
+        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+        let listen_ip = match t_sa.ip() {
+            IpAddr::V4(v4) => IpAddress::Ipv4(v4.into()),
+            IpAddr::V6(v6) => IpAddress::Ipv6(Ipv6Address::from_bytes(&v6.octets())),
+        };
+        let _ = sock.listen((listen_ip, t_sa.port()));
+        let handle = self.sockets.add(sock);
+        let fid = self.next_flow_id;
+        self.next_flow_id += 1;
+        self.flow_index.insert((c_sa, t_sa), fid);
+        self.half_open_count += 1;
+        self.tracked_tcp.insert(
+            fid,
+            TrackedTcpFlow {
+                handle,
+                client_addr: c_sa,
+                target_addr: t_sa,
+                announced: false,
+                peer_eof_sent: false,
+                rx_paused: false,
+                pending_tx: VecDeque::new(),
+                created_ms: now_ms,
+                last_active_ms: now_ms,
+                closing_since_ms: None,
+            },
+        );
     }
 
     /// Queues an inbound L3 packet (IPv4 or IPv6) without immediately polling `smoltcp`.
@@ -343,6 +411,11 @@ impl VirtualTunStack {
             return;
         }
         if let Ok(view) = IpPacketView::parse(l3) {
+            if view.is_fragmented() {
+                // Audit C17: smoltcp has IPv4/IPv6 fragment reassembly disabled, non-initial fragments do
+                // not carry an L4 header, and initial MF=1 fragments carry truncated UDP/DNS payloads.
+                return;
+            }
             match view.version {
                 IpVersion::V4 => {
                     if let Some((src_ip, dst_ip)) = view.ipv4_addrs() {
@@ -352,18 +425,20 @@ impl VirtualTunStack {
                         let is_tun_self_ip = dst_ip == Ipv4Addr::new(198, 18, 0, 1);
                         match view.transport() {
                             Ok(TransportHeaderView::Udp { src_port, dst_port: 53, payload }) => {
-                                self.pending_dns.push_back(TunDnsIntercept {
-                                    client_addr: SocketAddr::new(IpAddr::V4(src_ip), src_port),
-                                    server_addr: SocketAddr::new(IpAddr::V4(dst_ip), 53),
-                                    dns_query_wire: payload.to_vec(),
-                                });
+                                if self.pending_dns.len() < MAX_PENDING_DNS_INTERCEPTS {
+                                    self.pending_dns.push_back(TunDnsIntercept {
+                                        client_addr: SocketAddr::new(IpAddr::V4(src_ip), src_port),
+                                        server_addr: SocketAddr::new(IpAddr::V4(dst_ip), 53),
+                                        dns_query_wire: payload.to_vec(),
+                                    });
+                                }
                                 return;
                             }
                             Ok(TransportHeaderView::Udp { src_port, dst_port, payload }) => {
                                 if is_tun_self_ip || Self::is_local_discovery_udp_port(dst_port) {
                                     return;
                                 }
-                                if self.pending_udp.len() < 1024 {
+                                if self.pending_udp.len() < MAX_PENDING_UDP_INTERCEPTS {
                                     self.pending_udp.push_back(TunUdpIntercept {
                                         client_addr: SocketAddr::new(IpAddr::V4(src_ip), src_port),
                                         target_addr: SocketAddr::new(IpAddr::V4(dst_ip), dst_port),
@@ -404,18 +479,20 @@ impl VirtualTunStack {
                         let is_tun_self_v6 = dst_ip == Ipv6Addr::new(0xfd00, 0x1a71, 0, 0, 0, 0, 0, 1);
                         match view.transport() {
                             Ok(TransportHeaderView::Udp { src_port, dst_port: 53, payload }) => {
-                                self.pending_dns.push_back(TunDnsIntercept {
-                                    client_addr: SocketAddr::new(IpAddr::V6(src_ip), src_port),
-                                    server_addr: SocketAddr::new(IpAddr::V6(dst_ip), 53),
-                                    dns_query_wire: payload.to_vec(),
-                                });
+                                if self.pending_dns.len() < MAX_PENDING_DNS_INTERCEPTS {
+                                    self.pending_dns.push_back(TunDnsIntercept {
+                                        client_addr: SocketAddr::new(IpAddr::V6(src_ip), src_port),
+                                        server_addr: SocketAddr::new(IpAddr::V6(dst_ip), 53),
+                                        dns_query_wire: payload.to_vec(),
+                                    });
+                                }
                                 return;
                             }
                             Ok(TransportHeaderView::Udp { src_port, dst_port, payload }) => {
                                 if is_tun_self_v6 || Self::is_local_discovery_udp_port(dst_port) {
                                     return;
                                 }
-                                if self.pending_udp.len() < 1024 {
+                                if self.pending_udp.len() < MAX_PENDING_UDP_INTERCEPTS {
                                     self.pending_udp.push_back(TunUdpIntercept {
                                         client_addr: SocketAddr::new(IpAddr::V6(src_ip), src_port),
                                         target_addr: SocketAddr::new(IpAddr::V6(dst_ip), dst_port),
@@ -465,6 +542,7 @@ impl VirtualTunStack {
 
             if !flow.announced && (sock.may_send() || sock.may_recv()) {
                 flow.announced = true;
+                self.half_open_count = self.half_open_count.saturating_sub(1);
                 flow.last_active_ms = now_ms;
                 self.tcp_events.push_back(VirtualTcpEvent::Accepted {
                     flow_id: fid,
@@ -540,7 +618,7 @@ impl VirtualTunStack {
 
         let need_second_poll = flushed_pending || !dead_ids.is_empty();
         for fid in dead_ids {
-            if let Some(removed) = self.tracked_tcp.remove(&fid) {
+            if let Some(removed) = self.remove_tracked_tcp_entry(fid) {
                 self.sockets.remove(removed.handle);
                 if !removed.pending_tx.is_empty() {
                     self.tx_drained_events.push_back((fid, removed.pending_tx.len()));
@@ -617,7 +695,7 @@ impl VirtualTunStack {
     }
 
     pub fn abort_virtual_tcp(&mut self, flow_id: u64, now_ms: i64) {
-        if let Some(removed) = self.tracked_tcp.remove(&flow_id) {
+        if let Some(removed) = self.remove_tracked_tcp_entry(flow_id) {
             if !removed.pending_tx.is_empty() {
                 self.tx_drained_events.push_back((flow_id, removed.pending_tx.len()));
             }
@@ -848,10 +926,22 @@ mod tests {
     use super::*;
     use crate::packet::rfc1071_checksum;
 
-    fn build_ipv4_tcp_syn(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, seq: u32) -> Vec<u8> {
-        let mut pkt = vec![0u8; 40];
+    fn build_ipv4_tcp_packet(
+        src: Ipv4Addr,
+        sport: u16,
+        dst: Ipv4Addr,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp_len = 20 + payload.len();
+        let total_len = 20 + tcp_len;
+        let mut pkt = vec![0u8; total_len];
         pkt[0] = 0x45;
-        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF=1 (must not be treated as fragment)
         pkt[8] = 64;
         pkt[9] = 6;
         pkt[12..16].copy_from_slice(&src.octets());
@@ -862,17 +952,24 @@ mod tests {
         pkt[20..22].copy_from_slice(&sport.to_be_bytes());
         pkt[22..24].copy_from_slice(&dport.to_be_bytes());
         pkt[24..28].copy_from_slice(&seq.to_be_bytes());
+        pkt[28..32].copy_from_slice(&ack.to_be_bytes());
         pkt[32] = 0x50;
-        pkt[33] = 0x02;
+        pkt[33] = flags;
         pkt[34..36].copy_from_slice(&64240u16.to_be_bytes());
+        pkt[40..].copy_from_slice(payload);
+
         let mut pseudo = 0u32;
         for pair in src.octets().chunks_exact(2).chain(dst.octets().chunks_exact(2)) {
             pseudo += u16::from_be_bytes([pair[0], pair[1]]) as u32;
         }
-        pseudo += 6 + 20;
+        pseudo += 6 + (tcp_len as u32);
         let tcp_csum = rfc1071_checksum(&pkt[20..], pseudo);
         pkt[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
         pkt
+    }
+
+    fn build_ipv4_tcp_syn(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, seq: u32) -> Vec<u8> {
+        build_ipv4_tcp_packet(src, sport, dst, dport, seq, 0, 0x02, &[])
     }
 
     #[test]
@@ -901,10 +998,122 @@ mod tests {
             stack.queue_l3_packet(&syn, 100);
         }
         stack.poll_stack(100);
+        assert!(stack.active_flow_count() <= MAX_HALF_OPEN_TCP_FLOWS);
         assert!(stack.active_flow_count() <= MAX_TRACKED_TCP_FLOWS);
+        assert_eq!(stack.flow_index.len(), stack.active_flow_count());
         while stack.pop_outbound_l3().is_some() {}
 
         stack.poll_stack(5_000);
         assert_eq!(stack.active_flow_count(), 0);
+        assert_eq!(stack.half_open_flow_count(), 0);
+        assert!(stack.flow_index.is_empty());
+    }
+
+    #[test]
+    fn test_established_tcp_flow_survives_syn_flood_and_tuple_index_stays_consistent() {
+        let mut stack = VirtualTunStack::new(1500);
+        let c_ip = Ipv4Addr::new(198, 18, 0, 9);
+        let c_port = 41234u16;
+        let t_ip = Ipv4Addr::new(149, 154, 167, 51);
+        let t_port = 443u16;
+
+        // 1) Complete 3-way TCP handshake (`SYN` -> `SYN+ACK` -> `ACK`) to establish a real flow.
+        let syn = build_ipv4_tcp_syn(c_ip, c_port, t_ip, t_port, 1000);
+        stack.ingest_l3_packet(&syn, 10);
+        assert_eq!(stack.active_flow_count(), 1);
+        assert_eq!(stack.half_open_flow_count(), 1);
+        let syn_ack = stack.pop_outbound_l3().expect("expected SYN+ACK");
+        let ihl = ((syn_ack[0] & 0x0f) as usize) * 4;
+        let srv_seq = u32::from_be_bytes([
+            syn_ack[ihl + 4],
+            syn_ack[ihl + 5],
+            syn_ack[ihl + 6],
+            syn_ack[ihl + 7],
+        ]);
+
+        let ack = build_ipv4_tcp_packet(c_ip, c_port, t_ip, t_port, 1001, srv_seq.wrapping_add(1), 0x10, &[]);
+        stack.ingest_l3_packet(&ack, 20);
+        let accepted_fid = match stack.pop_tcp_event() {
+            Some(VirtualTcpEvent::Accepted { flow_id, .. }) => flow_id,
+            other => panic!("expected Accepted event, got {other:?}"),
+        };
+        assert_eq!(stack.half_open_flow_count(), 0);
+        assert_eq!(stack.active_flow_count(), 1);
+
+        // 2) Inject a 1000-packet SYN flood (+ duplicate SYN for the active 4-tuple).
+        stack.queue_l3_packet(&syn, 100);
+        for i in 0..1000u16 {
+            let flood_syn = build_ipv4_tcp_syn(c_ip, 20000 + i, t_ip, t_port, 5000 + i as u32);
+            stack.queue_l3_packet(&flood_syn, 100);
+        }
+        stack.poll_stack(100);
+        assert_eq!(stack.half_open_flow_count(), MAX_HALF_OPEN_TCP_FLOWS);
+        assert_eq!(stack.active_flow_count(), 1 + MAX_HALF_OPEN_TCP_FLOWS);
+        assert_eq!(stack.flow_index.len(), stack.active_flow_count());
+        while stack.pop_outbound_l3().is_some() {}
+
+        // 3) Established flow must still carry payload undisturbed!
+        let psh = build_ipv4_tcp_packet(
+            c_ip,
+            c_port,
+            t_ip,
+            t_port,
+            1001,
+            srv_seq.wrapping_add(1),
+            0x18,
+            b"hello",
+        );
+        stack.ingest_l3_packet(&psh, 200);
+        match stack.pop_tcp_event() {
+            Some(VirtualTcpEvent::InboundData { flow_id, payload }) => {
+                assert_eq!(flow_id, accepted_fid);
+                assert_eq!(payload, b"hello");
+            }
+            other => panic!("expected InboundData on surviving established flow, got {other:?}"),
+        }
+
+        // 4) Reap flood half-open SYNs; the established flow remains alive until explicitly aborted.
+        stack.poll_stack(6_000);
+        assert_eq!(stack.half_open_flow_count(), 0);
+        assert_eq!(stack.active_flow_count(), 1);
+        assert_eq!(stack.flow_index.len(), 1);
+
+        stack.abort_virtual_tcp(accepted_fid, 6_010);
+        assert_eq!(stack.active_flow_count(), 0);
+        assert!(stack.flow_index.is_empty());
+    }
+
+    #[test]
+    fn test_pending_dns_cap_and_ipv4_fragment_dropped() {
+        let mut stack = VirtualTunStack::new(1500);
+        let c_ip = Ipv4Addr::new(198, 18, 0, 9);
+        let d_ip = Ipv4Addr::new(8, 8, 8, 8);
+
+        // 1) Non-initial IPv4 fragment whose payload bytes at offset 20 mimic UDP dst_port = 53:
+        //    must be dropped cleanly and NEVER queued into `pending_dns`.
+        let mut fake_dns_frag = build_ipv4_udp_packet(c_ip, 53000, d_ip, 53, b"spoof-dns-body");
+        fake_dns_frag[6..8].copy_from_slice(&0x0001u16.to_be_bytes()); // frag_offset = 1 (8 bytes)
+        fake_dns_frag[10..12].copy_from_slice(&[0, 0]);
+        let csum = rfc1071_checksum(&fake_dns_frag[..20], 0);
+        fake_dns_frag[10..12].copy_from_slice(&csum.to_be_bytes());
+        stack.ingest_l3_packet(&fake_dns_frag, 10);
+        assert_eq!(stack.pending_dns_len(), 0);
+        assert!(stack.pop_dns_intercept().is_none());
+
+        // 2) Initial IPv4 fragment (MF=1, offset=0) is also dropped cleanly.
+        let mut mf_frag = build_ipv4_udp_packet(c_ip, 53001, d_ip, 53, b"truncated-dns");
+        mf_frag[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        mf_frag[10..12].copy_from_slice(&[0, 0]);
+        let mf_csum = rfc1071_checksum(&mf_frag[..20], 0);
+        mf_frag[10..12].copy_from_slice(&mf_csum.to_be_bytes());
+        stack.ingest_l3_packet(&mf_frag, 15);
+        assert_eq!(stack.pending_dns_len(), 0);
+
+        // 3) `pending_dns` queue is bounded at `MAX_PENDING_DNS_INTERCEPTS` (1024).
+        for i in 0..1300u16 {
+            let dns_pkt = build_ipv4_udp_packet(c_ip, 40000 + i, d_ip, 53, b"\x12\x34\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+            stack.queue_l3_packet(&dns_pkt, 20);
+        }
+        assert_eq!(stack.pending_dns_len(), MAX_PENDING_DNS_INTERCEPTS);
     }
 }

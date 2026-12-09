@@ -1,24 +1,23 @@
-//! Production Windows System Service (SCM) + Restricted SDDL Named Pipe + `WinVerifyTrust` + `Wintun`.
+//! Production Windows System Service (SCM) + Restricted SDDL Named Pipe + `WinVerifyTrust`.
 //! - Registers with Windows Service Control Manager via `StartServiceCtrlDispatcherW` / `RegisterServiceCtrlHandlerExW`
-//! - Exposes `\\.\pipe\HajimiServicePipe` with SDDL DACL (`SY` + `BA` full, authenticated local users `GRGW`, `PIPE_REJECT_REMOTE_CLIENTS`)
+//! - Exposes `\\.\pipe\HajimiServicePipe` with hardened SDDL DACL (`SY` + `BA` full, authenticated local users `0x0012019b`
+//!   without `FILE_CREATE_PIPE_INSTANCE`, `FILE_FLAG_FIRST_PIPE_INSTANCE` on initial pipe, `PIPE_REJECT_REMOTE_CLIENTS`)
 //! - Inspects client PID via `GetNamedPipeClientProcessId` -> `OpenProcess` + `QueryFullProcessImageNameW`
-//! - Enforces path quarantine + Microsoft Authenticode `WinVerifyTrust` (`WINTRUST_ACTION_GENERIC_VERIFY_V2`)
-//! - Loads `wintun.dll` ring-buffer session via `WintunActiveSession` + WinINET proxy broadcast + Registry autostart
+//! - Enforces Program Files allowlist + optional compile-time Authenticode `WinVerifyTrust` (`WINTRUST_ACTION_GENERIC_VERIFY_V2`)
 
-use crate::journal::NetworkRollbackJournal;
-use crate::platform::wintun_loader::WintunActiveSession;
+use crate::journal::{ensure_not_symlink_or_reparse, NetworkRollbackJournal};
 use crate::platform::{create_platform_controller, dispatch_request, PlatformPrivilegeController, TunActivationResult};
+use crate::validate::validate_interface_name;
 use hajimi_ipc::{
-    default_ipc_endpoint, encode_ipc_frame, verify_trusted_client_binary_path, DaemonRequest,
-    DaemonResponse, DaemonStatusPayload, MAX_IPC_FRAME_BYTES,
+    default_ipc_endpoint, encode_ipc_frame, is_trusted_windows_install_path,
+    windows_trusted_install_roots, DaemonRequest, DaemonResponse, DaemonStatusPayload,
+    MAX_IPC_FRAME_BYTES,
 };
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
-const INTERNET_OPTION_REFRESH: u32 = 37;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
@@ -34,6 +33,7 @@ const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005;
 const NO_ERROR: u32 = 0;
 
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
 const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
 const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
 const PIPE_WAIT: u32 = 0x0000_0000;
@@ -41,6 +41,13 @@ const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
 const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const SDDL_REVISION_1: u32 = 1;
+
+/// Hardened Named Pipe DACL (D1):
+/// - `SY` (LocalSystem) & `BA` (Built-in Administrators): `GA` (Generic All)
+/// - `AU` (Authenticated Users): `0x0012019b` = `SYNCHRONIZE | READ_CONTROL | FILE_WRITE_ATTRIBUTES |
+///   FILE_READ_ATTRIBUTES | FILE_WRITE_EA | FILE_READ_EA | FILE_WRITE_DATA | FILE_READ_DATA`
+///   (explicitly omits `0x0004 = FILE_CREATE_PIPE_INSTANCE` so unprivileged processes cannot squat pipe instances).
+const PIPE_SDDL_DACL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;AU)";
 
 #[repr(C)]
 struct Guid {
@@ -98,16 +105,6 @@ struct SecurityAttributes {
     n_length: u32,
     lp_security_descriptor: *mut c_void,
     b_inherit_handle: i32,
-}
-
-#[link(name = "wininet")]
-extern "system" {
-    fn InternetSetOptionW(
-        h_internet: *mut c_void,
-        dw_option: u32,
-        lp_buffer: *const c_void,
-        dw_buffer_length: u32,
-    ) -> i32;
 }
 
 #[link(name = "wintrust")]
@@ -199,9 +196,6 @@ fn query_win32_process_image_path(pid: u32) -> Result<PathBuf, String> {
 }
 
 fn verify_authenticode_signature(exe_path: &Path) -> Result<(), String> {
-    if std::env::var("HAJIMI_ALLOW_UNSIGNED_DEV").as_deref() == Ok("1") {
-        return Ok(());
-    }
     unsafe {
         // WINTRUST_ACTION_GENERIC_VERIFY_V2 = {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
         let action_guid = Guid {
@@ -228,7 +222,7 @@ fn verify_authenticode_signature(exe_path: &Path) -> Result<(), String> {
             dw_state_action: 1,       // WTD_STATEACTION_VERIFY
             h_wvt_state_data: std::ptr::null_mut(),
             pwsz_url_reference: std::ptr::null_mut(),
-            dw_prov_flags: 0x0000_0010, // WTD_CACHE_ONLY_URL_RETRIEVAL
+            dw_prov_flags: 0x0000_0010, // WTD_REVOCATION_CHECK_NONE
             dw_ui_context: 0,
             p_signature_settings: std::ptr::null_mut(),
         };
@@ -249,20 +243,14 @@ fn verify_authenticode_signature(exe_path: &Path) -> Result<(), String> {
 }
 
 pub struct WindowsScmServiceController {
-    proxy_enabled: bool,
     tun_interface: Option<String>,
-    wintun_session: Option<WintunActiveSession>,
-    autostart_enabled: bool,
     journal: NetworkRollbackJournal,
 }
 
 impl WindowsScmServiceController {
     pub fn new() -> Self {
         Self {
-            proxy_enabled: false,
             tun_interface: None,
-            wintun_session: None,
-            autostart_enabled: false,
             journal: NetworkRollbackJournal::load(),
         }
     }
@@ -274,175 +262,90 @@ impl PlatformPrivilegeController for WindowsScmServiceController {
     }
 
     fn privilege_mechanism(&self) -> &'static str {
-        "Windows SCM Service + SDDL Named Pipe + WinVerifyTrust + Wintun Ring Adapter"
+        "Windows SCM Service + Hardened SDDL Named Pipe + ProgramFiles Allowlist + WinVerifyTrust"
     }
 
     fn verify_ipc_peer(&self, peer_pid: u32, _peer_uid: Option<u32>) -> Result<(), String> {
+        #[cfg(debug_assertions)]
+        if std::env::var("HAJIMI_ALLOW_UNSIGNED_DEV").as_deref() == Ok("1") {
+            return Ok(());
+        }
+
         let exe_path = query_win32_process_image_path(peer_pid)?;
-        verify_trusted_client_binary_path(&exe_path).map_err(|e| e.to_string())?;
-        if std::env::var("HAJIMI_STRICT_AUTHENTICODE").as_deref() == Ok("1") {
+        ensure_not_symlink_or_reparse(&exe_path)
+            .map_err(|e| format!("rejected client executable {}: {e}", exe_path.display()))?;
+        if let Some(parent) = exe_path.parent() {
+            ensure_not_symlink_or_reparse(parent)
+                .map_err(|e| format!("rejected client parent directory {}: {e}", parent.display()))?;
+        }
+
+        let Some(exe_str) = exe_path.to_str() else {
+            return Err(format!("non-UTF-8 client executable path: {}", exe_path.display()));
+        };
+        let mut roots = windows_trusted_install_roots();
+        // Also allow daemon's own install directory when `hajimi-daemon.exe` itself resides under Program Files.
+        if let Ok(self_exe) = std::env::current_exe() {
+            if let Some(self_str) = self_exe.to_str() {
+                if is_trusted_windows_install_path(self_str, &roots) {
+                    if let Some(dir_str) = self_exe.parent().and_then(|p| p.to_str()) {
+                        roots.push(dir_str.to_string());
+                    }
+                }
+            }
+        }
+        if !is_trusted_windows_install_path(exe_str, &roots) {
+            return Err(format!(
+                "Fail-closed path guard rejected untrusted client executable path: {}",
+                exe_path.display()
+            ));
+        }
+
+        if option_env!("HAJIMI_REQUIRE_AUTHENTICODE") == Some("1") {
             verify_authenticode_signature(&exe_path)?;
-        }
-        Ok(())
-    }
-
-    fn set_system_proxy(
-        &mut self,
-        enabled: bool,
-        http_host: &str,
-        http_port: u16,
-        _socks_port: u16,
-        bypass: &[String],
-    ) -> Result<(), String> {
-        let reg_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        self.journal.dirty = enabled;
-        let _ = self.journal.save();
-
-        if enabled {
-            let proxy_server = format!("{http_host}:{http_port}");
-            let override_list = if bypass.is_empty() {
-                "localhost;127.*;10.*;192.168.*;<local>".to_string()
-            } else {
-                format!("{};<local>", bypass.join(";"))
-            };
-            let _ = Command::new("reg.exe")
-                .args(["add", reg_key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"])
-                .status();
-            let _ = Command::new("reg.exe")
-                .args(["add", reg_key, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &proxy_server, "/f"])
-                .status();
-            let _ = Command::new("reg.exe")
-                .args(["add", reg_key, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", &override_list, "/f"])
-                .status();
-        } else {
-            let _ = Command::new("reg.exe")
-                .args(["add", reg_key, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"])
-                .status();
-        }
-
-        unsafe {
-            InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null(), 0);
-            InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null(), 0);
-        }
-
-        self.proxy_enabled = enabled;
-        if !enabled {
-            let _ = self.journal.mark_clean();
         }
         Ok(())
     }
 
     fn activate_tun(
         &mut self,
-        interface_name: &str,
-        mtu: u16,
+        _interface_name: &str,
+        _mtu: u16,
         _ipv4_cidr: &str,
-        dns_hijack_ip: &str,
+        _dns_hijack_ip: &str,
         _strict_route: bool,
     ) -> Result<TunActivationResult, String> {
-        let ifname = if interface_name.is_empty() { "HajimiTun" } else { interface_name };
-        let session = WintunActiveSession::create_and_start(ifname)?;
-        self.journal.dirty = true;
-        let _ = self.journal.save();
-
-        let _ = Command::new("netsh.exe")
-            .args([
-                "interface", "ip", "set", "address",
-                &format!("name={ifname}"), "source=static",
-                "addr=198.18.0.1", "mask=255.254.0.0", "gateway=none",
-            ])
-            .status();
-        let _ = Command::new("netsh.exe")
-            .args([
-                "interface", "ipv4", "set", "subinterface",
-                ifname, &format!("mtu={mtu}"), "store=active",
-            ])
-            .status();
-        let _ = Command::new("netsh.exe")
-            .args([
-                "interface", "ip", "set", "dns",
-                &format!("name={ifname}"), "static", dns_hijack_ip, "validate=no",
-            ])
-            .status();
-        let _ = Command::new("netsh.exe")
-            .args(["interface", "ipv4", "set", "interface", ifname, "metric=1", "store=active"])
-            .status();
-        for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
-            let _ = Command::new("netsh.exe")
-                .args([
-                    "interface", "ipv4", "add", "route",
-                    prefix, ifname, "198.18.0.1", "metric=1", "store=active",
-                ])
-                .status();
-        }
-        let _ = Command::new("netsh.exe")
-            .args([
-                "interface", "ipv6", "set", "address",
-                &format!("interface={ifname}"), "address=fd00:1a71::1/126", "store=active",
-            ])
-            .status();
-        let _ = Command::new("netsh.exe")
-            .args(["interface", "ipv6", "set", "interface", ifname, "metric=1", "store=active"])
-            .status();
-        let _ = Command::new("netsh.exe")
-            .args([
-                "interface", "ipv6", "set", "dnsservers",
-                &format!("name={ifname}"), "source=static",
-                "address=fd00:1a71::2", "register=none", "validate=no",
-            ])
-            .status();
-        for prefix6 in ["::/1", "8000::/1"] {
-            let _ = Command::new("netsh.exe")
-                .args([
-                    "interface", "ipv6", "add", "route",
-                    prefix6, ifname, "fd00:1a71::1", "metric=1", "store=active",
-                ])
-                .status();
-        }
-        self.wintun_session = Some(session);
-        self.tun_interface = Some(ifname.to_string());
-        Ok(TunActivationResult {
-            interface_name: ifname.to_string(),
-            unix_scm_fd: None,
-        })
+        // D5: Windows Wintun L3 ring packet pump lives in `hajimi-core-api`; activating split routes
+        // inside `hajimi-daemon` without a ring consumer blackholes host traffic.
+        Err(
+            "refused: Windows TUN data plane runs in-process via validated Wintun session; daemon-side route-only activation is disabled"
+                .to_string(),
+        )
     }
 
     fn deactivate_tun(&mut self) -> Result<(), String> {
-        self.wintun_session = None;
-        if let Some(ifname) = self.tun_interface.take() {
-            for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
-                let _ = Command::new("netsh.exe")
-                    .args(["interface", "ipv4", "delete", "route", prefix, &ifname, "store=active"])
-                    .status();
-            }
-            for prefix6 in ["::/1", "8000::/1"] {
-                let _ = Command::new("netsh.exe")
-                    .args(["interface", "ipv6", "delete", "route", prefix6, &ifname, "store=active"])
-                    .status();
+        if let Some(ifname) = self
+            .tun_interface
+            .take()
+            .or_else(|| self.journal.mutated_interface.take())
+        {
+            if !ifname.is_empty() && validate_interface_name(&ifname).is_ok() {
+                for prefix in ["0.0.0.0/1", "128.0.0.0/1"] {
+                    let _ = Command::new("netsh.exe")
+                        .args(["interface", "ipv4", "delete", "route", prefix, &ifname, "store=active"])
+                        .status();
+                }
+                for prefix6 in ["::/1", "8000::/1"] {
+                    let _ = Command::new("netsh.exe")
+                        .args(["interface", "ipv6", "delete", "route", prefix6, &ifname, "store=active"])
+                        .status();
+                }
             }
         }
-        Ok(())
-    }
-
-    fn set_autostart(&mut self, enabled: bool, app_executable: &str) -> Result<(), String> {
-        let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        if enabled {
-            let cmd_val = format!("\"{app_executable}\" --minimized");
-            Command::new("reg.exe")
-                .args(["add", run_key, "/v", "HajimiDesktop", "/t", "REG_SZ", "/d", &cmd_val, "/f"])
-                .status()
-                .map_err(|e| e.to_string())?;
-        } else {
-            let _ = Command::new("reg.exe")
-                .args(["delete", run_key, "/v", "HajimiDesktop", "/f"])
-                .status();
-        }
-        self.autostart_enabled = enabled;
+        let _ = self.journal.mark_clean();
         Ok(())
     }
 
     fn emergency_restore(&mut self) -> Result<(), String> {
-        let _ = self.set_system_proxy(false, "127.0.0.1", 7890, 7891, &[]);
         let _ = self.deactivate_tun();
         let _ = self.journal.mark_clean();
         Ok(())
@@ -452,10 +355,10 @@ impl PlatformPrivilegeController for WindowsScmServiceController {
         DaemonStatusPayload {
             platform: "windows".to_string(),
             privilege_mechanism: self.privilege_mechanism().to_string(),
-            system_proxy_enabled: self.proxy_enabled,
+            system_proxy_enabled: false,
             tun_active: self.tun_interface.is_some(),
             tun_interface: self.tun_interface.clone(),
-            autostart_enabled: self.autostart_enabled,
+            autostart_enabled: false,
             peer_verified: true,
         }
     }
@@ -492,8 +395,7 @@ pub fn run_named_pipe_ipc_loop() -> Result<(), String> {
     }
 
     let pipe_name = wide_nul(default_ipc_endpoint());
-    // SDDL: SYSTEM & Built-in Admins = Generic All; Authenticated local users = Generic Read/Write
-    let sddl = wide_nul("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    let sddl = wide_nul(PIPE_SDDL_DACL);
     let mut p_sd: *mut c_void = std::ptr::null_mut();
     let mut sd_size: u32 = 0;
     unsafe {
@@ -514,11 +416,17 @@ pub fn run_named_pipe_ipc_loop() -> Result<(), String> {
         b_inherit_handle: 0,
     };
 
+    let mut first_instance = true;
     while !SERVICE_STOPPING.load(Ordering::Acquire) {
         unsafe {
+            let open_mode = if first_instance {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                PIPE_ACCESS_DUPLEX
+            };
             let h_pipe = CreateNamedPipeW(
                 pipe_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
@@ -530,6 +438,7 @@ pub fn run_named_pipe_ipc_loop() -> Result<(), String> {
                 let _ = LocalFree(p_sd);
                 return Err(format!("CreateNamedPipeW failed ({})", GetLastError()));
             }
+            first_instance = false;
 
             let connected = ConnectNamedPipe(h_pipe, std::ptr::null_mut()) != 0
                 || GetLastError() == ERROR_PIPE_CONNECTED;

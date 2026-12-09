@@ -17,6 +17,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../ui/assets/images/tray_icon.png");
+const APP_WINDOW_TITLE: &str = concat!("Hajimi Desktop v", env!("CARGO_PKG_VERSION"));
+
+fn install_system_proxy_panic_guard() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::panic::catch_unwind(|| {
+            platform::disable_system_proxy_if_active_best_effort();
+        });
+        prev_hook(info);
+    }));
+}
 
 fn load_window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(WINDOW_ICON_PNG).ok()?.into_rgba8();
@@ -29,6 +40,8 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    install_system_proxy_panic_guard();
+
     let args: Vec<String> = env::args().collect();
     let auto_enable_tun = args.iter().any(|a| a == "--enable-tun");
     let force_enable_core_log = args.iter().any(|a| a == "--enable-core-log");
@@ -86,7 +99,7 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false)
         .with_inner_size([930.0_f32, 592.0_f32])
         .with_min_inner_size([735.0_f32, 480.0_f32])
-        .with_title("Hajimi Desktop v0.9.4");
+        .with_title(APP_WINDOW_TITLE);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -206,5 +219,14 @@ FINAL, Omega
         assert!(!cache.core_log_enabled);
         assert!(cache.logs.is_empty());
         assert_eq!(cache.total_kernel_logs, 0);
+    }
+
+    #[test]
+    fn test_window_title_tracks_cargo_pkg_version() {
+        assert!(!env!("CARGO_PKG_VERSION").is_empty());
+        assert_eq!(
+            super::APP_WINDOW_TITLE,
+            format!("Hajimi Desktop v{}", env!("CARGO_PKG_VERSION"))
+        );
     }
 }

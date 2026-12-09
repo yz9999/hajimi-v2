@@ -1,46 +1,41 @@
-Hajimi source and third-party components
-========================================
+Hajimi Desktop — Third-Party Notices
+=====================================
 
-This project adapts files from the user-provided local Lurge checkout. That
-checkout did not contain a top-level license grant; confirm the right to
-redistribute derivative source and binaries before publication.
+Hajimi Desktop is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-The proxy engines in Sources/HajimiProtocolsCXX are compiled C++ implementations.
-The following C libraries are statically linked; none is launched as a separate
-proxy process. Dependencies are built locally, not installed globally.
+This product is written in Rust and statically links third-party crates from
+crates.io. Each crate is distributed under its own license (predominantly
+MIT, Apache-2.0, BSD-3-Clause, ISC, Zlib, or Unicode-3.0). The authoritative,
+complete list with full license texts can be generated from the lockfiles:
 
-- OpenSSL (local verification: 3.6.2; requires >=3.5) — Apache License 2.0
-  https://github.com/openssl/openssl
-- ngtcp2 v1.18.0 — MIT License
-  https://github.com/ngtcp2/ngtcp2
-- nghttp3 v1.12.0 — MIT License
-  https://github.com/ngtcp2/nghttp3
-- libssh2 — BSD-3-Clause License
-  Pinned commit 2e1717456b8dd4c980e8e48d6dbfec524c2e62d1
-  https://github.com/libssh2/libssh2
+    cargo install cargo-about
+    cargo about generate --manifest-path core/Cargo.toml about.hbs > THIRD_PARTY_LICENSES.html
 
-Exact QUIC/SSH source archive hashes and revisions are locked in
-scripts/build_cpp_quic.sh and scripts/build_cpp_ssh.sh. OpenSSL is supplied by
-HAJIMI_OPENSSL_ROOT; use the notices/licenses from that exact build when
-distributing. Full dependency licenses are available in .build/Vendor sources.
+Principal dependencies
+----------------------
+Async runtime & networking
+  tokio, bytes, socket2, smoltcp, quinn, h2, http, arc-swap, parking_lot
+TLS & cryptography
+  rustls, tokio-rustls, rustls-pki-types, webpki-roots (Mozilla CA bundle, MPL-2.0 data),
+  ring (ISC / OpenSSL-style / MIT), RustCrypto crates (aes, aes-gcm, ctr, chacha20,
+  chacha20poly1305, sha1, sha2, sha3, md-5, blake2, hmac, hkdf, argon2, subtle, zeroize),
+  blake3, curve25519-dalek, x25519-dalek, ed25519-dalek, fips203
+Compression & encoding
+  brotli, flate2 (miniz_oxide backend), base64, hex, serde, serde_json, uuid, rand
+Desktop GUI
+  eframe / egui / glow (MIT OR Apache-2.0), image
 
-Protocol specifications/reference sources used during the C++ migration:
+Bundled binaries & data
+-----------------------
+wintun.dll (Windows only)
+  Wintun 0.14.1, Copyright (C) WireGuard LLC. Distributed unmodified under the
+  "Prebuilt Binaries License" — https://www.wintun.net/ (see wintun LICENSE.txt).
+  Official SHA-256 (amd64): e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce
 
-- sing-anytls v0.0.11 — GNU General Public License v3.0
-  https://github.com/anytls/sing-anytls
-- Hysteria core/extras v2.10.0 — MIT License
-  https://github.com/apernet/hysteria
-- quic-go (historical reference; NOT linked) — MIT License
-  https://github.com/quic-go/quic-go
-- golang.org/x/crypto (historical reference; NOT linked) — BSD-3-Clause License
-  https://cs.opensource.google/go/x/crypto
-- google/uuid (historical reference; NOT linked) — BSD-3-Clause License
-  https://github.com/google/uuid
-- Argon2 reference implementation (historical reference; NOT linked) — CC0 / Apache-2.0
-  https://github.com/P-H-C/phc-winner-argon2
+GeoIP / rule data (core/crates/hajimi-routing/assets)
+  Derived from community datasets (Loyalsoldier/geoip, v2fly domain-list-community,
+  ACL4SSR). Refer to the respective upstream projects for their licenses
+  (CC-BY-SA-4.0 / MIT / GPL-3.0 as applicable) before redistribution.
 
-The historical reference revisions remain recorded in Native/LurgeQUIC/go.mod.
-Those Go archives and the old Swift/Go codecs are not the active native protocol
-path. Language rewrites do not automatically remove derivative-source licensing
-obligations; review reference-code usage and corresponding-source requirements
-before redistributing, especially GPLv3 AnyTLS references.
+Theme pack (ui/assets/themes)
+  Migrated from the original yz9999/hajimi macOS client.

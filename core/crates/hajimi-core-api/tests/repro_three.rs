@@ -66,8 +66,8 @@ fn test_sudoku_entropy_snell_v1_to_v6_and_wireguard_ipv4_blackhole_roaming() {
     });
 
     // 2. Quirky Sudoku-Entropy Server: 2-record KIP ServerHello + non-standard padMarker (0x37) + mid-record 0x2f padPool!
-    let server_pub_hex = "a96320b7d6f2fd575ddd4803316e38ca95c0be55b06e4a4123e43240cd4e6e4a";
-    let client_split_key = "e71dc96228fd0db8edbcf5a34a3627566edc567ded4a2a5a10ca93e5260a580335e04bd31a8cd881f864960f3c8f147d430e3468531d0191530ac60c6f2feb08";
+    let server_pub_hex = "d4b4f5784868c3020403246717ec169ff79e26608ea126a1ab69ee77d1b16712";
+    let client_split_key = "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000";
 
     let su_quirky_sa: SocketAddr = rt.block_on(async {
         let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -442,7 +442,7 @@ fn test_sudoku_entropy_snell_v1_to_v6_and_wireguard_ipv4_blackhole_roaming() {
         tokio::spawn(async move {
             while let Ok((mut s, _)) = lis.accept().await {
                 tokio::spawn(async move {
-                    let psk = "SnellPSK-Hajimi-2026-TestKey";
+                    let psk = "ExampleSnellPskPlaceholder00";
                     let mut rx = Vec::new();
                     let mut dec_opt: Option<SnellDecoder> = None;
                     let mut tmp = [0u8; 4096];
@@ -519,7 +519,7 @@ socks-port = 0
 
 [Proxy]
 Sudoku-Entropy-QuirkyV051 = sudoku, 127.0.0.1, {}, key={client_split_key}, aead-method=aes-128-gcm, table-type=up_ascii_down_entropy, custom-table=xvxvppvv, padding-min=2, padding-max=7, enable-pure-downlink=false, http-mask=true, http-mask-mode=legacy, udp-relay=true
-Snell-v4-To-RustV6Shaped = snell, 127.0.0.1, {}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true
+Snell-v4-To-RustV6Shaped = snell, 127.0.0.1, {}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true
 WireGuard-Node = wireguard, 127.0.0.1, {}, section-name=WG4
 WireGuard-Node-IPv6 = wireguard, {}, {}, section-name=WG6
 
@@ -560,7 +560,7 @@ mtu = 1420
     };
     let mihomo_bin = format!("{ref_dir}/mihomo");
     let sudoku_bin = format!("{ref_dir}/sudoku");
-    if !std::path::Path::new(&mihomo_bin).exists() {
+    if !std::path::Path::new(&mihomo_bin).exists() || !std::path::Path::new(&sudoku_bin).exists() {
         return;
     }
 
@@ -573,7 +573,10 @@ mtu = 1420
     let p_m_sn6_un = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let p_s_auto = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
-    let mdir = format!("/tmp/repro_mihomo_v6_{p_m_su_leg}");
+    let mdir = std::env::temp_dir()
+        .join(format!("repro_mihomo_v6_{p_m_su_leg}"))
+        .to_string_lossy()
+        .into_owned();
     let _ = std::fs::create_dir_all(&mdir);
     let mcfg = format!(
         r#"allow-lan: true
@@ -612,35 +615,35 @@ listeners:
     type: snell
     port: {p_m_sn1}
     listen: 127.0.0.1
-    psk: "SnellPSK-Hajimi-2026-TestKey"
+    psk: "ExampleSnellPskPlaceholder00"
     version: 1
     udp: false
   - name: sn-v3
     type: snell
     port: {p_m_sn3}
     listen: 127.0.0.1
-    psk: "SnellPSK-Hajimi-2026-TestKey"
+    psk: "ExampleSnellPskPlaceholder00"
     version: 3
     udp: false
   - name: sn-v4
     type: snell
     port: {p_m_sn4}
     listen: 127.0.0.1
-    psk: "SnellPSK-Hajimi-2026-TestKey"
+    psk: "ExampleSnellPskPlaceholder00"
     version: 4
     udp: false
   - name: sn-v6-shaped
     type: snell
     port: {p_m_sn6}
     listen: 127.0.0.1
-    psk: "SnellPSK-Hajimi-2026-TestKey"
+    psk: "ExampleSnellPskPlaceholder00"
     version: 6
     udp: true
   - name: sn-v6-unshaped
     type: snell
     port: {p_m_sn6_un}
     listen: 127.0.0.1
-    psk: "SnellPSK-Hajimi-2026-TestKey"
+    psk: "ExampleSnellPskPlaceholder00"
     version: 6
     mode: unshaped
     udp: false
@@ -700,11 +703,11 @@ Sudoku-Entropy-Mihomo = sudoku, 127.0.0.1, {p_m_su_leg}, key={client_split_key},
 Sudoku-Entropy-Auto = sudoku, 127.0.0.1, {p_m_su_auto}, key={client_split_key}, aead-method=aes-128-gcm, table-type=up_ascii_down_entropy, custom-table=xvxvppvv, padding-min=2, padding-max=7, enable-pure-downlink=false, http-mask=true, http-mask-mode=legacy, udp-relay=true
 Sudoku-Entropy-Official = sudoku, 127.0.0.1, {p_s_auto}, key={client_split_key}, aead-method=aes-128-gcm, table-type=up_ascii_down_entropy, custom-table=xvxvppvv, padding-min=2, padding-max=7, enable-pure-downlink=false, http-mask=true, http-mask-mode=legacy, udp-relay=true
 Sudoku-Entropy-QuirkyV051 = sudoku, 127.0.0.1, {}, key={client_split_key}, aead-method=aes-128-gcm, table-type=up_ascii_down_entropy, custom-table=xvxvppvv, padding-min=2, padding-max=7, enable-pure-downlink=false, http-mask=true, http-mask-mode=legacy, udp-relay=true
-Snell-v4-To-V1 = snell, 127.0.0.1, {p_m_sn1}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true
-Snell-v4-To-V3 = snell, 127.0.0.1, {p_m_sn3}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true
-Snell-v4-To-V4 = snell, 127.0.0.1, {p_m_sn4}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true
-Snell-v4-To-V6Shaped = snell, 127.0.0.1, {p_m_sn6}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true
-Snell-v4-To-V6Unshaped = snell, 127.0.0.1, {p_m_sn6_un}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true
+Snell-v4-To-V1 = snell, 127.0.0.1, {p_m_sn1}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true
+Snell-v4-To-V3 = snell, 127.0.0.1, {p_m_sn3}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true
+Snell-v4-To-V4 = snell, 127.0.0.1, {p_m_sn4}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true
+Snell-v4-To-V6Shaped = snell, 127.0.0.1, {p_m_sn6}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true
+Snell-v4-To-V6Unshaped = snell, 127.0.0.1, {p_m_sn6_un}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true
 WireGuard-Node = wireguard, 127.0.0.1, {}, section-name=WG4
 WireGuard-Node-IPv6 = wireguard, {live_host_str}, {}, section-name=WG6
 

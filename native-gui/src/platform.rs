@@ -5,11 +5,14 @@
 
 use hajimi_core::RuntimeEngine;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::{env, fs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::{env, fs, io};
 
-#[cfg(all(windows, feature = "embed-win-bundle"))]
-const ACTUAL_DAEMON_EXE: &[u8] = include_bytes!(env!("HAJIMI_WIN_DAEMON_EXE"));
+// NOTE (P0-3): the `embed-win-bundle` feature used to `include_bytes!` the daemon executable and
+// extract it into the user-writable `%LOCALAPPDATA%\Hajimi` directory. Nothing ever executed that
+// copy and a user-writable privileged binary is a hijack vector, so the embedding was removed. The
+// feature flag is kept (and still validated in build.rs) so existing build scripts keep working.
 
 #[cfg(windows)]
 const EMBEDDED_WINTUN_DLL: &[u8] = include_bytes!("../../daemon/assets/windows/wintun.dll");
@@ -39,20 +42,98 @@ pub fn is_primary_shortcut_mod(m: &eframe::egui::Modifiers) -> bool {
     }
 }
 
+/// Per-user data directory (`%LOCALAPPDATA%\Hajimi`, `~/Library/Application Support/Hajimi`,
+/// `~/.config/Hajimi`).
+///
+/// Security (audit 4.1): never falls back to the shared, world-writable temp directory. If no
+/// home/appdata variable is available, the directory next to the running executable is used
+/// instead. On Unix the directory is created / tightened to `0700` because it stores node
+/// credentials and subscription tokens.
 pub fn app_data_dir() -> PathBuf {
+    let non_empty_abs = |v: std::ffi::OsString| -> Option<PathBuf> {
+        let p = PathBuf::from(v);
+        if p.as_os_str().is_empty() || !p.is_absolute() {
+            None
+        } else {
+            Some(p)
+        }
+    };
     let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
+        .and_then(non_empty_abs)
         .or_else(|| {
-            if cfg!(target_os = "macos") {
-                env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-            } else {
-                env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
-            }
+            env::var_os("HOME").and_then(non_empty_abs).map(|h| {
+                if cfg!(target_os = "macos") {
+                    h.join("Library/Application Support")
+                } else {
+                    h.join(".config")
+                }
+            })
         })
-        .unwrap_or_else(env::temp_dir);
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("Hajimi");
-    let _ = fs::create_dir_all(&dir);
+    let _ = create_private_dir_all(&dir);
     dir
+}
+
+/// `fs::create_dir_all` + (Unix) restrict the leaf directory to the owner (`0700`).
+pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Atomically replaces `path` with `bytes`.
+///
+/// The data is written to a temporary sibling file (same directory, so the final `rename` never
+/// crosses file systems), flushed to disk and then renamed over the target. On Unix the file is
+/// created with mode `0600` (configs contain node credentials). `std::fs::rename` replaces an
+/// existing destination on all supported platforms (`MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on
+/// Windows). On failure the temporary file is removed and the original target stays untouched.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name"))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let res = (|| -> io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            // `mode()` only applies on creation; a stale tmp file may already exist.
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
 }
 
 #[cfg(windows)]
@@ -83,6 +164,45 @@ struct WinOpenSaveFileNameW {
     flags_ex: u32,
 }
 
+/// RAII guard that initializes a single-threaded COM apartment for the current thread (needed by
+/// the common file dialogs when they run on a worker thread) and balances it on drop. If COM was
+/// already initialized in a different mode (`RPC_E_CHANGED_MODE`, negative HRESULT) nothing is
+/// uninitialized.
+#[cfg(windows)]
+struct ComApartmentGuard(bool);
+
+#[cfg(windows)]
+impl ComApartmentGuard {
+    fn init() -> Self {
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        }
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
+        };
+        Self(hr >= 0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoUninitialize();
+        }
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn pick_local_subscription_file() -> Option<PathBuf> {
     use std::ptr::{null, null_mut};
@@ -92,6 +212,8 @@ pub fn pick_local_subscription_file() -> Option<PathBuf> {
         fn GetOpenFileNameW(lpofn: *mut WinOpenSaveFileNameW) -> i32;
     }
 
+    // Dialogs are now shown from a background thread (keeps the egui UI thread responsive).
+    let _com = ComApartmentGuard::init();
     let filter_str = "订阅与配置文件 (*.yaml;*.yml;*.conf;*.txt;*.json;*.jsonc)\0*.yaml;*.yml;*.conf;*.txt;*.json;*.jsonc\0所有文件 (*.*)\0*.*\0\0";
     let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
     let title_w: Vec<u16> = "选择要导入的本地订阅或配置文件\0".encode_utf16().collect();
@@ -142,6 +264,7 @@ pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
         fn GetSaveFileNameW(lpofn: *mut WinOpenSaveFileNameW) -> i32;
     }
 
+    let _com = ComApartmentGuard::init();
     let filter_str = "日志文件 (*.log;*.txt)\0*.log;*.txt\0所有文件 (*.*)\0*.*\0\0";
     let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
     let title_w: Vec<u16> = "导出 Hajimi 内核日志\0".encode_utf16().collect();
@@ -207,9 +330,12 @@ pub fn pick_local_subscription_file() -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
+    let clean_name: String = default_filename
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '"' | '\n' | '\r' | '\0'))
+        .collect();
     let script = format!(
-        "POSIX path of (choose file name with prompt \"导出 Hajimi 内核日志\" default name \"{}\")",
-        default_filename.replace('"', "")
+        "POSIX path of (choose file name with prompt \"导出 Hajimi 内核日志\" default name \"{clean_name}\")"
     );
     let out = std::process::Command::new("osascript")
         .args(["-e", &script])
@@ -298,47 +424,61 @@ pub fn save_log_file_dialog(default_filename: &str) -> Option<PathBuf> {
     Some(dir.join(default_filename))
 }
 
-pub fn extract_bundled_windows_binaries(data_dir: &Path) {
+/// Releases the embedded (WHQL-signed) `wintun.dll` next to the running executable.
+///
+/// Security (P0-3):
+/// - Nothing is written into the user-writable data directory any more; stale copies of
+///   `wintun.dll` / `hajimi-daemon.exe` left there by older versions are removed (best effort).
+///   The core loader only loads `wintun.dll` from `%ProgramFiles%\Hajimi` or the exe directory
+///   and verifies its SHA-256.
+/// - The "needs refresh" check compares the full file content instead of only the length.
+///
+/// Returns `Err` if the DLL is missing/outdated next to the exe and could not be written (e.g.
+/// the exe lives in a read-only, admin-owned directory). Always `Ok` on non-Windows platforms.
+pub fn extract_bundled_windows_binaries(data_dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let needs_refresh = |p: &Path| -> bool {
-            match fs::metadata(p) {
-                Ok(m) => m.len() != (EMBEDDED_WINTUN_DLL.len() as u64),
-                Err(_) => true,
-            }
-        };
-        let wt_data = data_dir.join("wintun.dll");
-        if needs_refresh(&wt_data) {
-            let _ = fs::write(&wt_data, EMBEDDED_WINTUN_DLL);
-        }
-        if let Ok(exe) = env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let wt_adj = dir.join("wintun.dll");
-                if needs_refresh(&wt_adj) {
-                    let _ = fs::write(&wt_adj, EMBEDDED_WINTUN_DLL);
-                }
+        for stale in ["wintun.dll", "hajimi-daemon.exe"] {
+            let p = data_dir.join(stale);
+            if p.is_file() {
+                let _ = fs::remove_file(&p);
             }
         }
-    }
-    #[cfg(all(windows, feature = "embed-win-bundle"))]
-    {
-        let daemon_dst = data_dir.join("hajimi-daemon.exe");
-        let needs_daemon = fs::metadata(&daemon_dst)
-            .map(|m| m.len() != (ACTUAL_DAEMON_EXE.len() as u64))
-            .unwrap_or(true);
-        if needs_daemon {
-            let _ = fs::write(&daemon_dst, ACTUAL_DAEMON_EXE);
+        let exe = env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| "无法定位当前程序所在目录".to_string())?;
+        let wt_adj = dir.join("wintun.dll");
+        if !file_content_equals(&wt_adj, EMBEDDED_WINTUN_DLL) {
+            write_private_atomic(&wt_adj, EMBEDDED_WINTUN_DLL)
+                .map_err(|e| format!("释放 wintun.dll 到 {} 失败: {e}", wt_adj.display()))?;
         }
+        Ok(())
     }
     #[cfg(not(windows))]
     {
         let _ = data_dir;
+        Ok(())
+    }
+}
+
+/// `true` only if `path` exists and its full content is byte-identical to `expected`.
+#[cfg(any(windows, test))]
+fn file_content_equals(path: &Path, expected: &[u8]) -> bool {
+    match fs::metadata(path) {
+        // Cheap length pre-check before reading the whole file.
+        Ok(m) if m.is_file() && m.len() == expected.len() as u64 => {
+            fs::read(path).map(|b| b.as_slice() == expected).unwrap_or(false)
+        }
+        _ => false,
     }
 }
 
 pub fn try_activate_tun(engine: &Arc<RuntimeEngine>, data_dir: &Path) -> Result<String, String> {
     #[cfg(windows)]
-    extract_bundled_windows_binaries(data_dir);
+    if let Err(e) = extract_bundled_windows_binaries(data_dir) {
+        hajimi_core::klog!(engine, "WARN", "wintun.dll extraction skipped: {e}");
+    }
     engine.start_tun_native(data_dir)
 }
 
@@ -346,39 +486,124 @@ pub fn deactivate_tun(engine: &Arc<RuntimeEngine>) {
     engine.stop_tun_native();
 }
 
-#[cfg(not(windows))]
-fn locate_unix_daemon_binary(data_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("hajimi-daemon"));
+/// Pure path-string allowlist check for privileged daemon binaries on Unix (P0-3).
+/// Rejects relative paths, `.`/`..` traversal, NUL bytes, and any user-writable location
+/// (such as `~/.config/Hajimi`, `~/Library/Application Support/Hajimi`, `~/Downloads`, `/tmp`).
+#[cfg(any(not(windows), test))]
+fn is_safe_unix_daemon_path_str(p: &str, is_macos: bool) -> bool {
+    if !p.starts_with('/') || p.contains('\0') {
+        return false;
+    }
+    if p.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    const FIXED_ALLOWED: &[&str] = &[
+        "/usr/bin/hajimi-daemon",
+        "/usr/local/bin/hajimi-daemon",
+        "/usr/lib/hajimi-desktop/hajimi-daemon",
+        "/usr/lib/hajimi/hajimi-daemon",
+    ];
+    if FIXED_ALLOWED.contains(&p) {
+        return true;
+    }
+    if is_macos {
+        let mac_norm = p.strip_prefix("/System/Volumes/Data").unwrap_or(p);
+        if mac_norm == "/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper" {
+            return true;
+        }
+        // Allow `<Bundle>.app/Contents/MacOS/hajimi-daemon` ONLY directly under `/Applications/`.
+        if let Some(rest) = mac_norm.strip_prefix("/Applications/") {
+            if let Some((bundle, tail)) = rest.split_once('/') {
+                if bundle.len() > ".app".len()
+                    && bundle.ends_with(".app")
+                    && tail == "Contents/MacOS/hajimi-daemon"
+                {
+                    return true;
+                }
+            }
         }
     }
-    candidates.push(data_dir.join("hajimi-daemon"));
-    candidates.push(PathBuf::from("/usr/bin/hajimi-daemon"));
-    candidates.push(PathBuf::from("/usr/local/bin/hajimi-daemon"));
-    candidates.push(PathBuf::from("/usr/lib/hajimi-desktop/hajimi-daemon"));
-    #[cfg(target_os = "macos")]
-    candidates.push(PathBuf::from("/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper"));
-
-    candidates.into_iter().find(|p| p.is_file())
+    false
 }
 
 #[cfg(not(windows))]
-pub fn install_and_start_unix_service_blocking(data_dir: &Path) -> Result<(), String> {
-    let Some(daemon_bin) = locate_unix_daemon_binary(data_dir) else {
-        return Err("未找到同目录或系统路径下的 hajimi-daemon 守护程序".to_string());
+fn is_safe_unix_daemon_binary(path: &Path) -> Option<PathBuf> {
+    let raw_s = path.to_str()?;
+    if !is_safe_unix_daemon_path_str(raw_s, cfg!(target_os = "macos")) {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    let canon_s = canon.to_str()?;
+    if !is_safe_unix_daemon_path_str(canon_s, cfg!(target_os = "macos")) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        // Reject group-writable or world-writable binaries (`mode & 0o022 == 0`) and require execute bit.
+        if (mode & 0o022) != 0 || (mode & 0o111) == 0 {
+            return None;
+        }
+    }
+    Some(canon)
+}
+
+#[cfg(not(windows))]
+fn locate_unix_daemon_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = env::current_exe() {
+            let resolved_exe = fs::canonicalize(&exe).unwrap_or(exe);
+            if let Some(dir) = resolved_exe.parent() {
+                candidates.push(dir.join("hajimi-daemon"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("/usr/bin/hajimi-daemon"));
+    candidates.push(PathBuf::from("/usr/local/bin/hajimi-daemon"));
+    candidates.push(PathBuf::from("/usr/lib/hajimi-desktop/hajimi-daemon"));
+    candidates.push(PathBuf::from("/usr/lib/hajimi/hajimi-daemon"));
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from("/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper"));
+
+    candidates
+        .into_iter()
+        .find_map(|p| is_safe_unix_daemon_binary(&p))
+}
+
+#[cfg(not(windows))]
+pub fn install_and_start_unix_service_blocking(_data_dir: &Path) -> Result<(), String> {
+    let Some(daemon_bin) = locate_unix_daemon_binary() else {
+        return Err(
+            "未在受信任系统路径（/usr/bin、/usr/local/bin、/Applications/*.app）中找到安全的 hajimi-daemon 守护程序"
+                .to_string(),
+        );
     };
-    let bin_str = daemon_bin.to_string_lossy().into_owned();
+    let bin_str = daemon_bin
+        .to_str()
+        .ok_or_else(|| "hajimi-daemon 路径包含非 UTF-8 字符".to_string())?
+        .to_owned();
 
     #[cfg(target_os = "macos")]
     {
-        let escaped = bin_str.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "do shell script \"\\\"{escaped}\\\" --install-service\" with administrator privileges"
-        );
+        // Security (P0-3): pass the binary path via `on run argv` and shell-escape with AppleScript's
+        // built-in `quoted form of`, avoiding string interpolation into AppleScript or `/bin/sh`.
         let out = std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "do shell script (quoted form of (item 1 of argv)) & \" --install-service\" with administrator privileges",
+                "-e",
+                "end run",
+                &bin_str,
+            ])
             .output()
             .map_err(|e| format!("调用 macOS 管理员授权弹窗失败: {e}"))?;
         if !out.status.success() {
@@ -412,13 +637,15 @@ pub fn install_and_start_unix_service_blocking(data_dir: &Path) -> Result<(), St
     } else {
         "/run/hajimi/helper.sock"
     };
-    for _ in 0..30 {
+    for _ in 0..50 {
         if Path::new(sock).exists() {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(())
+    Err(format!(
+        "守护服务安装命令已执行，但等待 IPC 套接字 ({sock}) 就绪超时，请检查系统服务状态"
+    ))
 }
 
 pub fn relaunch_self_elevated_for_tun(data_dir: &Path) -> bool {
@@ -459,8 +686,15 @@ pub fn relaunch_self_elevated_for_tun(data_dir: &Path) -> bool {
     }
 }
 
+/// Tracks whether the OS-level system proxy was enabled by THIS running session so an unexpected
+/// panic can restore connectivity best-effort without clobbering user proxy settings that Hajimi
+/// never touched (audit 4.1).
+static SYS_PROXY_ACTIVE_BY_SESSION: AtomicBool = AtomicBool::new(false);
+static SYS_PROXY_SEQ: AtomicU64 = AtomicU64::new(0);
+static SYS_PROXY_APPLY_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(windows)]
-pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
+fn apply_os_system_proxy(enabled: bool, http_port: u16) {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
@@ -508,14 +742,14 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) == 0 {
             let en_name = wide("ProxyEnable");
             let en_val: u32 = if enabled { 1 } else { 0 };
-            let _ = RegSetValueExW(
+            let set_ok = RegSetValueExW(
                 hkey,
                 en_name.as_ptr(),
                 0,
                 REG_DWORD,
                 &en_val as *const u32 as *const u8,
                 4,
-            );
+            ) == 0;
             if enabled {
                 let srv_name = wide("ProxyServer");
                 let srv_val = wide(&format!("127.0.0.1:{http_port}"));
@@ -539,6 +773,9 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
                 );
             }
             let _ = RegCloseKey(hkey);
+            if set_ok {
+                SYS_PROXY_ACTIVE_BY_SESSION.store(enabled, Ordering::SeqCst);
+            }
             let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0);
             let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0);
         }
@@ -546,10 +783,10 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
 }
 
 #[cfg(not(windows))]
-pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
-    let p_str = http_port.to_string();
+fn apply_os_system_proxy(enabled: bool, http_port: u16) {
     #[cfg(target_os = "macos")]
     {
+        let p_str = http_port.to_string();
         let services: Vec<String> = std::process::Command::new("/usr/sbin/networksetup")
             .arg("-listallnetworkservices")
             .output()
@@ -567,6 +804,7 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
             .unwrap_or_else(|| vec!["Wi-Fi".to_string()]);
 
         let state = if enabled { "on" } else { "off" };
+        let mut any_ok = false;
         for svc in &services {
             if enabled {
                 let _ = std::process::Command::new("/usr/sbin/networksetup")
@@ -576,20 +814,36 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
                     .args(["-setsecurewebproxy", svc, "127.0.0.1", &p_str])
                     .status();
             }
-            let _ = std::process::Command::new("/usr/sbin/networksetup")
+            if std::process::Command::new("/usr/sbin/networksetup")
                 .args(["-setwebproxystate", svc, state])
-                .status();
-            let _ = std::process::Command::new("/usr/sbin/networksetup")
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                any_ok = true;
+            }
+            if std::process::Command::new("/usr/sbin/networksetup")
                 .args(["-setsecurewebproxystate", svc, state])
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                any_ok = true;
+            }
+        }
+        if !enabled || any_ok {
+            SYS_PROXY_ACTIVE_BY_SESSION.store(enabled, Ordering::SeqCst);
         }
     }
     #[cfg(target_os = "linux")]
     {
+        let p_str = http_port.to_string();
         if enabled {
-            let _ = std::process::Command::new("gsettings")
+            let mode_ok = std::process::Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "mode", "manual"])
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
             for proto in ["http", "https"] {
                 let schema = format!("org.gnome.system.proxy.{proto}");
                 let _ = std::process::Command::new("gsettings")
@@ -599,16 +853,61 @@ pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
                     .args(["set", &schema, "port", &p_str])
                     .status();
             }
+            if mode_ok {
+                SYS_PROXY_ACTIVE_BY_SESSION.store(true, Ordering::SeqCst);
+            }
         } else {
             let _ = std::process::Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "mode", "none"])
                 .status();
+            SYS_PROXY_ACTIVE_BY_SESSION.store(false, Ordering::SeqCst);
         }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (enabled, http_port);
     }
 }
 
+/// Synchronously applies the OS system proxy setting (serialized against any in-flight background
+/// toggle via sequence number + mutex). Used on clean exit and before UAC relaunch.
+pub fn set_os_system_proxy(enabled: bool, http_port: u16) {
+    let seq = SYS_PROXY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let _guard = SYS_PROXY_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if SYS_PROXY_SEQ.load(Ordering::SeqCst) == seq {
+        apply_os_system_proxy(enabled, http_port);
+    }
+}
+
+/// Non-blocking system proxy toggle for the egui render thread (audit 4.1).
+/// Monotonic sequence numbering guarantees rapid ON/OFF clicks never apply out of order.
+pub fn set_os_system_proxy_async(enabled: bool, http_port: u16) {
+    let seq = SYS_PROXY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("hajimi-sys-proxy".to_string())
+        .spawn(move || {
+            let _guard = SYS_PROXY_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if SYS_PROXY_SEQ.load(Ordering::SeqCst) == seq {
+                apply_os_system_proxy(enabled, http_port);
+            }
+        });
+}
+
+/// Best-effort panic-hook cleanup: cancels any pending async enable and turns off the OS system
+/// proxy if it was enabled by this session, using `try_lock` so a panic can never deadlock.
+pub fn disable_system_proxy_if_active_best_effort() {
+    SYS_PROXY_SEQ.fetch_add(1, Ordering::SeqCst);
+    if SYS_PROXY_ACTIVE_BY_SESSION.swap(false, Ordering::SeqCst) {
+        let _maybe_guard = SYS_PROXY_APPLY_LOCK.try_lock();
+        apply_os_system_proxy(false, 0);
+    }
+}
+
+static AUTOSTART_SEQ: AtomicU64 = AtomicU64::new(0);
+static AUTOSTART_APPLY_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(windows)]
-pub fn set_os_autostart(enabled: bool) {
+fn apply_os_autostart(enabled: bool) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Ok(exe) = env::current_exe() {
@@ -643,43 +942,166 @@ pub fn set_os_autostart(enabled: bool) {
 }
 
 #[cfg(not(windows))]
-pub fn set_os_autostart(enabled: bool) {
+fn apply_os_autostart(enabled: bool) {
     let Ok(exe) = env::current_exe() else { return };
     #[cfg(target_os = "linux")]
     {
-        let cfg_home = env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
-            let h = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            format!("{h}/.config")
-        });
-        let desktop_file = PathBuf::from(cfg_home).join("autostart/hajimi-desktop.desktop");
+        let cfg_home = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            });
+        let Some(cfg_home) = cfg_home else { return };
+        let desktop_file = cfg_home.join("autostart/hajimi-desktop.desktop");
         if enabled {
             if let Some(parent) = desktop_file.parent() {
-                let _ = fs::create_dir_all(parent);
+                let _ = create_private_dir_all(parent);
             }
             let body = format!(
                 "[Desktop Entry]\nType=Application\nName=Hajimi Desktop\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
                 exe.display()
             );
-            let _ = fs::write(&desktop_file, body);
+            let _ = write_private_atomic(&desktop_file, body.as_bytes());
         } else if desktop_file.exists() {
             let _ = fs::remove_file(&desktop_file);
         }
     }
     #[cfg(target_os = "macos")]
     {
-        let home = env::var("HOME").unwrap_or_else(|_| "/Users/Shared".to_string());
-        let plist_path = PathBuf::from(home).join("Library/LaunchAgents/com.yz9999.hajimi.desktop.plist");
+        let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+            return;
+        };
+        let plist_path = home.join("Library/LaunchAgents/com.yz9999.hajimi.desktop.plist");
         if enabled {
             if let Some(parent) = plist_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            let exe_xml = exe
+                .display()
+                .to_string()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
             let plist = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.yz9999.hajimi.desktop</string>\n  <key>ProgramArguments</key><array><string>{}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n",
-                exe.display()
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.yz9999.hajimi.desktop</string>\n  <key>ProgramArguments</key><array><string>{exe_xml}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
             );
-            let _ = fs::write(&plist_path, plist);
+            let _ = write_private_atomic(&plist_path, plist.as_bytes());
         } else if plist_path.exists() {
             let _ = fs::remove_file(&plist_path);
         }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (enabled, exe);
+    }
+}
+
+/// Non-blocking autostart toggle for the egui render thread (offloads `reg.exe` / disk I/O).
+pub fn set_os_autostart_async(enabled: bool) {
+    let seq = AUTOSTART_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = std::thread::Builder::new()
+        .name("hajimi-autostart".to_string())
+        .spawn(move || {
+            let _guard = AUTOSTART_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if AUTOSTART_SEQ.load(Ordering::SeqCst) == seq {
+                apply_os_autostart(enabled);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_private_atomic_and_content_equality() {
+        let dir = env::temp_dir().join(format!("hajimi_plat_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        create_private_dir_all(&dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let d_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(d_mode, 0o700);
+        }
+
+        let target = dir.join("hajimi.conf");
+        write_private_atomic(&target, b"alpha-1234").unwrap();
+        assert!(file_content_equals(&target, b"alpha-1234"));
+        // Same byte length (10 bytes), different content -> must detect mismatch (P0-3).
+        assert!(!file_content_equals(&target, b"alpha-9999"));
+
+        write_private_atomic(&target, b"beta-updated-config").unwrap();
+        assert!(file_content_equals(&target, b"beta-updated-config"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(f_mode, 0o600);
+        }
+
+        // Ensure no leftover temporary files remain in the directory.
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safe_unix_daemon_path_allowlist() {
+        for ok_linux in [
+            "/usr/bin/hajimi-daemon",
+            "/usr/local/bin/hajimi-daemon",
+            "/usr/lib/hajimi-desktop/hajimi-daemon",
+            "/usr/lib/hajimi/hajimi-daemon",
+        ] {
+            assert!(is_safe_unix_daemon_path_str(ok_linux, false), "should allow {ok_linux}");
+            assert!(is_safe_unix_daemon_path_str(ok_linux, true), "should allow {ok_linux}");
+        }
+
+        assert!(is_safe_unix_daemon_path_str(
+            "/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper",
+            true
+        ));
+        assert!(!is_safe_unix_daemon_path_str(
+            "/Library/PrivilegedHelperTools/com.yz9999.hajimi.helper",
+            false
+        ));
+        assert!(is_safe_unix_daemon_path_str(
+            "/Applications/Hajimi.app/Contents/MacOS/hajimi-daemon",
+            true
+        ));
+        assert!(is_safe_unix_daemon_path_str(
+            "/System/Volumes/Data/Applications/Hajimi.app/Contents/MacOS/hajimi-daemon",
+            true
+        ));
+
+        for rejected in [
+            "hajimi-daemon",
+            "/tmp/hajimi-daemon",
+            "/home/user/.config/Hajimi/hajimi-daemon",
+            "/Users/user/Library/Application Support/Hajimi/hajimi-daemon",
+            "/Users/user/Downloads/Hajimi.app/Contents/MacOS/hajimi-daemon",
+            "/Applications/Hajimi.app/Contents/MacOS/../hajimi-daemon",
+            "/Applications/Subdir/Hajimi.app/Contents/MacOS/hajimi-daemon",
+            "/usr/bin/../tmp/hajimi-daemon",
+        ] {
+            assert!(!is_safe_unix_daemon_path_str(rejected, false), "must reject {rejected}");
+            assert!(!is_safe_unix_daemon_path_str(rejected, true), "must reject {rejected}");
+        }
+    }
+
+    #[test]
+    fn test_inactive_session_proxy_panic_cleanup_is_noop() {
+        assert!(!SYS_PROXY_ACTIVE_BY_SESSION.load(Ordering::SeqCst));
+        // When session never enabled system proxy, best-effort cleanup must not touch OS settings.
+        disable_system_proxy_if_active_best_effort();
+        assert!(!SYS_PROXY_ACTIVE_BY_SESSION.load(Ordering::SeqCst));
     }
 }

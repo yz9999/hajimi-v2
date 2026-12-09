@@ -78,7 +78,8 @@ impl CoWDnsQueryCache {
             CachedDnsWireEntry {
                 wire_packet: Arc::new(wire_packet),
                 ttl_offsets: Arc::new(ttl_offsets),
-                original_ttl: min_ttl_secs.max(1),
+                // C9: callers outside this crate may pass raw TTLs; clamp to [1, 86400].
+                original_ttl: crate::codec::clamp_positive_ttl(min_ttl_secs),
                 inserted_at: Instant::now(),
                 stale_grace: Duration::from_secs(serve_stale_secs),
             },

@@ -7,6 +7,56 @@ pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
 pub const QTYPE_SOA: u16 = 6;
 
+/// Upper bound (1 day) for positive cache TTLs (audit C9).
+pub const MAX_POSITIVE_TTL_SECS: u32 = 86_400;
+
+/// Clamps a positive-answer TTL into `[1, MAX_POSITIVE_TTL_SECS]`.
+#[inline]
+pub fn clamp_positive_ttl(ttl: u32) -> u32 {
+    ttl.clamp(1, MAX_POSITIVE_TTL_SECS)
+}
+
+/// Parses only the header TxID and the first question (`qname` lower-cased without trailing dot, `qtype`).
+/// Returns `None` if the message has no (parsable) question.
+pub fn parse_dns_question(wire: &[u8]) -> Option<(u16, String, u16)> {
+    if wire.len() < 12 {
+        return None;
+    }
+    let tx_id = u16::from_be_bytes([wire[0], wire[1]]);
+    let qdcount = u16::from_be_bytes([wire[4], wire[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let (name, next_pos) = read_dns_name(wire, 12).ok()?;
+    if next_pos + 4 > wire.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([wire[next_pos], wire[next_pos + 1]]);
+    Some((tx_id, name.trim_end_matches('.').to_ascii_lowercase(), qtype))
+}
+
+/// Audit C8: verifies that `resp` is a DNS *response* (QR=1) to `query`: same TxID and, if the query
+/// carries a question, the same (case-insensitive) QNAME and QTYPE in the response question section.
+pub fn response_matches_query(query: &[u8], resp: &[u8]) -> bool {
+    if resp.len() < 12 || query.len() < 12 {
+        return false;
+    }
+    if resp[0..2] != query[0..2] {
+        return false;
+    }
+    if resp[2] & 0x80 == 0 {
+        // QR bit not set: this is a query, not a response.
+        return false;
+    }
+    match parse_dns_question(query) {
+        None => parse_dns_question(resp).is_none(),
+        Some((_, q_name, q_type)) => match parse_dns_question(resp) {
+            Some((_, r_name, r_type)) => r_type == q_type && r_name.eq_ignore_ascii_case(&q_name),
+            None => false,
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedDnsMessage {
     pub tx_id: u16,
@@ -185,6 +235,9 @@ pub fn parse_dns_response(wire: &[u8]) -> Result<ParsedDnsMessage, String> {
     if min_ttl == u32::MAX {
         min_ttl = 60;
     }
+    // C9: clamp positive TTL into [1, MAX_POSITIVE_TTL_SECS] so a hostile/buggy upstream cannot pin
+    // a (possibly poisoned) record in the cache for years.
+    min_ttl = clamp_positive_ttl(min_ttl);
 
     Ok(ParsedDnsMessage {
         tx_id,
@@ -252,4 +305,44 @@ fn read_dns_name(wire: &[u8], mut pos: usize) -> Result<(String, usize), String>
     }
 
     Ok((labels.join("."), end_pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_response_question_validation() {
+        let q = build_dns_query(0x1234, "Example.COM.", QTYPE_A).unwrap();
+        let lower_q = build_dns_query(0x1234, "example.com", QTYPE_A).unwrap();
+        let good = build_fake_ip_a_reply(&lower_q, Ipv4Addr::new(1, 2, 3, 4), 60).unwrap();
+        assert!(response_matches_query(&q, &good));
+
+        // A query echoed back (QR=0) is not a valid response.
+        assert!(!response_matches_query(&q, &q));
+
+        // Wrong TxID.
+        let mut bad_id = good.clone();
+        bad_id[1] ^= 0xff;
+        assert!(!response_matches_query(&q, &bad_id));
+
+        // Different qname (poisoning attempt for another name).
+        let other_q = build_dns_query(0x1234, "evil.com", QTYPE_A).unwrap();
+        let other = build_fake_ip_a_reply(&other_q, Ipv4Addr::new(6, 6, 6, 6), 60).unwrap();
+        assert!(!response_matches_query(&q, &other));
+
+        // Different qtype.
+        let aaaa_q = build_dns_query(0x1234, "example.com", QTYPE_AAAA).unwrap();
+        let aaaa = build_fake_ip_a_reply(&aaaa_q, Ipv4Addr::UNSPECIFIED, 60).unwrap();
+        assert!(!response_matches_query(&q, &aaaa));
+    }
+
+    #[test]
+    fn test_positive_ttl_is_clamped() {
+        let q = build_dns_query(7, "example.com", QTYPE_A).unwrap();
+        let huge = build_fake_ip_a_reply(&q, Ipv4Addr::new(1, 2, 3, 4), u32::MAX - 1).unwrap();
+        assert_eq!(parse_dns_response(&huge).unwrap().min_ttl, MAX_POSITIVE_TTL_SECS);
+        let zero = build_fake_ip_a_reply(&q, Ipv4Addr::new(1, 2, 3, 4), 0).unwrap();
+        assert_eq!(parse_dns_response(&zero).unwrap().min_ttl, 1);
+    }
 }

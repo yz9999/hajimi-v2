@@ -11,6 +11,8 @@ pub enum PacketError {
     MalformedIpv4Header(usize),
     #[error("RFC 8200 IPv6 extension header chain exceeded depth limit ({0})")]
     ExtensionChainTooDeep(usize),
+    #[error("IP packet is fragmented and lacks a complete L4 datagram")]
+    FragmentedPacket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,7 @@ pub struct IpPacketView<'a> {
     pub l4_protocol: L4Protocol,
     pub l4_offset: usize,
     pub payload_len: usize,
+    ipv6_frag_off_m: u16,
 }
 
 const MAX_IPV6_EXT_HEADERS: usize = 8;
@@ -104,6 +107,7 @@ impl<'a> IpPacketView<'a> {
             l4_protocol: L4Protocol::from(raw[9]),
             l4_offset: ihl,
             payload_len: effective_len - ihl,
+            ipv6_frag_off_m: 0,
         })
     }
 
@@ -118,6 +122,7 @@ impl<'a> IpPacketView<'a> {
         let mut next_header = raw[6];
         let mut offset = 40usize;
         let mut hops = 0usize;
+        let mut ipv6_frag_off_m = 0u16;
 
         loop {
             match next_header {
@@ -141,6 +146,7 @@ impl<'a> IpPacketView<'a> {
                     if offset + 8 > effective_len {
                         return Err(PacketError::Truncated { expected: offset + 8, actual: effective_len });
                     }
+                    ipv6_frag_off_m |= u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) & 0xfff9;
                     next_header = raw[offset];
                     offset += 8;
                 }
@@ -169,6 +175,7 @@ impl<'a> IpPacketView<'a> {
             l4_protocol: L4Protocol::from(next_header),
             l4_offset: offset,
             payload_len: effective_len - offset,
+            ipv6_frag_off_m,
         })
     }
 
@@ -193,7 +200,46 @@ impl<'a> IpPacketView<'a> {
         Some((Ipv6Addr::from(s), Ipv6Addr::from(d)))
     }
 
+    /// Audit C17: returns `true` when this is an IPv4 non-initial fragment (`frag_offset != 0`, mask `0x1fff`).
+    /// Non-initial fragments carry raw continuation bytes at `l4_offset`, NOT an L4 TCP/UDP/ICMP header.
+    #[inline]
+    pub fn is_ipv4_non_initial_fragment(&self) -> bool {
+        if self.version != IpVersion::V4 || self.raw.len() < 8 {
+            return false;
+        }
+        let flags_frag = u16::from_be_bytes([self.raw[6], self.raw[7]]);
+        (flags_frag & 0x1fff) != 0
+    }
+
+    /// Audit C17: returns `true` when this is a fragmented IPv4 packet (`MF` `0x2000` set or non-zero
+    /// fragment offset `0x1fff`). The `DF` flag (`0x4000`) is NOT treated as fragmentation.
+    #[inline]
+    pub fn is_ipv4_fragment(&self) -> bool {
+        if self.version != IpVersion::V4 || self.raw.len() < 8 {
+            return false;
+        }
+        let flags_frag = u16::from_be_bytes([self.raw[6], self.raw[7]]);
+        (flags_frag & 0x3fff) != 0
+    }
+
+    /// Returns `true` for any IPv4 or IPv6 non-initial fragment (`frag_offset != 0`).
+    #[inline]
+    pub fn is_non_initial_fragment(&self) -> bool {
+        self.is_ipv4_non_initial_fragment()
+            || (self.version == IpVersion::V6 && (self.ipv6_frag_off_m & 0xfff8) != 0)
+    }
+
+    /// Returns `true` for any fragmented IPv4 or IPv6 packet (`MF`/`M` set or `frag_offset != 0`).
+    /// Note: RFC 8200 atomic IPv6 fragment headers (`offset=0, M=0`) return `false`.
+    #[inline]
+    pub fn is_fragmented(&self) -> bool {
+        self.is_ipv4_fragment() || (self.version == IpVersion::V6 && self.ipv6_frag_off_m != 0)
+    }
+
     pub fn transport(&self) -> Result<TransportHeaderView<'a>, PacketError> {
+        if self.is_non_initial_fragment() {
+            return Err(PacketError::FragmentedPacket);
+        }
         let l4 = &self.raw[self.l4_offset..];
         match self.l4_protocol {
             L4Protocol::Tcp => {
@@ -297,5 +343,45 @@ mod tests {
         assert_eq!(view.version, IpVersion::V6);
         assert_eq!(view.l4_offset, 56);
         assert_eq!(view.l4_protocol, L4Protocol::Udp);
+        assert!(!view.is_fragmented());
+    }
+
+    #[test]
+    fn test_ipv4_df_passes_while_mf_and_nonzero_offset_are_detected() {
+        let base_pkt = vec![
+            0x45, 0x00, 0x00, 0x20, 0x12, 0x34, 0x40, 0x00, // flags_frag = 0x4000 (DF)
+            0x40, 0x11, 0x00, 0x00, 192, 168, 1, 10,
+            198, 18, 0, 2,
+            // Payload/UDP header: 53000 -> 53, len 12
+            0xcf, 0x08, 0x00, 0x35, 0x00, 0x0c, 0x00, 0x00,
+            b'p', b'i', b'n', b'g',
+        ];
+
+        // 1) DF (0x4000) is NOT fragmented and parses L4 cleanly.
+        let df_view = IpPacketView::parse(&base_pkt).unwrap();
+        assert!(!df_view.is_ipv4_non_initial_fragment());
+        assert!(!df_view.is_ipv4_fragment());
+        assert!(!df_view.is_fragmented());
+        assert!(df_view.transport().is_ok());
+
+        // 2) MF (0x2000) with offset 0: initial fragment -> `is_ipv4_fragment()` & `is_fragmented()` are true,
+        //    `is_ipv4_non_initial_fragment()` is false.
+        let mut mf_pkt = base_pkt.clone();
+        mf_pkt[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        let mf_view = IpPacketView::parse(&mf_pkt).unwrap();
+        assert!(!mf_view.is_ipv4_non_initial_fragment());
+        assert!(mf_view.is_ipv4_fragment());
+        assert!(mf_view.is_fragmented());
+
+        // 3) Non-zero fragment offset (0x0001 and 0x2001): non-initial fragment -> must NOT parse bytes 20.. as UDP!
+        for flags_frag in [0x0001u16, 0x2001u16] {
+            let mut frag_pkt = base_pkt.clone();
+            frag_pkt[6..8].copy_from_slice(&flags_frag.to_be_bytes());
+            let frag_view = IpPacketView::parse(&frag_pkt).unwrap();
+            assert!(frag_view.is_ipv4_non_initial_fragment());
+            assert!(frag_view.is_ipv4_fragment());
+            assert!(frag_view.is_fragmented());
+            assert_eq!(frag_view.transport(), Err(PacketError::FragmentedPacket));
+        }
     }
 }

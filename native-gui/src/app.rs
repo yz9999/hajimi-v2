@@ -105,15 +105,17 @@ pub struct HajimiApp {
     rules_dns_st: RulesDnsState,
     monitor_st: MonitorState,
 
+    file_dialog_busy: Arc<AtomicBool>,
+    picked_import_file_result: Arc<Mutex<Option<(Option<PathBuf>, bool)>>>,
     banner_msg: Arc<Mutex<Option<String>>>,
 }
 
 fn load_system_cjk_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\msyh.ttc",
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
@@ -144,9 +146,9 @@ impl HajimiApp {
         let data_dir = platform::app_data_dir();
         let conf_path = data_dir.join("hajimi.conf");
         if !conf_path.exists() {
-            let _ = fs::write(&conf_path, DEFAULT_CONF_TEXT);
+            let _ = platform::write_private_atomic(&conf_path, DEFAULT_CONF_TEXT.as_bytes());
         }
-        platform::extract_bundled_windows_binaries(&data_dir);
+        let _ = platform::extract_bundled_windows_binaries(&data_dir);
 
         let ui_settings_path = data_dir.join("ui_settings.json");
         let saved_ui_settings: DesktopSettingsFile = fs::read_to_string(&ui_settings_path)
@@ -241,6 +243,8 @@ impl HajimiApp {
             profiles_st,
             rules_dns_st,
             monitor_st,
+            file_dialog_busy: Arc::new(AtomicBool::new(false)),
+            picked_import_file_result: Arc::new(Mutex::new(None)),
             banner_msg: Arc::new(Mutex::new(init_banner)),
         };
 
@@ -306,8 +310,13 @@ impl HajimiApp {
 
     fn save_subscription_store(&self) {
         let path = self.data_dir.join("subscriptions.json");
-        if let Ok(json_s) = serde_json::to_string_pretty(&self.profiles_st.sub_store) {
-            let _ = fs::write(path, json_s);
+        match serde_json::to_string_pretty(&self.profiles_st.sub_store) {
+            Ok(json_s) => {
+                if let Err(e) = platform::write_private_atomic(&path, json_s.as_bytes()) {
+                    self.set_banner(format!("保存订阅列表失败 ({}): {e}", path.display()));
+                }
+            }
+            Err(e) => self.set_banner(format!("序列化订阅列表失败: {e}")),
         }
     }
 
@@ -357,7 +366,7 @@ impl HajimiApp {
 
     fn refresh_saved_profiles(&mut self) {
         let dir = self.data_dir.join("profiles");
-        let _ = fs::create_dir_all(&dir);
+        let _ = platform::create_private_dir_all(&dir);
         let mut list = Vec::new();
         if let Ok(rd) = fs::read_dir(&dir) {
             for entry in rd.flatten() {
@@ -437,12 +446,16 @@ impl HajimiApp {
             if let Some(pos) = txt.find("[Rule]") {
                 let insert_at = pos + "[Rule]".len();
                 txt.insert_str(insert_at, &format!("\n{rule_line}"));
-                let _ = fs::write(&self.conf_path, &txt);
+                if let Err(e) = platform::write_private_atomic(&self.conf_path, txt.as_bytes()) {
+                    self.set_banner(format!("规则已加载，但写入配置文件失败: {e}"));
+                }
                 return;
             } else if let Some(pos) = txt.find("\nrules:") {
                 let insert_at = pos + "\nrules:".len();
                 txt.insert_str(insert_at, &format!("\n  - {rule_line}"));
-                let _ = fs::write(&self.conf_path, &txt);
+                if let Err(e) = platform::write_private_atomic(&self.conf_path, txt.as_bytes()) {
+                    self.set_banner(format!("规则已加载，但写入配置文件失败: {e}"));
+                }
                 return;
             }
         }
@@ -462,13 +475,17 @@ impl HajimiApp {
             .import_any_local_profile(&raw, self.profiles_st.local_import_apply_rules)
         {
             Ok((p_cnt, r_cnt, fmt_label)) => {
+                let mut write_warn: Option<String> = None;
                 if save_to_library {
                     let dir = self.data_dir.join("profiles");
-                    let _ = fs::create_dir_all(&dir);
-                    if let Some(fname) = src_path.file_name() {
+                    if let Err(e) = platform::create_private_dir_all(&dir) {
+                        write_warn = Some(format!("创建配置库目录失败: {e}"));
+                    } else if let Some(fname) = src_path.file_name() {
                         let dst = dir.join(fname);
                         if dst != src_path {
-                            let _ = fs::write(&dst, &raw);
+                            if let Err(e) = platform::write_private_atomic(&dst, raw.as_bytes()) {
+                                write_warn = Some(format!("保存配置存档失败: {e}"));
+                            }
                         }
                     }
                     self.refresh_saved_profiles();
@@ -476,9 +493,11 @@ impl HajimiApp {
                 if self.profiles_st.local_import_apply_rules
                     && (fmt_label.contains("YAML") || fmt_label.contains(".conf"))
                 {
-                    let _ = fs::write(&self.conf_path, &raw);
-                } else {
-                    self.persist_active_profile_to_disk();
+                    if let Err(e) = platform::write_private_atomic(&self.conf_path, raw.as_bytes()) {
+                        write_warn = Some(format!("写入主配置失败: {e}"));
+                    }
+                } else if let Err(e) = self.try_persist_active_profile_to_disk() {
+                    write_warn = Some(e);
                 }
                 self.sync_rules_from_engine();
                 self.sync_dns_from_engine();
@@ -489,12 +508,15 @@ impl HajimiApp {
                     .unwrap_or_else(|| src_path.display().to_string());
                 self.profiles_st.sub_store.active_filename = Some(fname.clone());
                 self.profiles_st.sub_url_input.clear();
-                self.save_subscription_store();
-                let ok_msg = format!(
+                let mut ok_msg = format!(
                     "✓ 已加载 [{fname}] · {fmt_label}（{p_cnt} 个节点 / {r_cnt} 条规则）"
                 );
+                if let Some(w) = write_warn {
+                    ok_msg.push_str(&format!("（注意：{w}）"));
+                }
                 self.profiles_st.sub_feedback = Some((true, ok_msg.clone()));
                 self.set_banner(ok_msg);
+                self.save_subscription_store();
             }
             Err(e) => self.set_banner(format!("解析本地文件失败: {e}")),
         }
@@ -557,6 +579,13 @@ impl HajimiApp {
     }
 
     fn handle_windows_uac_relaunch(&mut self, ctx: &egui::Context) {
+        // Clear OS system proxy before stopping ports so neither UAC cancellation nor the new
+        // TUN-mode instance can leave an orphaned 127.0.0.1 proxy entry (audit 4.1).
+        if self.sys_proxy_enabled {
+            let (hp, _) = self.current_ports();
+            platform::set_os_system_proxy(false, hp);
+            self.sys_proxy_enabled = false;
+        }
         // Release proxy ports BEFORE spawning the elevated instance so it binds 7890/7891 with zero conflict!
         self.engine.stop();
         if platform::relaunch_self_elevated_for_tun(&self.data_dir) {
@@ -572,7 +601,10 @@ impl HajimiApp {
             core_log_enabled: self.core_log_enabled,
         };
         if let Ok(raw) = serde_json::to_string_pretty(&st) {
-            let _ = fs::write(self.data_dir.join("ui_settings.json"), raw);
+            let path = self.data_dir.join("ui_settings.json");
+            if let Err(e) = platform::write_private_atomic(&path, raw.as_bytes()) {
+                self.set_banner(format!("保存界面设置失败 ({}): {e}", path.display()));
+            }
         }
     }
 
@@ -583,18 +615,27 @@ impl HajimiApp {
             self.monitor_st.log_only_errors = false;
             self.monitor_st.log_filter.clear();
         }
-        self.save_desktop_settings();
         self.cache.refresh_now(&self.engine);
         self.set_banner(if enabled {
             "已开启内核日志实时记录"
         } else {
             "已关闭内核日志（彻底静默 · 零性能损耗）"
         });
+        self.save_desktop_settings();
+    }
+
+    fn try_persist_active_profile_to_disk(&self) -> Result<(), String> {
+        let json_text = self
+            .engine
+            .export_profile_json_pretty()
+            .map_err(|e| format!("导出当前配置失败: {e}"))?;
+        platform::write_private_atomic(&self.conf_path, json_text.as_bytes())
+            .map_err(|e| format!("保存当前配置失败 ({}): {e}", self.conf_path.display()))
     }
 
     fn persist_active_profile_to_disk(&mut self) {
-        if let Ok(json_text) = self.engine.export_profile_json_pretty() {
-            let _ = fs::write(&self.conf_path, &json_text);
+        if let Err(e) = self.try_persist_active_profile_to_disk() {
+            self.set_banner(e);
         }
     }
 
@@ -665,13 +706,13 @@ impl HajimiApp {
             Ok(saved_name) => {
                 self.proxies_st.show_node_modal = false;
                 self.proxies_st.modal_err = None;
-                self.persist_active_profile_to_disk();
                 self.cache.refresh_now(&self.engine);
                 self.set_banner(if original_name.is_some() {
                     format!("已更新节点配置 [{saved_name}]")
                 } else {
                     format!("已添加节点 [{saved_name}]")
                 });
+                self.persist_active_profile_to_disk();
             }
             Err(err) => {
                 self.proxies_st.modal_err = Some(err);
@@ -721,7 +762,6 @@ impl HajimiApp {
                 self.proxies_st.show_group_modal = false;
                 self.proxies_st.group_modal_err = None;
                 self.proxies_st.active_group = saved_name.clone();
-                self.persist_active_profile_to_disk();
                 self.sync_rules_from_engine();
                 self.cache.refresh_now(&self.engine);
                 self.set_banner(if original_name.is_some() {
@@ -729,6 +769,7 @@ impl HajimiApp {
                 } else {
                     format!("已新增并应用策略组 [{saved_name}]")
                 });
+                self.persist_active_profile_to_disk();
             }
             Err(err) => {
                 self.proxies_st.group_modal_err = Some(err);
@@ -739,7 +780,6 @@ impl HajimiApp {
     fn handle_delete_group(&mut self, group_name: &str) {
         match self.engine.delete_policy_group(group_name) {
             Ok(msg) => {
-                self.persist_active_profile_to_disk();
                 self.sync_rules_from_engine();
                 self.cache.refresh_now(&self.engine);
                 if let Some(first_g) = self.cache.groups.first() {
@@ -748,6 +788,7 @@ impl HajimiApp {
                     }
                 }
                 self.set_banner(msg);
+                self.persist_active_profile_to_disk();
             }
             Err(err) => {
                 self.set_banner(format!("删除策略组失败: {err}"));
@@ -767,9 +808,9 @@ impl HajimiApp {
         if let Err(e) = self.engine.upsert_policy_group(Some(group_name), spec) {
             self.set_banner(format!("移除策略组成员失败: {e}"));
         } else {
-            self.persist_active_profile_to_disk();
             self.cache.refresh_now(&self.engine);
             self.set_banner(format!("已从策略组 [{group_name}] 移除 [{member}]"));
+            self.persist_active_profile_to_disk();
         }
     }
 
@@ -781,9 +822,9 @@ impl HajimiApp {
                 self.proxies_st.share_links_input.clear();
                 self.proxies_st.share_modal_err = None;
                 self.proxies_st.show_share_modal = false;
-                self.persist_active_profile_to_disk();
                 self.cache.refresh_now(&self.engine);
                 self.set_banner(format!("成功通过分享链接导入 {cnt} 个节点（{preview}）"));
+                self.persist_active_profile_to_disk();
             }
             Err(err) => {
                 self.proxies_st.share_modal_err = Some(err);
@@ -791,18 +832,52 @@ impl HajimiApp {
         }
     }
 
-    fn handle_export_logs(&mut self, log_text: &str) {
+    fn spawn_pick_import_file_dialog(&mut self, ctx: &egui::Context, fallback_to_profiles: bool) {
+        if self.file_dialog_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let busy = self.file_dialog_busy.clone();
+        let slot = self.picked_import_file_result.clone();
+        let ctx_c = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("hajimi-file-picker".to_string())
+            .spawn(move || {
+                let picked = platform::pick_local_subscription_file();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some((picked, fallback_to_profiles));
+                }
+                busy.store(false, Ordering::SeqCst);
+                ctx_c.request_repaint();
+            });
+    }
+
+    fn handle_export_logs(&mut self, ctx: &egui::Context, log_text: String) {
+        if self.file_dialog_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let default_name = format!("hajimi-logs-{ts}.log");
-        if let Some(dst) = platform::save_log_file_dialog(&default_name) {
-            match fs::write(&dst, log_text) {
-                Ok(()) => self.set_banner(format!("日志已导出至: {}", dst.display())),
-                Err(e) => self.set_banner(format!("保存日志文件失败: {e}")),
-            }
-        }
+        let busy = self.file_dialog_busy.clone();
+        let banner = self.banner_msg.clone();
+        let ctx_c = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("hajimi-log-export".to_string())
+            .spawn(move || {
+                if let Some(dst) = platform::save_log_file_dialog(&default_name) {
+                    let msg = match fs::write(&dst, log_text) {
+                        Ok(()) => format!("日志已导出至: {}", dst.display()),
+                        Err(e) => format!("保存日志文件失败: {e}"),
+                    };
+                    if let Ok(mut b) = banner.lock() {
+                        *b = Some(msg);
+                    }
+                }
+                busy.store(false, Ordering::SeqCst);
+                ctx_c.request_repaint();
+            });
     }
 
     fn render_command_palette_modal(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -1078,6 +1153,21 @@ impl eframe::App for HajimiApp {
             self.spawn_tun_activation(ctx);
         }
 
+        let picked_import = self
+            .picked_import_file_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((picked_opt, fallback_to_profiles)) = picked_import {
+            if let Some(picked) = picked_opt {
+                self.profiles_st.local_file_path_input = picked.display().to_string();
+                self.import_local_file(&picked, true);
+            } else if fallback_to_profiles {
+                self.page = NavPage::Profiles;
+                self.cache.mark_dirty();
+            }
+        }
+
         if let Ok(mut slot) = self.tun_async_result.lock() {
             if let Some(res) = slot.take() {
                 match res {
@@ -1128,9 +1218,17 @@ impl eframe::App for HajimiApp {
                     });
 
                     let profiles_dir = self.data_dir.join("profiles");
-                    let _ = fs::create_dir_all(&profiles_dir);
-                    let saved_path = profiles_dir.join(&target_filename);
-                    let _ = fs::write(&saved_path, &res.raw_content);
+                    let mut disk_err: Option<String> = None;
+                    if let Err(e) = platform::create_private_dir_all(&profiles_dir) {
+                        disk_err = Some(format!("创建配置目录失败: {e}"));
+                    } else {
+                        let saved_path = profiles_dir.join(&target_filename);
+                        if let Err(e) =
+                            platform::write_private_atomic(&saved_path, res.raw_content.as_bytes())
+                        {
+                            disk_err = Some(format!("保存订阅缓存失败: {e}"));
+                        }
+                    }
 
                     if let Some(existing) = self
                         .profiles_st
@@ -1157,28 +1255,36 @@ impl eframe::App for HajimiApp {
                     if job.apply_to_engine {
                         self.profiles_st.sub_store.active_filename = Some(target_filename.clone());
                         if res.format_label.contains("YAML") || res.format_label.contains(".conf") {
-                            let _ = fs::write(&self.conf_path, &res.raw_content);
-                        } else {
-                            self.persist_active_profile_to_disk();
+                            if let Err(e) = platform::write_private_atomic(
+                                &self.conf_path,
+                                res.raw_content.as_bytes(),
+                            ) {
+                                disk_err = Some(format!("写入主配置失败: {e}"));
+                            }
+                        } else if let Err(e) = self.try_persist_active_profile_to_disk() {
+                            disk_err = Some(e);
                         }
                         self.sync_rules_from_engine();
                         self.sync_dns_from_engine();
                         self.cache.refresh_now(&self.engine);
                     }
 
-                    self.save_subscription_store();
                     self.refresh_saved_profiles();
 
                     let route_note = match res.via_proxy {
                         Some(ref p) => format!("经代理 [{p}]"),
                         None => "直连".to_string(),
                     };
-                    let msg = format!(
+                    let mut msg = format!(
                         "✓ 订阅 [{display_name}] 更新成功 · {} 节点 / {} 规则 ({route_note})",
                         res.proxy_count, res.rule_count
                     );
+                    if let Some(de) = disk_err {
+                        msg.push_str(&format!("（注意：{de}）"));
+                    }
                     self.profiles_st.sub_feedback = Some((true, msg.clone()));
                     self.set_banner(msg);
+                    self.save_subscription_store();
                 }
                 Err(err) => {
                     let fail_msg = format!("✗ 订阅更新失败: {err}");
@@ -1343,6 +1449,7 @@ impl eframe::App for HajimiApp {
                         self.sync_rules_from_engine();
                         self.cache.mark_dirty();
                         self.set_banner(format!("拖拽导入成功 · {fmt}（{pc} 个节点 / {rc} 条规则）"));
+                        self.persist_active_profile_to_disk();
                     }
                 }
             }
@@ -1390,26 +1497,25 @@ impl eframe::App for HajimiApp {
             self.cache.mark_dirty();
         }
 
-        if let Ok(guard) = self.banner_msg.lock() {
-            if let Some(ref msg) = *guard {
-                egui::TopBottomPanel::bottom("hajimi_footer_status")
-                    .frame(
-                        egui::Frame::none()
-                            .fill(p.sidebar)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .inner_margin(Margin::symmetric(18.0_f32, 6.5_f32)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            let dot = ui.allocate_exact_size(Vec2::splat(7.0_f32), Sense::hover()).0;
-                            ui.painter().circle_filled(dot.center(), 3.2_f32, p.accent);
-                            ui.add(
-                                egui::Label::new(RichText::new(msg).size(11.8_f32).color(p.text_secondary))
-                                    .truncate(),
-                            );
-                        });
+        let banner_snapshot = self.banner_msg.lock().ok().and_then(|g| g.clone());
+        if let Some(msg) = banner_snapshot {
+            egui::TopBottomPanel::bottom("hajimi_footer_status")
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.sidebar)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::symmetric(18.0_f32, 6.5_f32)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let dot = ui.allocate_exact_size(Vec2::splat(7.0_f32), Sense::hover()).0;
+                        ui.painter().circle_filled(dot.center(), 3.2_f32, p.accent);
+                        ui.add(
+                            egui::Label::new(RichText::new(&msg).size(11.8_f32).color(p.text_secondary))
+                                .truncate(),
+                        );
                     });
-            }
+                });
         }
 
         egui::CentralPanel::default()
@@ -1438,7 +1544,7 @@ impl eframe::App for HajimiApp {
                         DashboardEvent::SetOutboundMode(m) => self.apply_mode_change(m),
                         DashboardEvent::ToggleSysProxy(v) => {
                             self.sys_proxy_enabled = v;
-                            platform::set_os_system_proxy(v, http_port);
+                            platform::set_os_system_proxy_async(v, http_port);
                             if v {
                                 hajimi_core::klog!(self.engine, "INFO", "System proxy enabled (127.0.0.1:{http_port})");
                             } else {
@@ -1467,7 +1573,7 @@ impl eframe::App for HajimiApp {
                         }
                         DashboardEvent::ToggleAutostart(v) => {
                             self.autostart_enabled = v;
-                            platform::set_os_autostart(v);
+                            platform::set_os_autostart_async(v);
                             self.set_banner(if v { "已启用开机自启" } else { "已关闭开机自启" });
                         }
                         DashboardEvent::SetMorphMode(mode) => self.apply_morph_mode(mode),
@@ -1485,12 +1591,7 @@ impl eframe::App for HajimiApp {
                         }
                         DashboardEvent::Navigate(pg) => self.page = pg,
                         DashboardEvent::BrowseImportFile => {
-                            if let Some(picked) = platform::pick_local_subscription_file() {
-                                self.profiles_st.local_file_path_input = picked.display().to_string();
-                                self.import_local_file(&picked, true);
-                            } else {
-                                self.page = NavPage::Profiles;
-                            }
+                            self.spawn_pick_import_file_dialog(ctx, true);
                         }
                         DashboardEvent::FlushDns => {
                             self.engine.flush_dns();
@@ -1535,9 +1636,9 @@ impl eframe::App for HajimiApp {
                         } => self.handle_save_node_modal(original_name, &snippet),
                         ProxiesEvent::DeleteNode(node) => {
                             if self.engine.delete_outbound_node(&node) {
-                                self.persist_active_profile_to_disk();
                                 self.cache.refresh_now(&self.engine);
                                 self.set_banner(format!("已删除节点 [{node}]"));
+                                self.persist_active_profile_to_disk();
                             }
                         }
                         ProxiesEvent::OpenNewGroupModal => self.handle_open_new_group(),
@@ -1558,10 +1659,7 @@ impl eframe::App for HajimiApp {
                     match ev {
                         ProfilesEvent::None => {}
                         ProfilesEvent::PickLocalFile => {
-                            if let Some(picked) = platform::pick_local_subscription_file() {
-                                self.profiles_st.local_file_path_input = picked.display().to_string();
-                                self.import_local_file(&picked, true);
-                            }
+                            self.spawn_pick_import_file_dialog(ctx, false);
                         }
                         ProfilesEvent::ImportLocalPath(pb) => self.import_local_file(&pb, true),
                         ProfilesEvent::DeleteSavedProfile(pb) => {
@@ -1664,7 +1762,6 @@ impl eframe::App for HajimiApp {
                             }
                         }
                         ProfilesEvent::SaveAutoUpdateSettings => {
-                            self.save_subscription_store();
                             let msg = if self.profiles_st.sub_store.auto_update_enabled {
                                 format!(
                                     "已开启 URL 订阅自动更新（每 {} 小时检测同步）",
@@ -1674,6 +1771,7 @@ impl eframe::App for HajimiApp {
                                 "已关闭 URL 订阅自动更新".to_string()
                             };
                             self.set_banner(msg);
+                            self.save_subscription_store();
                         }
                     }
                 }
@@ -1688,9 +1786,9 @@ impl eframe::App for HajimiApp {
                             if !pat.is_empty() {
                                 match self.engine.add_routing_rule(&kind, &pat, &pol) {
                                     Ok(line) => {
-                                        self.persist_rule_insert_to_conf(&line);
                                         self.sync_rules_from_engine();
                                         self.set_banner(format!("已添加分流规则: {line}"));
+                                        self.persist_rule_insert_to_conf(&line);
                                     }
                                     Err(e) => self.set_banner(format!("插入规则失败: {e}")),
                                 }
@@ -1891,7 +1989,7 @@ impl eframe::App for HajimiApp {
                             self.cache.refresh_now(&self.engine);
                             self.set_banner("已清空内核日志，后续新日志将继续实时记录");
                         }
-                        LogsEvent::ExportLogs(content) => self.handle_export_logs(&content),
+                        LogsEvent::ExportLogs(content) => self.handle_export_logs(ctx, content),
                     }
                 }
                 NavPage::Diagnostics => match render_diagnostics_page(ui, &p, &self.engine, &self.data_dir) {

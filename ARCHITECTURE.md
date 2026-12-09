@@ -1,107 +1,119 @@
-# 哈基米 (Hajimi) 桌面三端跨平台重构架构设计书 (Windows / macOS / Linux — v0.5.0 全功能完整版)
+# 哈基米 (Hajimi Desktop v2) 跨平台架构与安全设计说明书 (`v0.9.4`)
 
-本文档定义了基于原 macOS 原生客户端仓库 [yz9999/hajimi](https://github.com/yz9999/hajimi)（`v0.1.0-Build73`）向 **Windows、macOS、Linux** 桌面三端演进的完整重构架构、20 模块 1:1 迁移映射、**18 种出站协议（TCP + UDP/XUDP）+ 自定义 REALITY/ML-KEM-768 TLS 1.3 的纯 Rust 异步网络核心层**（零第三方代理核心包依赖），以及支持图形化一键提权与三端成品安装包（`.exe` / `.dmg` / `.deb`）的零信任守护体系。
+本文档描述 `hajimi-v2` 的当前真实工程架构（**纯 Rust 19 协议网络核心 + `egui/eframe` 原生 GPU 桌面端 + 跨平台最小权限 TUN 守护服务**），替代早期 `v0.5.0`（Flutter UI / 18 协议）历史设计文档。
 
-## 1. 原工程痛点拆解与三端解耦目标
+---
 
-原仓库 [yz9999/hajimi](https://github.com/yz9999/hajimi) 采用 `Package.swift` 组织 20 个原生模块目标（`Sources/` 共 388 个源码文件、188,616 行代码），融合了 C11、C++17、Objective-C、Objective-C++ 与 Swift 五种语言，虽然在数据平面零拷贝与标准协议栈合规性上具备深厚积累，但存在三类跨平台阻碍：
+## 1. 总体架构与进程模型
 
-* **UI 与状态栏强绑定 AppKit**：`HajimiUIComponents`、`HajimiDiagnosticsUI`、`HajimiApp` 与 `HajimiMacOSObjC` 直接依赖 macOS `NSWindow`、`NSStatusItem` 与 `NetworkExtension` 控制器，无法在 Windows 或 Linux 桌面复用。
+`hajimi-v2` 采用 100% 纯 Rust 技术栈构建，不依赖 `sing-box`、`mihomo`、Go 运行时、Electron 或 WebView，由三个解耦层组成：
 
-* **核心网络运行时耦合 Apple 专属框架**：`HajimiProxyRuntime`、`HajimiCXXProtocolBridge` 与 `HajimiCore` 依赖 Objective-C++ 桥接、`Network.framework`、`Compression.framework` 及 `Security.framework`。
+```mermaid
+flowchart TB
+  subgraph UserSpace["用户态进程 · Hajimi-Desktop (native-gui + hajimi-core-api)"]
+    GUI["egui / eframe OpenGL 原生桌面界面<br/>9 大功能页 · 50 款主题 · 系统代理/自启管理"]
+    API["hajimi-core-api 运行时引擎<br/>多格式配置解析 · 本地回环 REST 控制器 · 内置 WebUI · C-ABI"]
+    DP["hajimi-dataplane<br/>smoltcp 双栈 TUN 协议栈 · L3/L4 零拷贝解析 · SNI/Host 嗅探"]
+    DNS["hajimi-dns<br/>DoH / DoT / DoQ / UDP / TCP · 严格加密防泄漏 · CoW 缓存 · 双栈 Fake-IP"]
+    RT["hajimi-routing<br/>零分配后缀树 · 内置+MMDB GeoIP · 远程 RULE-SET · 进程匹配"]
+    PROTO["hajimi-protocol<br/>19 种出站协议 · REALITY/ML-KEM-768 · XUDP/QUIC · UCB1 智能调度 · 包长整形"]
+    GUI --> API
+    API --> DP
+    API --> DNS
+    API --> RT
+    API --> PROTO
+  end
 
-* **特权管理与虚拟网卡单平台固化**：`HajimiHelper` 与 `HajimiIPC` 仅覆盖 macOS `launchd`、`utun` 与 `networksetup`，缺乏对 Windows 系统服务（SCM + `wintun.dll` + WinINET）与 Linux 系统守护（`systemd` + Polkit + `/dev/net/tun` + 策略路由）的抽象。
+  subgraph PrivSpace["特权守护层 · hajimi-daemon (Unix Root / Windows Service)"]
+    IPC["hajimi-ipc<br/>64 KiB 长度前缀帧 · 安装路径白名单 · Peer 身份核验 · SCM_RIGHTS"]
+    DMN["hajimi-daemon<br/>参数白名单校验 · TUN/utun 创建 · 策略路由 & DNS 接管 · 原子回滚日志"]
+    IPC --> DMN
+  end
 
-重构工程采用严格的 **进程级最小权限隔离 + 三层正交解耦架构**：
-
-1. **UI 控制层 (`ui/` — Dart / [Flutter](https://github.com/flutter/flutter) Desktop)**：始终以普通非特权用户态进程运行，统一承载三端桌面 8 大功能视图（概览波形、18 种协议节点策略、Clash YAML / `.conf` / URI 订阅配置、GEOIP / 远程 `RULE-SET` 分流规则、活跃连接、实时日志、Captive Portal 诊断中心、原仓迁移的 **50 款官方主题全集**）及三端系统托盘（[tray_manager](https://pub.dev/packages/tray_manager) / [window_manager](https://pub.dev/packages/window_manager)），并在首次开启特权功能时自动弹出系统原生图形化提权向导（Windows UAC `RunAs` / macOS `osascript` / Linux `pkexec`）。
-
-2. **代理核心层 (`core/` — 纯 Rust 异步网络库 Cargo Workspace)**：严格不集成 `sing-box`、`mihomo`、`libssh2` 等外部第三方代理核心包，完全基于 `tokio`、`rustls`、`quinn`、`h2`、`smoltcp`、`fips203`、`brotli` 与 RustCrypto 实现全量 18 种出站协议的 TCP 流与 UDP/XUDP 数据报收发，导出 48 字节对齐 C-ABI 接口（`hajimi_core.h`）供 Flutter `dart:ffi` 调用，并运行 `/v1/*` 本地回环控制服务 `ExternalController`（默认 `127.0.0.1:6171`，强制常量时间 `X-Key` 校验与防重绑定/防 CSRF 保护）。
-
-3. **系统权限与守护层 (`daemon/` — 按平台原生适配 + `--install-service` 自注册)**：将需要管理员/root 权限的 **TUN 虚拟网卡创建、系统路由与 DNS 接管、系统代理开关、开机自启** 收敛至最小攻击面的平台原生后台服务，并通过零信任 IPC 通道与非特权层通信。
-
-## 2. 原仓库 20 模块向三层跨平台架构的完整映射
-
-以下矩阵给出了 [yz9999/hajimi](https://github.com/yz9999/hajimi) 原有全部模块（含 `RealityTLS.swift`、`XUDP.swift`、`ClashSubscription.swift`、`CaptivePortalDetector.swift` 等细节模块）在新工程中的完整落位：
-
-| 原仓库模块 ([yz9999/hajimi](https://github.com/yz9999/hajimi)) | 原实现语言与职责 | 重构后目标模块 | 跨平台实现方案与核心特性保留 |
-| ----- | ----- | ----- | ----- |
-| `HajimiDataPlaneC` | C11 零拷贝 IPv4/IPv6（RFC 8200 扩展头）/TCP/UDP 解析与校验和 | `core/crates/hajimi-dataplane` (`packet.rs`) | 纯安全 Rust 零拷贝切片视图 `IpPacketView`，无堆分配遍历扩展头，64 位累加折叠实现 RFC 1071 校验和 |
-| `HajimiFlowCXX` | C++17 有界字节队列、TCP 乱序重叠合并重组、SACK、RTO 与 BDP 估算 | `core/crates/hajimi-dataplane` (`flow.rs`) | O(1) 环形游标队列 `BoundedByteQueue`（消除 `memmove`）、区间合并重组器 `TcpReassembler` 与 `BdpEstimator` |
-| `HajimiNativeCore` | Swift 用户态 TUN 引擎（`NativeTunnel` / `UDPAndICMP`） | `core/crates/hajimi-dataplane` (`tun_stack.rs`) + `hajimi-core-api` (`tun_pump.rs`) | 基于 `smoltcp` `any_ip` 用户态协议栈实现透明 TCP 双向流拼接、UDP 53 端口 Fake-IP DNS 合成、**非 53 端口全锥形 UDP NAT 代理转发**与 ICMPv4 Echo 回复，自适应 macOS 4 字节 `utun` 头与 Linux/Windows 裸 L3 帧 |
-| `HajimiProtocolCXX` + `NativeMux` + `XUDP` | C++17 32B SWAR WS 掩码、UCB1 评分、Swift `Mux.Cool` 与 `XUDP` | `core/crates/hajimi-protocol` (`swar_ws.rs`, `carriers.rs`, `udp_relay.rs`, `ucb1.rs`) | 4×`u64`（32 字节展开）`swar_copy_and_mask`、WebSocket / HTTP/2 / XHTTP / mKCP 流载体、8 字节非零 `GlobalID` `XUDP` 编解码与全协议出站 `AsyncUdpSession` |
-| `HajimiProtocolsCXX` + `RealityTLS` + `TLS13` | C++17 全协议栈 + Swift 自定义 `REALITY` TLS 1.3 / Chrome 指纹 / ML-KEM-768 / RFC 8879 证书压缩 | `core/crates/hajimi-protocol` (`connector.rs`, `reality_tls13.rs`, `ssr.rs`, `anytls.rs`, `snell.rs`, `trusttunnel.rs`, `wireguard.rs`, `ssh_tunnel.rs`, `mieru.rs`, `sudoku.rs`) | 100% 纯 Rust 实现全部 18 种出站协议（TCP + UDP），内置 Chrome 133 GREASE + 偏移量 `39..71` `REALITY` `AES-256-GCM` `SessionId` 注入 + NIST FIPS-203 `X25519MLKEM768` ([RFC 10024](https://www.rfc-editor.org/info/rfc10024/)) + Brotli/Zlib `CompressedCertificate` ([RFC 8879](https://www.rfc-editor.org/info/rfc8879/)) 与 `Zeroize` 密钥擦除 |
-| `HajimiCXXProtocolBridge` + `HajimiProxyRuntime` | Objective-C++ 32 KiB 批量写合并、TLS 安全下限与防环路套接字 | `core/crates/hajimi-protocol` (`batch_writer.rs`, `carriers.rs`) | `OrderedBatchWriter` 32 KiB 合并写入，`tokio-rustls` TLS 1.2/1.3 安全下限，`socket2` `SO_MARK = 0x1a71` 防环路套接字 |
-| `HajimiDNS` | Swift 加密 DNS、CoW 缓存、RFC 2308 负缓存、Serve-Stale、DE-R | `core/crates/hajimi-dns` (`codec.rs`, `resolver.rs`, `wire_analyzer.rs`, `cache.rs`) | 原生 RFC 1035 编解码与异步 `UDP` / `TCP` / `DoT` / `DoH` / `DoQ` ([RFC 9250](https://www.rfc-editor.org/info/rfc9250/)) 解析器，集成 `CoWDnsQueryCache`、[RFC 2308](https://www.rfc-editor.org/info/rfc2308/) SOA 祖先核验、[RFC 9567](https://www.rfc-editor.org/info/rfc9567/) DE-R 环路阻断与 `FakeIpPool` (`198.18.0.0/15`) |
-| `HajimiRoutingCXX` + `HajimiRouting` | C++17 零分配域名后缀树 + Swift 规则匹配 | `core/crates/hajimi-routing` (`suffix_trie.rs`, `geoip.rs`, `process_matcher.rs`, `engine.rs`) | `FlatAsciiSuffixTrie` 零分配后缀树、**内置离线高覆盖率 IPv4/IPv6 `GEOIP` 库 + 纯 Rust MaxMind `.mmdb` 读取器**、`RULE-SET` / `DST-PORT` 及 Win/macOS/Linux 原生 `PROCESS-NAME` 识别 |
-| `HajimiRuntime` + `HajimiCore` (`ClashSubscription` / `SurgeRuleSetManager`) | Swift 会话状态机、Clash YAML 订阅、远程规则集与 `ExternalController` | `core/crates/hajimi-core-api` (`lib.rs`, `clash_yaml.rs`, `ruleset.rs`, `net_monitor.rs`, `controller.rs`, `ffi.rs`) | 多线程 `tokio` TCP+UDP 转发主引擎、**纯 Rust Clash / Clash.Meta YAML 订阅解析器**、**远程 `RULE-SET` 磁盘缓存与后台热更新**、**`CaptivePortalDetector` 门户探测与物理网卡切换重绑**、`/v1/*` 控制器与 `hajimi_core.h` C-ABI |
-| `HajimiIPC` + `HajimiHelper` | Swift Unix Socket 协议、`SCM_RIGHTS` FD 传递与 root 守护进程 | `daemon/crates/hajimi-ipc` + `daemon/crates/hajimi-daemon` (`installer.rs`) | 长度前缀帧协议、不可信路径拦截、崩溃回滚日志 `NetworkRollbackJournal`、`--install-service` 三端自注册及 Win SCM / macOS `Security.framework` / Linux Polkit 守护 |
-| `HajimiApp` + `HajimiUIComponents` + `HajimiDiagnosticsUI` | Objective-C 状态栏、50 款官方主题包与 AppKit 控制台 UI | `ui/` (`lib/ui/`, `lib/state/`, `lib/bridge/`, `assets/`) | [Flutter](https://github.com/flutter/flutter) 桌面端 8 栏工作台、系统托盘、首次图形化一键提权引导、Captive Portal 实时诊断面板及原仓 `hajimi-all-50-themes-pack.hajimitheme.json` 50 款主题动态切换 |
-
-### 2.1 纯 Rust 全量 18 种出站协议（TCP + UDP/XUDP）与自定义 TLS 1.3 矩阵
-
-| 序号 | 协议标识 | 纯 Rust 核心源码模块 | TCP 流与 UDP 数据报线缆实现细节 |
-| ----- | ----- | ----- | ----- |
-| 1 | `direct` / `reject` | `connector.rs` + `udp_relay.rs` | `SO_MARK=0x1a71` 防环路 TCP 直连竞速、全锥形受保护 `UdpSocket` 直连及零延迟策略阻断 |
-| 2 | `ss` (Shadowsocks AEAD) | `connector.rs` + `udp_relay.rs` | `HKDF-SHA1("ss-subkey")` `AES-128/256-GCM` / `ChaCha20-Poly1305` `0x3FFF` TCP 分块流 + 逐包独立随机 Salt AEAD UDP |
-| 3 | `ss2022` (SIP022) | `connector.rs` + `udp_relay.rs` | `BLAKE3` 会话子密钥 TCP 流 + 独立 AES-256-ECB 16B 包头 / `XChaCha20-Poly1305` 双向防重放 SIP022 UDP |
-| 4 | `ssr` (ShadowsocksR) | `ssr.rs` + `udp_relay.rs` | `AES-128/256-CFB`、`AES-128/256-CTR`、`ChaCha20-IETF` + `origin` / `auth_aes128_md5` / `auth_aes128_sha1` + `plain` / `http_simple` + `UoT` |
-| 5 | `vmess` (VMess AEAD) | `connector.rs` + `udp_relay.rs` | 递归嵌套 HMAC KDF（通过原仓 `SelfTest.cpp` #8 向量验证）、AES-128 ECB `AuthID`、AEAD 分块流、`SHAKE128` 长度掩码及 `XUDP` |
-| 6 | `vless` (Vision + REALITY) | `connector.rs` + `vision_reality.rs` + `reality_tls13.rs` | VLESS v0 0.5-RTT + `xtls-rprx-vision` 拆包直通 + 真实 `REALITY` TLS 1.3（`SessionId` AES-256-GCM 注入、Chrome GREASE、`X25519MLKEM768` [RFC 10024](https://www.rfc-editor.org/info/rfc10024/)、Brotli [RFC 8879](https://www.rfc-editor.org/info/rfc8879/) 压缩证书、Ed25519 `HMAC-SHA512` 校验）+ `CMD=0x03` 8B GlobalID `XUDP` |
-| 7 | `trojan` | `connector.rs` + `udp_relay.rs` | `SHA224(password)` 凭据头，`CMD=0x01` TCP 隧道与 `CMD=0x03` 原生 Trojan UDP 帧封装 |
-| 8 | `hysteria` (v1) | `connector.rs` | `quinn` QUIC `ALPN="hysteria"` 控制流 v3 认证头 + `0x01` TCP 隧道流 |
-| 9 | `hysteria2` | `connector.rs` + `udp_relay.rs` | `quinn` QUIC `ALPN="h3"`（支持 [RFC 9369](https://www.rfc-editor.org/info/rfc9369/) QUIC v2），HTTP/3 QPACK `POST /auth` + `0x401` TCP 流 + 原生 QUIC `DATAGRAM` UDP 会话 |
-| 10 | `tuic` (v5) | `connector.rs` + `udp_relay.rs` | `quinn` QUIC `ALPN="tuic"`，`0x05 0x00` 认证 + `0x05 0x01` TCP 双向流 + `0x05 0x02` `AssocPacket` QUIC UDP 数据报 |
-| 11 | `anytls` (v2) | `anytls.rs` | `SHA256(password)` 认证 + MD5 分段填充策略 + `Settings(4)` / `SYN(1)` / `PSH(2)` / `FIN(3)` / `SYNACK(7)` 多路复用帧 + `UoT` |
-| 12 | `snell` (v4/v5) | `snell.rs` | Argon2id（`m=8KiB, t=3, p=1`）密钥派生 + `AES-128-GCM` 7B 帧头 + 偶数字节 `swap_padding` 混淆 |
-| 13 | `trusttunnel` (MASQUE) | `trusttunnel.rs` + `udp_relay.rs` | HTTP/2 `CONNECT` 隧道 + [RFC 9298](https://www.rfc-editor.org/info/rfc9298/) `/.well-known/masque/udp/{host}/{port}/`（兼容 [RFC 9484](https://www.rfc-editor.org/info/rfc9484/)）`DATAGRAM` Capsule 流 |
-| 14 | `wireguard` | `wireguard.rs` | 纯 Rust `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` Type 1/2/4 + TAI64N + [RFC 6479](https://www.rfc-editor.org/info/rfc6479/) 2048 位防重放位图 + 内嵌 `smoltcp` 用户态隧道 |
-| 15 | `ssh` (SSHv2) | `ssh_tunnel.rs` | 零 C 库依赖纯 Rust `SSH-2.0`：`curve25519-sha256`、`ssh-ed25519` 指纹钉扎、`aes256-gcm@openssh.com` 与 `direct-tcpip` 转发 |
-| 16 | `mieru` (v3) | `mieru.rs` | 2 分钟时间桶 `PBKDF2-HMAC-SHA256`（64 轮）会话密钥 + 24B 可打印 ASCII 隐写 Nonce + `XChaCha20-Poly1305` 分段流 |
-| 17 | `sudoku` (v0.5.2) | `sudoku.rs` | 确定性 288 组 4×4 数独终盘 + O(1) 四提示符 ASCII/高熵谜题混淆表 + AEAD `RecordConn` + KIP X25519 握手 |
-| 18 | `socks5` / `http` | `connector.rs` + `carriers.rs` | `socks5` / `socks5-tls` 与 `http` / `https` `CONNECT` 链式代理，叠加 `TCP`、`TLS 1.3`、`REALITY`、32B SWAR `WebSocket`、`HTTP/2`、`XHTTP/SplitHTTP`、`mKCP` 全载体 |
-
-## 3. 系统权限守护层、一键提权与三端成品安装包体系
-
-| 能力维度 | macOS (`Hajimi-Desktop-macOS-arm64.dmg`) | Windows (`Hajimi-Desktop-Setup-x64.exe`) | Linux (`hajimi-desktop_0.5.0_amd64.deb`) |
-| ----- | ----- | ----- | ----- |
-| **成品安装包与自动部署** | GitHub Actions 自动嵌入 `libhajimi_core.dylib` 与 `hajimi-daemon`、执行 `codesign` 并封装拖拽式 `.dmg` 镜像 | GitHub Actions 自动下载并 SHA-256 核验官方签名 `wintun.dll`，通过 Inno Setup 编译一键安装包 `.exe`，安装时自动注册启动 `HajimiPrivilegeService` | `scripts/build_linux_deb.py` 构建标准 `.deb` 包，`postinst` 自动启用 `hajimi-daemon.service` 并注册桌面图标与 Polkit 策略 |
-| **首次图形化提权自愈** | 若未注册助手，UI 自动调用 `/usr/bin/osascript ... with administrator privileges` 弹出系统密码/触控 ID 框执行 `--install-service` | 若未运行系统服务，UI 自动通过 PowerShell `Start-Process -Verb RunAs` 弹出原生 UAC 框执行 `--install-service` | 若未启动服务，UI 自动调用 `pkexec hajimi-daemon --install-service` 弹出 GNOME/KDE Polkit 授权框 |
-| **IPC 零信任鉴权** | `/var/run/hajimi-helper.sock`；`LOCAL_PEERPID` + 路径隔离 + `Security.framework` `SecCodeCheckValidityWithErrors` | `\\.\pipe\HajimiServicePipe`（SDDL DACL + `PIPE_REJECT_REMOTE_CLIENTS`）+ `WinVerifyTrust` Authenticode 签名校验 | `/run/hajimi/helper.sock`；`SO_PEERCRED` 读取内核态 `pid/uid` + `/proc/<pid>/exe` 核验 + `pkcheck` 授权校验 |
-| **TUN 网卡与崩溃回滚** | `PF_SYSTEM` 创建 `utunX` 并通过 `SCM_RIGHTS` 传递 FD；`rollback_journal.json` 异常断电自动还原 `networksetup` | 安全路径 `LoadLibraryExW` 加载 `wintun.dll` 4 MiB 环形缓冲网卡；异常重启自动恢复拆分路由与 WinINET 代理 | 打开 `/dev/net/tun` 配置 `fwmark 0x1a71` 策略路由与 `resolvectl` 分流 DNS 并通过 `SCM_RIGHTS` 移交 FD |
-
-## 4. 工程目录拓扑
-
+  API -- "Unix Domain Socket (SCM_RIGHTS 传递 TUN FD)" --> IPC
+  API -- "Windows SHA-256 校验加载官方签名 wintun.dll" --> OS_WIN["Windows Wintun 环形缓冲网卡"]
+  DMN --> OS_UNIX["macOS utun / Linux tun + fwmark 策略路由"]
 ```
-.
-├── Makefile                                    # 纯 Rust 核心、三端守护进程与 Flutter 桌面构建统一入口
-├── README.md                                   # 跨平台全功能概览与快速构建手册
-├── ARCHITECTURE.md                             # 架构设计、20 模块迁移与 18 协议规范设计书
-├── THIRD_PARTY_NOTICES.txt                     # 原仓完整保留的开源组件声明
-├── hajimi.example.conf                         # 覆盖全部 18 种协议、GEOIP 与载体的示例配置
-├── .github/workflows/build-desktop-matrix.yml  # 自动内置 wintun.dll 并产出三端 .exe / .dmg / .deb 安装包的 CI 流水线
+
+### 1.1 Workspace 与模块职责
+
+| 目录 / Crate | 角色 | 核心实现要点 |
+| :--- | :--- | :--- |
+| `native-gui` | 原生桌面客户端 (`Hajimi-Desktop`) | 基于 `eframe 0.29` (`glow` OpenGL 后端)，空闲自动降频至 `5s` 休眠重绘；原子私有权限（Unix `0600`）持久化配置；异常退出/崩溃自动清理系统代理残留。 |
+| `core/crates/hajimi-core-api` | 核心引擎、控制器与 FFI | 多线程 `tokio` TCP/UDP 转发主循环；Surge `.conf` / Clash.Meta `.yaml` / JSON / 分享链接解析；`127.0.0.1:6171` 鉴权控制器与 WebUI；Wintun / Unix TUN 数据泵；48 字节对齐 `hajimi_core.h` C-ABI（全边界 `catch_unwind` 保护）。 |
+| `core/crates/hajimi-protocol` | 19 协议线级状态机 | 纯 Rust 实现 19 种出站协议（TCP + UDP/XUDP）与本地 HTTP/SOCKS5 入站；内置 `X25519MLKEM768` 后量子混合密钥交换、REALITY TLS 1.3、RFC 8879 Brotli 证书压缩、DPI 包长整形与 UCB1 多臂老虎机选路。 |
+| `core/crates/hajimi-dataplane` | 用户态双栈 TUN 协议栈 | 基于 `smoltcp` 构建透明 TCP 双向流拼接、UDP 53 DNS 拦截、全锥形 UDP NAT 与 ICMP 回显；每流紧凑 `64 KiB` 收发缓冲、半开连接上限与 IPv4 分片过滤，抵御本地 SYN/内存放大冲击。 |
+| `core/crates/hajimi-dns` | 加密 DNS 与 Fake-IP | 原生 RFC 1035 编解码，支持 DoH / DoT / DoQ / TCP / UDP；默认启用严格加密模式（配置加密上游后绝不向明文 53 端口泄漏用户查询）、源地址与 Question 校验、TTL 上限钳制、`198.18.0.0/15` + `fd00:1a71::/64` LRU Fake-IP 池（刷新 DNS 缓存不破坏活跃 Fake-IP 映射）。 |
+| `core/crates/hajimi-routing` | 无锁热重载分流引擎 | `FlatAsciiSuffixTrie` 后缀字典树、内置离线 CN GeoIP + 限深安全 MaxMind `.mmdb` 解析器、兼容 Surge/Clash 的远程 `RULE-SET` 缓存及跨平台 `PROCESS-NAME` 匹配，经 `ArcSwap` 无锁原子切换。 |
+| `daemon/crates/hajimi-ipc` | 特权 IPC 协议与路径守卫 | 64 KiB 帧上限、跨平台可信安装目录白名单与文件属主/权限核验、Unix `SCM_RIGHTS` 文件描述符传递（含 `MSG_CTRUNC` 截断检查）。 |
+| `daemon/crates/hajimi-daemon` | 最小权限系统守护进程 | 收敛 TUN 网卡创建、系统拆分路由与 DNS 接管；严格校验接口名、MTU 及 `198.18.0.0/15` 网段白名单；拒绝代执行用户态代理与自启写入；符号链接/重解析点防护的原子 `NetworkRollbackJournal`。 |
+
+---
+
+## 2. 19 种出站协议矩阵
+
+| 序号 | 协议标识 | 核心源码模块 | 传输载体与安全实现细节 |
+| :---: | :--- | :--- | :--- |
+| 1 | `qveil` | `qveil.rs` | UDP QUIC 伪装 + TCP TLS 1.3 自动回退、`X25519MLKEM768` 抗量子混合密钥封装、动态端口跳跃（Port Hopping）、多路流复用与有界数据报队列 |
+| 2 | `vless` | `connector.rs` + `vision_reality.rs` + `reality_tls13.rs` | VLESS v0 0.5-RTT、`xtls-rprx-vision`、强制证书链与 `CertificateVerify` 校验的 REALITY TLS 1.3（`SessionId` AES-256-GCM 注入、Chrome GREASE、`X25519MLKEM768`、Brotli 压缩证书）、8B GlobalID `XUDP` |
+| 3 | `vmess` | `connector.rs` + `udp_relay.rs` | VMess AEAD 嵌套 HMAC KDF、AES-128-ECB `AuthID`、分块 AES-GCM / ChaCha20-Poly1305、`SHAKE128` 长度掩码与 `XUDP` |
+| 4 | `ss` | `connector.rs` + `udp_relay.rs` | `HKDF-SHA1("ss-subkey")`、`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305` TCP 分块流与逐包独立随机 Salt AEAD UDP |
+| 5 | `ss2022` | `connector.rs` + `udp_relay.rs` | SIP022 `BLAKE3` 会话子密钥派生、±30s 时间戳防重放校验、AES-ECB 包头与 `XChaCha20-Poly1305` UDP 会话 |
+| 6 | `ssr` | `ssr.rs` + `udp_relay.rs` | 兼容流密码、`origin` / `auth_aes128_md5` / `auth_aes128_sha1`、`plain` / 16 KiB 有界 `http_simple` / `tls1.2_ticket_auth` 混淆 |
+| 7 | `trojan` | `connector.rs` + `udp_relay.rs` | `SHA224` 凭据头、TLS / WS / HTTP/2 / gRPC / XHTTP / mKCP 多载体与原生 `CMD=0x03` Trojan UDP |
+| 8 | `anytls` | `anytls.rs` | AnyTLS v2 `SHA-256` 认证、可配置分段填充（消除 TLS-in-TLS 指纹）、内置 `SYN`/`PSH`/`FIN` 多路复用与 UoT v2 |
+| 9 | `hysteria2` | `connector.rs` + `udp_relay.rs` | `quinn` QUIC v1/v2 (`ALPN="h3"`)、HTTP/3 `/auth` 握手、Salamander UDP 混淆、`0x401` TCP 流与有界 QUIC `DATAGRAM` UDP 会话 |
+| 10 | `hysteria` | `connector.rs` + `udp_relay.rs` | Hysteria v1 QUIC 控制流认证、高速流与数据报转发 |
+| 11 | `tuic` | `connector.rs` + `udp_relay.rs` | TUIC v5 UUID + Token 0-RTT 认证、原生 QUIC Stream / Datagram 双模式 UDP |
+| 12 | `snell` | `snell.rs` | Snell v1~v5、RFC 9106 Argon2id 密钥派生、AES-128-GCM 偶字节交换填充、0-RTT 连接池复用与有界 `obfs=http/tls` |
+| 13 | `trusttunnel` | `trusttunnel.rs` + `udp_relay.rs` | HTTP/2 Extended CONNECT 与 HTTP/1.1 回退、RFC 9298 MASQUE UDP-over-HTTP Capsule 封装 |
+| 14 | `wireguard` | `wireguard.rs` | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`、AEAD 验签后提交的 RFC 6479 2048 位防重放窗口、TAI64N、内嵌 `smoltcp` 用户态三层隧道与多端点故障切换 |
+| 15 | `sudoku` | `sudoku.rs` | Sudoku v0.5.2 确定性 288 组 4×4 数独字节编码、零协商填充、KIP X25519 密钥协商、AEAD 记录层与 HTTP 伪装 |
+| 16 | `mieru` | `mieru.rs` | Mieru v3 2 分钟时间桶 `PBKDF2-HMAC-SHA256` 密钥轮换、可打印 ASCII Nonce 与 `XChaCha20-Poly1305` 全加密帧 |
+| 17 | `ssh` | `ssh_tunnel.rs` | 纯 Rust `SSH-2.0`、`curve25519-sha256`、强制主机公钥指纹钉扎（`ssh-ed25519` SHA-256 Pin 校验）、`aes256-gcm@openssh.com`、256 KiB 有界通道与 `direct-tcpip` 转发 |
+| 18 | `socks5` / `socks5-tls` | `connector.rs` + `carriers.rs` | 标准 RFC 1928/1929 用户名密码认证、`UDP ASSOCIATE` 与 TLS 加密上游 |
+| 19 | `http` / `https` | `connector.rs` + `carriers.rs` | HTTP `CONNECT` 正向代理、Basic Auth 与 HTTPS TLS 隧道 |
+
+---
+
+## 3. 安全模型与信任边界
+
+### 3.1 本地控制面隔离（防订阅劫持 / 防 DNS Rebinding / 防 CSRF / 防 XSS）
+- **订阅权限隔离**：导入远程订阅或外部 Clash YAML / `.conf` 时，仅提取节点、策略组、规则与 `rule-providers`，**严禁覆盖本地 `external-controller`（`http_api`）、`secret`（`http_api_key`）与本地监听端口**。
+- **强制回环绑定与对端核验**：REST 控制器默认绑定 `127.0.0.1:6171`；非回环配置自动降级回 `127.0.0.1`，且所有路由（含 `GET /` WebUI）均校验 TCP `peer_addr().ip().is_loopback()`。
+- **鉴权与输入边界**：API 强制常量时间 `X-Key` 校验（自动密钥由操作系统 CSPRNG `OsRng` 生成 256-bit 随机值）；精确核验 `Host` 与 `Origin`；全请求 10s 超时、32 并发信号量、1 MiB 请求体上限；WebUI 注入密钥经过 JSON 序列化与 `<>&\u2028\u2029` HTML 安全转义；`/v1/profiles/current` 默认脱敏凭据字段。
+
+### 3.2 特权守护层与 DLL 加载防护
+- **客户端可信路径白名单**：`hajimi-daemon` 拒绝用户可写目录中的客户端连接，仅接受安装在系统受保护目录（Linux `/usr/bin`、`/usr/lib/hajimi*`；macOS `/Applications/*.app/Contents/MacOS` 并通过 `codesign --verify --strict` 及控制台属主核验；Windows `%ProgramFiles%`）的程序，Linux 非 root 调用走 Polkit 鉴权。
+- **IPC 参数白名单与职责收敛**：`ActivateTun` 严格校验网卡名格式、MTU（`576..=9000`）及虚拟网段（限定 `198.18.0.0/15` 与 `fd00:1a71::/64`），防止篡改物理网卡或劫持系统任意 DNS；系统代理与开机自启全部收敛至普通用户态客户端执行。
+- **Windows `wintun.dll` 防劫持**：拒绝从 `%LOCALAPPDATA%` 加载驱动，仅从 `%ProgramFiles%\Hajimi` 或可执行文件同目录以 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` 加载，并在加载前强制核验官方 Wintun 0.14.1 各架构 SHA-256 摘要。
+
+### 3.3 数据面与解析器健壮性
+- **认证完整性**：REALITY 握手强制校验服务端证书链 HMAC 与 `CertificateVerify` 后方接受 `Finished`；WireGuard 先通过 AEAD 鉴别再推进防重放滑动窗口；SSH 默认要求主机密钥指纹钉扎；抗量子混合握手机制仅对明确的协议不支持错误回退，抵御 TCP RST 主动降级。
+- **资源上界**：MaxMind `.mmdb` 递归限深 32 且禁止指针环；DNS 响应强制校验上游源地址与 Question 区；Gzip/Deflate/Brotli 规则集解压超限立即报错拒绝截断污染；本地入站支持 10s 握手超时与回环反射拦截。
+
+---
+
+## 4. 构建、测试与发布流水线
+
+```text
+hajimi-v2/
+├── core/                           # 核心网络栈 Workspace (5 Crates)
+├── daemon/                         # 跨平台特权守护服务 Workspace (2 Crates + 平台打包配置)
+├── native-gui/                     # Hajimi-Desktop 原生 GPU 桌面客户端
 ├── scripts/
-│   ├── prepare_flutter_desktop.py              # 三端宿主 CMake / Podfile / Entitlements 自动幂等补丁脚本
-│   └── build_linux_deb.py                      # Debian/Ubuntu .deb 安装包自动构建脚本
-├── core/                                       # 纯 Rust 异步代理核心 Cargo Workspace (零第三方核心包)
-│   ├── crates/hajimi-dataplane/                # 零拷贝 IPv4/IPv6、环形队列、TCP 重组、smoltcp 全端口 TCP/UDP TUN 栈
-│   ├── crates/hajimi-protocol/                 # 18 种出站协议、XUDP/UDP 引擎、REALITY+ML-KEM-768+Brotli TLS 1.3、6 类流载体
-│   ├── crates/hajimi-dns/                      # RFC 1035 编解码、DoH/DoT/DoQ 真实收发、CoW 缓存、Fake-IP 池
-│   ├── crates/hajimi-routing/                  # 零分配后缀树、内置离线+MMDB GEOIP、RULE-SET、三端 PROCESS-NAME 识别
-│   └── crates/hajimi-core-api/                 # TCP+UDP 转发引擎、Clash YAML 解析器、远程规则集热更新、Captive Portal 监控、C-ABI
-├── daemon/                                     # 三端系统权限守护层 Cargo Workspace
-│   ├── crates/hajimi-ipc/                      # 长度前缀帧协议、SCM_RIGHTS FD 传递、不可信路径零信任拦截器
-│   ├── crates/hajimi-daemon/                   # --install-service 自安装 + 崩溃回滚日志 + Win SCM / macOS Security / Linux Polkit
-│   └── packaging/                              # Windows Inno Setup (.iss)、launchd plist、systemd 单元与 Polkit 策略
-├── ui/                                         # Dart / Flutter 桌面三端全功能控制层 (8 视图 + 托盘 + 50 款官方主题 + 自动提权)
-└── tests/
-    └── c_abi_and_algorithms_test.c             # C11 ABI 内存布局 (48B)、RFC 1071 校验和与 32B SWAR 掩码回归测试
+│   ├── build-all-platforms.sh      # macOS (.dmg) / Linux (.deb + .tar.gz) 本地一键构建与测试脚本
+│   ├── build-windows-release.ps1   # Windows (x64 / arm64) 本地一键构建脚本
+│   ├── windows-installer.nsi       # Windows Program Files 系统级 NSIS 安装脚本
+│   └── ci/                         # CI 复用的 Wintun SHA-256 核验与三端打包脚本
+├── tests/                          # C11 ABI 布局、Linux SCM_RIGHTS 与协议线级向量回归测试 + 脱敏夹具
+├── .github/workflows/              # 自动化测试、静态检查与 Tag 驱动的多平台 Release 流水线
+├── Makefile                        # 跨平台统一 make 入口 (all / test / test-c / fmt / clippy / audit)
+├── rust-toolchain.toml             # Rust 工具链声明
+├── SECURITY.md                     # 安全模型与私密漏洞上报指南
+├── LICENSE                         # Apache License 2.0
+└── THIRD_PARTY_NOTICES.txt         # 第三方依赖与驱动许可声明
 ```
 
-## 参考来源
-
-1. 原项目源码仓库与技术规范：[yz9999/hajimi - GitHub](https://github.com/yz9999/hajimi)
-
-2. 跨平台桌面 UI 框架与托盘窗口插件：[flutter/flutter - GitHub](https://github.com/flutter/flutter)、[tray_manager - pub.dev](https://pub.dev/packages/tray_manager)、[window_manager - pub.dev](https://pub.dev/packages/window_manager)
-
-3. 协议栈遵循的 IETF 核心标准：[RFC 10024 (Hybrid PQ TLS)](https://www.rfc-editor.org/info/rfc10024/)、[RFC 9369 (QUIC v2)](https://www.rfc-editor.org/info/rfc9369/)、[RFC 9250 (DNS over QUIC)](https://www.rfc-editor.org/info/rfc9250/)、[RFC 9298 (Proxying UDP in HTTP / MASQUE)](https://www.rfc-editor.org/info/rfc9298/)、[RFC 9484 (Proxying IP in HTTP)](https://www.rfc-editor.org/info/rfc9484/)、[RFC 6479 (IPsec Anti-Replay Window)](https://www.rfc-editor.org/info/rfc6479/)、[RFC 8879 (TLS Cert Compression)](https://www.rfc-editor.org/info/rfc8879/)、[RFC 2308 (DNS Negative Caching)](https://www.rfc-editor.org/info/rfc2308/)、[RFC 9567 (DNS Error Reporting)](https://www.rfc-editor.org/info/rfc9567/)
+- **常态 CI（Push / PR）**：自动运行 `core`、`daemon`、`native-gui` 全套单元测试、C11 ABI 与线级向量回归测试、`rustfmt`、`clippy`、`cargo-audit` 与 `gitleaks` 扫描，并构建三端安装包产物上传至 Actions Artifacts，**不会覆盖正式 Release**。
+- **正式发版（Tag `v*`）**：校验 Git Tag 与 `Cargo.toml` 版本号一致且全部测试通过后，自动汇总全平台产物与 `SHA256SUMS.txt` 发布至 GitHub Release。

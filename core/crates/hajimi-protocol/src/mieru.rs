@@ -1342,7 +1342,7 @@ mod tests {
     #[tokio::test]
     async fn test_mieru_v3_udp_same_nonce_and_tcp_padding_roundtrip() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let keys = mieru_candidate_keys("hajimi", "HajimiTestPass2026", now);
+        let keys = mieru_candidate_keys("hajimi", "ExamplePassword000", now);
         let cipher = XChaCha20Poly1305::new_from_slice(&keys[0]).unwrap();
         let pkt = build_mieru_udp_packet("hajimi", &cipher, MIERU_DATA_C2S, 42, 7, 3, b"UDP_MIERU").unwrap();
         let seg = open_mieru_udp_packet(&keys, &pkt).unwrap();

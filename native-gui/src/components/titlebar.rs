@@ -68,7 +68,11 @@ pub fn render_frameless_titlebar(
             painter.text(
                 Pos2::new(full_rect.left() + 30.0_f32, full_rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                if narrow_title { "Hajimi v0.9.4" } else { "Hajimi Desktop v0.9.4" },
+                if narrow_title {
+                    concat!("Hajimi v", env!("CARGO_PKG_VERSION"))
+                } else {
+                    concat!("Hajimi Desktop v", env!("CARGO_PKG_VERSION"))
+                },
                 egui::FontId::proportional(12.2_f32),
                 p.text_secondary,
             );

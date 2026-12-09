@@ -136,10 +136,13 @@ impl ParsedHttpUrl {
     }
 
     pub fn is_loopback(&self) -> bool {
-        matches!(
-            self.host.to_ascii_lowercase().as_str(),
-            "127.0.0.1" | "localhost" | "::1"
-        )
+        let h = self.host.trim().trim_matches(['[', ']']);
+        if h.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        h.parse::<IpAddr>()
+            .map(crate::controller::is_loopback_peer)
+            .unwrap_or(false)
     }
 
     pub fn resolve_redirect(&self, location: &str) -> io::Result<String> {
@@ -243,7 +246,88 @@ pub async fn resolve_real_public_ips(dns: &DnsResolverEngine, host: &str) -> io:
     ))
 }
 
+/// C12 SSRF guard: rejects private (RFC1918 / ULA), link-local (`169.254.0.0/16` / `fe80::/10`),
+/// CGNAT (`100.64.0.0/10`), Fake-IP/benchmark (`198.18.0.0/15`), multicast, broadcast/reserved,
+/// and unspecified (`0.0.0.0/8`, `::`) target addresses. Loopback (`127.0.0.0/8`, `::1`,
+/// `::ffff:127.0.0.0/104`) is rejected unless `allow_loopback` is explicitly true (only when the
+/// initial URL itself explicitly specified a loopback host, never via DNS rebinding or redirects).
+pub fn is_ssrf_forbidden_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return !allow_loopback;
+            }
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_ssrf_forbidden_ip(IpAddr::V4(mapped_v4), allow_loopback);
+            }
+            if v6.is_loopback() {
+                return !allow_loopback;
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Resolves `parsed.host` and filters out any SSRF-forbidden target IPs (C12).
+pub async fn resolve_safe_remote_fetch_ips(
+    dns: &DnsResolverEngine,
+    parsed: &ParsedHttpUrl,
+    allow_loopback: bool,
+) -> io::Result<Vec<IpAddr>> {
+    let ips = resolve_real_public_ips(dns, &parsed.host).await?;
+    let safe_ips: Vec<IpAddr> = ips
+        .into_iter()
+        .filter(|&ip| !is_ssrf_forbidden_ip(ip, allow_loopback))
+        .collect();
+    if safe_ips.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "SSRF guard blocked private/local target address for '{}'",
+                parsed.host
+            ),
+        ));
+    }
+    Ok(safe_ips)
+}
+
+fn read_decompressed_bounded<R: Read>(reader: R, limit: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take((limit as u64).saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decompressed payload exceeds safety limit",
+        ));
+    }
+    Ok(out)
+}
+
 pub fn decompress_http_body(raw: &[u8], content_encoding: Option<&str>) -> io::Result<Vec<u8>> {
+    decompress_http_body_with_limit(raw, content_encoding, MAX_HTTP_FETCH_BYTES)
+}
+
+pub fn decompress_http_body_with_limit(
+    raw: &[u8],
+    content_encoding: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let enc = content_encoding
         .unwrap_or("")
         .split(',')
@@ -253,37 +337,40 @@ pub fn decompress_http_body(raw: &[u8], content_encoding: Option<&str>) -> io::R
         .to_ascii_lowercase();
 
     if enc == "gzip" || enc == "x-gzip" || (enc.is_empty() && raw.starts_with(&[0x1f, 0x8b])) {
-        let mut out = Vec::new();
-        GzDecoder::new(raw)
-            .take(MAX_HTTP_FETCH_BYTES as u64)
-            .read_to_end(&mut out)?;
-        return Ok(out);
+        return read_decompressed_bounded(GzDecoder::new(raw), limit);
     }
 
     if enc == "br" {
-        let mut out = Vec::new();
-        brotli::Decompressor::new(raw, 4096)
-            .take(MAX_HTTP_FETCH_BYTES as u64)
-            .read_to_end(&mut out)?;
-        return Ok(out);
+        return read_decompressed_bounded(brotli::Decompressor::new(raw, 4096), limit);
     }
 
     if enc == "deflate" {
         let mut out = Vec::new();
-        if ZlibDecoder::new(raw)
-            .take(MAX_HTTP_FETCH_BYTES as u64)
+        match ZlibDecoder::new(raw)
+            .take((limit as u64).saturating_add(1))
             .read_to_end(&mut out)
-            .is_ok()
         {
-            return Ok(out);
+            Ok(_) => {
+                if out.len() > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "decompressed payload exceeds safety limit",
+                    ));
+                }
+                return Ok(out);
+            }
+            Err(_) => {
+                return read_decompressed_bounded(DeflateDecoder::new(raw), limit);
+            }
         }
-        out.clear();
-        DeflateDecoder::new(raw)
-            .take(MAX_HTTP_FETCH_BYTES as u64)
-            .read_to_end(&mut out)?;
-        return Ok(out);
     }
 
+    if raw.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decompressed payload exceeds safety limit",
+        ));
+    }
     Ok(raw.to_vec())
 }
 
@@ -328,9 +415,15 @@ where
 
     let mut raw_resp = Vec::with_capacity(65536);
     (&mut stream)
-        .take(MAX_HTTP_FETCH_BYTES as u64)
+        .take((MAX_HTTP_FETCH_BYTES as u64).saturating_add(1))
         .read_to_end(&mut raw_resp)
         .await?;
+    if raw_resp.len() > MAX_HTTP_FETCH_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP/1.1 response exceeded 32 MiB limit",
+        ));
+    }
 
     let hdr_end = raw_resp
         .windows(4)
@@ -478,9 +571,26 @@ where
     Fut: Future<Output = io::Result<BoxedByteStream>>,
 {
     let mut cur_url = initial_url.trim().to_string();
+    let initial_is_loopback = ParsedHttpUrl::parse(&cur_url)?.is_loopback();
     for hop in 0..=max_redirects {
         let parsed = ParsedHttpUrl::parse(&cur_url)?;
-        if !parsed.is_https && !parsed.is_loopback() && !allow_plain_http {
+        // C12 SSRF guard: reject redirects from a non-loopback origin to loopback, and reject
+        // any IP literal that falls in private / link-local / multicast / unspecified ranges.
+        if hop > 0 && !initial_is_loopback && parsed.is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SSRF guard blocked redirect from remote host to loopback target",
+            ));
+        }
+        if let Ok(lit_ip) = parsed.host.trim().trim_matches(['[', ']']).parse::<IpAddr>() {
+            if is_ssrf_forbidden_ip(lit_ip, initial_is_loopback) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("SSRF guard blocked private/local target IP {lit_ip}"),
+                ));
+            }
+        }
+        if !parsed.is_https && !(initial_is_loopback && parsed.is_loopback()) && !allow_plain_http {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "已拦截不安全的明文 http:// 远程订阅/规则源，请改用 https:// 以防中间人篡改",
@@ -578,7 +688,9 @@ pub fn ruleset_cache_path(key_or_url: &str) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("hajimi")
         .join("rulesets");
-    let _ = std::fs::create_dir_all(&base);
+    if !base.is_dir() {
+        let _ = std::fs::create_dir_all(&base);
+    }
     let digest = blake3::hash(key_or_url.as_bytes()).to_hex();
     base.join(format!("{}.list", &digest[..24]))
 }
@@ -612,7 +724,8 @@ where
         false,
         false,
         |parsed| async move {
-            let ips = resolve_real_public_ips(dns, &parsed.host).await?;
+            let allow_lb = parsed.is_loopback();
+            let ips = resolve_safe_remote_fetch_ips(dns, &parsed, allow_lb).await?;
             let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no IP reachable");
             for &ip in ips.iter().take(2) {
                 match tokio::time::timeout(
@@ -688,7 +801,8 @@ pub async fn fetch_remote_ruleset_with_dns(
         false,
         false,
         |parsed| async move {
-            let ips = resolve_real_public_ips(dns, &parsed.host).await?;
+            let allow_lb = parsed.is_loopback();
+            let ips = resolve_safe_remote_fetch_ips(dns, &parsed, allow_lb).await?;
             let mut last_err = io::Error::new(io::ErrorKind::AddrNotAvailable, "no IP reachable");
             for &ip in ips.iter().take(3) {
                 match dial_protected_tcp(SocketAddr::new(ip, parsed.port), fwmark).await {
@@ -782,15 +896,107 @@ payload:
 
     #[test]
     fn test_parsed_http_url_and_decompression() {
-        let u = ParsedHttpUrl::parse("https://liangxin.xyz/api/v1/liangxin?OwO=fffd9c3997ec207415808ccdb9dcc832#LiangXin")
+        let u = ParsedHttpUrl::parse("https://sub.example.com/api/v1/liangxin?OwO=00000000000000000000000000000000#LiangXin")
             .unwrap();
         assert!(u.is_https);
-        assert_eq!(u.host, "liangxin.xyz");
+        assert_eq!(u.host, "sub.example.com");
         assert_eq!(u.port, 443);
-        assert_eq!(u.authority, "liangxin.xyz");
-        assert_eq!(u.path_and_query, "/api/v1/liangxin?OwO=fffd9c3997ec207415808ccdb9dcc832");
+        assert_eq!(u.authority, "sub.example.com");
+        assert_eq!(u.path_and_query, "/api/v1/liangxin?OwO=00000000000000000000000000000000");
         assert_eq!(u.fragment.as_deref(), Some("LiangXin"));
         assert!(is_html_payload(Some("text/html; charset=UTF-8"), "<!DOCTYPE html><html><body>403</body></html>"));
         assert!(!is_html_payload(Some("text/yaml"), "proxies:\n  - name: HK\n"));
+    }
+
+    #[test]
+    fn test_decompression_rejects_payloads_exceeding_safety_limit() {
+        use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write;
+
+        let plain = vec![b'A'; 2048];
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&plain).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(
+            decompress_http_body_with_limit(&gz_bytes, Some("gzip"), 2048).unwrap().len(),
+            2048
+        );
+        let gz_err = decompress_http_body_with_limit(&gz_bytes, Some("gzip"), 1024).unwrap_err();
+        assert!(gz_err.to_string().contains("decompressed payload exceeds safety limit"));
+
+        let mut zl = ZlibEncoder::new(Vec::new(), Compression::default());
+        zl.write_all(&plain).unwrap();
+        let zl_bytes = zl.finish().unwrap();
+        let zl_err = decompress_http_body_with_limit(&zl_bytes, Some("deflate"), 1024).unwrap_err();
+        assert!(zl_err.to_string().contains("decompressed payload exceeds safety limit"));
+
+        let mut df = DeflateEncoder::new(Vec::new(), Compression::default());
+        df.write_all(&plain).unwrap();
+        let df_bytes = df.finish().unwrap();
+        let df_err = decompress_http_body_with_limit(&df_bytes, Some("deflate"), 1024).unwrap_err();
+        assert!(df_err.to_string().contains("decompressed payload exceeds safety limit"));
+
+        let mut br_bytes = Vec::new();
+        {
+            let mut br = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 20);
+            br.write_all(&plain).unwrap();
+            br.flush().unwrap();
+        }
+        assert_eq!(
+            decompress_http_body_with_limit(&br_bytes, Some("br"), 2048).unwrap().len(),
+            2048
+        );
+        let br_err = decompress_http_body_with_limit(&br_bytes, Some("br"), 1024).unwrap_err();
+        assert!(br_err.to_string().contains("decompressed payload exceeds safety limit"));
+    }
+
+    #[tokio::test]
+    async fn test_ssrf_ip_classification_and_url_guard() {
+        for blocked in [
+            "10.0.0.1",
+            "172.16.10.2",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.0.2",
+            "0.0.0.0",
+            "224.0.0.251",
+            "255.255.255.255",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.1.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_ssrf_forbidden_ip(ip, false), "{blocked} must be forbidden");
+            assert!(
+                is_ssrf_forbidden_ip(ip, true),
+                "{blocked} must remain forbidden even when loopback is permitted"
+            );
+        }
+
+        assert!(is_ssrf_forbidden_ip("127.0.0.1".parse().unwrap(), false));
+        assert!(is_ssrf_forbidden_ip("::1".parse().unwrap(), false));
+        assert!(!is_ssrf_forbidden_ip("127.0.0.1".parse().unwrap(), true));
+        assert!(!is_ssrf_forbidden_ip("::1".parse().unwrap(), true));
+        assert!(!is_ssrf_forbidden_ip("1.1.1.1".parse().unwrap(), false));
+        assert!(!is_ssrf_forbidden_ip("2606:4700:4700::1111".parse().unwrap(), false));
+
+        // Direct HTTPS URL targeting cloud metadata IP must be blocked before connect_stream runs
+        let err = fetch_url_with_redirects(
+            "https://169.254.169.254/latest/meta-data/",
+            "test-ua",
+            3,
+            false,
+            true,
+            |_u| async { Err(io::Error::new(io::ErrorKind::Other, "should not connect")) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

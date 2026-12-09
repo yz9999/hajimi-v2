@@ -225,17 +225,18 @@ pub fn decode_socks_addr(buf: &[u8]) -> Option<(ProxyTargetAddr, usize)> {
 // 2. Concrete Outbound UDP Session Implementations
 // ============================================================================
 
-/// Dual-stack direct protected UDP sockets (`SO_MARK = 0x1a71`) supporting both IPv4 and IPv6 targets.
+/// Dual-stack direct protected UDP sockets (`SO_MARK` / `fwmark`) supporting both IPv4 and IPv6 targets.
 pub struct DirectUdpSession {
     sock_v4: UdpSocket,
     sock_v6: Option<UdpSocket>,
+    fwmark: Option<u32>,
 }
 
 impl DirectUdpSession {
     pub fn bind_protected(fwmark: Option<u32>) -> io::Result<Self> {
         let sock_v4 = dial_protected_udp(false, fwmark)?;
         let sock_v6 = dial_protected_udp(true, fwmark).ok();
-        Ok(Self { sock_v4, sock_v6 })
+        Ok(Self { sock_v4, sock_v6, fwmark })
     }
 }
 
@@ -250,7 +251,7 @@ impl AsyncUdpSession for DirectUdpSession {
                     } else {
                         let tx_id: u16 = rand::thread_rng().gen::<u16>().max(1);
                         let q = crate::wireguard::build_minimal_wg_dns_a_query(tx_id, d)?;
-                        let dns_sock = dial_protected_udp(false, Some(0x1a71))?;
+                        let dns_sock = dial_protected_udp(false, self.fwmark)?;
                         let _ = dns_sock.send_to(&q, SocketAddr::from(([223, 5, 5, 5], 53))).await;
                         let _ = dns_sock.send_to(&q, SocketAddr::from(([1, 1, 1, 1], 53))).await;
                         let mut rbuf = [0u8; 1024];
@@ -316,6 +317,7 @@ pub struct ShadowsocksUdpSession {
     is_2022: bool,
     client_session_id: u64,
     pkt_id: AtomicU64,
+    rx_replay: parking_lot::Mutex<std::collections::HashMap<u64, crate::wireguard::ReplayWindow2048>>,
 }
 
 impl ShadowsocksUdpSession {
@@ -343,7 +345,18 @@ impl ShadowsocksUdpSession {
             is_2022,
             client_session_id: rand::thread_rng().gen(),
             pkt_id: AtomicU64::new(0),
+            rx_replay: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn check_and_commit_2022_udp_replay(&self, srv_session_id: u64, srv_pkt_id: u64) -> bool {
+        let mut map = self.rx_replay.lock();
+        if !map.contains_key(&srv_session_id) && map.len() >= 16 {
+            map.clear();
+        }
+        map.entry(srv_session_id)
+            .or_insert_with(crate::wireguard::ReplayWindow2048::new)
+            .commit(srv_pkt_id)
     }
 
     pub fn encode_datagram(&self, payload: &[u8], target: &ProxyTargetAddr) -> io::Result<Vec<u8>> {
@@ -488,6 +501,18 @@ impl ShadowsocksUdpSession {
                 if csid != self.client_session_id {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SS2022 XChaCha UDP client_session_id mismatch"));
                 }
+                let srv_sid = u64::from_be_bytes([
+                    body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+                ]);
+                let srv_pid = u64::from_be_bytes([
+                    body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
+                ]);
+                if !self.check_and_commit_2022_udp_replay(srv_sid, srv_pid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "SS2022 XChaCha UDP packet_id replay rejected",
+                    ));
+                }
                 let pad_len = u16::from_be_bytes([body[33], body[34]]) as usize;
                 if 35 + pad_len > body.len() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "SS2022 XChaCha UDP pad_len overflow"));
@@ -538,6 +563,20 @@ impl ShadowsocksUdpSession {
                 ]);
                 if csid != self.client_session_id {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SS2022 AES UDP client_session_id mismatch"));
+                }
+                let srv_sid = u64::from_be_bytes([
+                    hdr_blk[0], hdr_blk[1], hdr_blk[2], hdr_blk[3],
+                    hdr_blk[4], hdr_blk[5], hdr_blk[6], hdr_blk[7],
+                ]);
+                let srv_pid = u64::from_be_bytes([
+                    hdr_blk[8], hdr_blk[9], hdr_blk[10], hdr_blk[11],
+                    hdr_blk[12], hdr_blk[13], hdr_blk[14], hdr_blk[15],
+                ]);
+                if !self.check_and_commit_2022_udp_replay(srv_sid, srv_pid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "SS2022 AES UDP packet_id replay rejected",
+                    ));
                 }
                 let pad_len = u16::from_be_bytes([body[17], body[18]]) as usize;
                 if 19 + pad_len > body.len() {
@@ -968,10 +1007,12 @@ const QUIC_DEMUX_KIND_HY: u8 = 1;
 const QUIC_DEMUX_KIND_TUIC5: u8 = 2;
 const QUIC_DEMUX_KIND_TUIC4: u8 = 3;
 
+const QUIC_DEMUX_CHAN_CAP: usize = 1024;
+
 struct QuicConnDemux {
     conn_id: usize,
-    dgram_subs: parking_lot::Mutex<std::collections::HashMap<(u8, u32), tokio::sync::mpsc::UnboundedSender<Bytes>>>,
-    uni_subs: parking_lot::Mutex<std::collections::HashMap<(u8, u32), tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
+    dgram_subs: parking_lot::Mutex<std::collections::HashMap<(u8, u32), tokio::sync::mpsc::Sender<Bytes>>>,
+    uni_subs: parking_lot::Mutex<std::collections::HashMap<(u8, u32), tokio::sync::mpsc::Sender<Vec<u8>>>>,
     uni_started: AtomicBool,
 }
 
@@ -1001,29 +1042,24 @@ impl QuicConnDemux {
         let c_bg = conn.clone();
         let d_bg = demux.clone();
         tokio::spawn(async move {
-            while let Ok(raw) = c_bg.read_datagram().await {
+            while let Ok(mut raw) = c_bg.read_datagram().await {
                 if raw.len() >= 11 && raw[0] == 0x05 && raw[1] == 0x02 {
                     let aid = u16::from_be_bytes([raw[2], raw[3]]) as u32;
-                    let tx_opt = d_bg.dgram_subs.lock().get(&(QUIC_DEMUX_KIND_TUIC5, aid)).cloned();
-                    if let Some(tx) = tx_opt {
-                        let _ = tx.send(raw);
-                        continue;
+                    match d_bg.try_dispatch_dgram((QUIC_DEMUX_KIND_TUIC5, aid), raw) {
+                        None => continue,
+                        Some(unmatched) => raw = unmatched,
                     }
                 }
                 if raw.len() >= 9 && raw[0] == 0x04 && raw[1] == 0x02 {
                     let aid = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
-                    let tx_opt = d_bg.dgram_subs.lock().get(&(QUIC_DEMUX_KIND_TUIC4, aid)).cloned();
-                    if let Some(tx) = tx_opt {
-                        let _ = tx.send(raw);
-                        continue;
+                    match d_bg.try_dispatch_dgram((QUIC_DEMUX_KIND_TUIC4, aid), raw) {
+                        None => continue,
+                        Some(unmatched) => raw = unmatched,
                     }
                 }
                 if raw.len() >= 4 {
                     let sid = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                    let tx_opt = d_bg.dgram_subs.lock().get(&(QUIC_DEMUX_KIND_HY, sid)).cloned();
-                    if let Some(tx) = tx_opt {
-                        let _ = tx.send(raw);
-                    }
+                    let _ = d_bg.try_dispatch_dgram((QUIC_DEMUX_KIND_HY, sid), raw);
                 }
             }
             d_bg.dgram_subs.lock().clear();
@@ -1035,8 +1071,36 @@ impl QuicConnDemux {
         demux
     }
 
-    fn subscribe_dgram(&self, kind: u8, id: u32) -> tokio::sync::mpsc::UnboundedReceiver<Bytes> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    fn try_dispatch_dgram(&self, key: (u8, u32), raw: Bytes) -> Option<Bytes> {
+        let tx_opt = self.dgram_subs.lock().get(&key).cloned();
+        match tx_opt {
+            Some(tx) => {
+                match tx.try_send(raw) {
+                    Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        self.dgram_subs.lock().remove(&key);
+                    }
+                }
+                None
+            }
+            None => Some(raw),
+        }
+    }
+
+    fn dispatch_uni(&self, key: (u8, u32), raw: Vec<u8>) {
+        let tx_opt = self.uni_subs.lock().get(&key).cloned();
+        if let Some(tx) = tx_opt {
+            match tx.try_send(raw) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    self.uni_subs.lock().remove(&key);
+                }
+            }
+        }
+    }
+
+    fn subscribe_dgram(&self, kind: u8, id: u32) -> tokio::sync::mpsc::Receiver<Bytes> {
+        let (tx, rx) = tokio::sync::mpsc::channel(QUIC_DEMUX_CHAN_CAP);
         self.dgram_subs.lock().insert((kind, id), tx);
         rx
     }
@@ -1045,8 +1109,8 @@ impl QuicConnDemux {
         self.dgram_subs.lock().remove(&(kind, id));
     }
 
-    fn subscribe_uni(self: &Arc<Self>, conn: &quinn::Connection, kind: u8, id: u32) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    fn subscribe_uni(self: &Arc<Self>, conn: &quinn::Connection, kind: u8, id: u32) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(QUIC_DEMUX_CHAN_CAP);
         self.uni_subs.lock().insert((kind, id), tx);
         if !self.uni_started.swap(true, Ordering::SeqCst) {
             let c_bg = conn.clone();
@@ -1058,16 +1122,10 @@ impl QuicConnDemux {
                         if let Ok(raw) = uni.read_to_end(65535 + 64).await {
                             if raw.len() >= 11 && raw[0] == 0x05 && raw[1] == 0x02 {
                                 let aid = u16::from_be_bytes([raw[2], raw[3]]) as u32;
-                                let tx_opt = d_inner.uni_subs.lock().get(&(QUIC_DEMUX_KIND_TUIC5, aid)).cloned();
-                                if let Some(tx) = tx_opt {
-                                    let _ = tx.send(raw);
-                                }
+                                d_inner.dispatch_uni((QUIC_DEMUX_KIND_TUIC5, aid), raw);
                             } else if raw.len() >= 9 && raw[0] == 0x04 && raw[1] == 0x02 {
                                 let aid = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
-                                let tx_opt = d_inner.uni_subs.lock().get(&(QUIC_DEMUX_KIND_TUIC4, aid)).cloned();
-                                if let Some(tx) = tx_opt {
-                                    let _ = tx.send(raw);
-                                }
+                                d_inner.dispatch_uni((QUIC_DEMUX_KIND_TUIC4, aid), raw);
                             }
                         }
                     });
@@ -1100,7 +1158,7 @@ pub struct Hysteria2QuicUdpSession {
     demux: Arc<QuicConnDemux>,
     session_id: u32,
     pkt_id: AtomicU16,
-    dgram_rx: AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
+    dgram_rx: AsyncMutex<tokio::sync::mpsc::Receiver<Bytes>>,
     frags: AsyncMutex<std::collections::HashMap<u16, Hy2FragSlot>>,
 }
 
@@ -1255,7 +1313,7 @@ pub struct HysteriaV1QuicUdpSession {
     demux: Arc<QuicConnDemux>,
     session_id: u32,
     msg_id: AtomicU16,
-    dgram_rx: AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
+    dgram_rx: AsyncMutex<tokio::sync::mpsc::Receiver<Bytes>>,
     _hold_stream: AsyncMutex<(quinn::SendStream, quinn::RecvStream)>,
 }
 
@@ -1520,7 +1578,7 @@ impl Socks5OutboundUdpSession {
                 stream.read_exact(&mut b).await?;
                 let ip = IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]));
                 let port = u16::from_be_bytes([b[4], b[5]]);
-                // Crucial for cloud VPC servers (e.g. AWS EC2 `18.143.185.178` returning `172.31.x.x` in `BND.ADDR`!):
+                // Crucial for cloud VPC servers (e.g. AWS EC2 `192.0.2.20` returning `172.31.x.x` in `BND.ADDR`!):
                 // if `proxy_ip` is public and `BND.ADDR` is private/unspecified/loopback, send UDP to `proxy_ip:port`!
                 let eff_ip = if ip.is_unspecified() || (proxy_is_public && is_nonroutable_bnd(ip)) {
                     proxy_ip
@@ -1652,9 +1710,9 @@ pub struct TuicV5QuicUdpSession {
     assoc_id: u16,
     quic_stream_mode: bool,
     pkt_id: AtomicU16,
-    dgram_rx: AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
+    dgram_rx: AsyncMutex<tokio::sync::mpsc::Receiver<Bytes>>,
     frags: AsyncMutex<std::collections::HashMap<u16, TuicFragSlot>>,
-    uni_rx: AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    uni_rx: AsyncMutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
 }
 
 impl Drop for TuicV5QuicUdpSession {
@@ -1695,7 +1753,7 @@ impl TuicV5QuicUdpSession {
         let uni_rx = if quic_stream_mode {
             demux.subscribe_uni(&conn, QUIC_DEMUX_KIND_TUIC5, assoc_id as u32)
         } else {
-            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
             rx
         };
         Self {
@@ -1867,8 +1925,8 @@ pub struct TuicV4QuicUdpSession {
     demux: Arc<QuicConnDemux>,
     assoc_id: u32,
     quic_stream_mode: bool,
-    dgram_rx: AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
-    uni_rx: AsyncMutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    dgram_rx: AsyncMutex<tokio::sync::mpsc::Receiver<Bytes>>,
+    uni_rx: AsyncMutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
 }
 
 impl Drop for TuicV4QuicUdpSession {
@@ -1905,7 +1963,7 @@ impl TuicV4QuicUdpSession {
         let uni_rx = if quic_stream_mode {
             demux.subscribe_uni(&conn, QUIC_DEMUX_KIND_TUIC4, assoc_id)
         } else {
-            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
             rx
         };
         Self {
@@ -2396,6 +2454,7 @@ impl OutboundConnector {
                     salamander_psk,
                     use_gecko,
                     node.skip_cert_verify,
+                    self.fwmark,
                 )
                 .await?;
                 Ok(Arc::new(Hysteria2QuicUdpSession::new(conn)))
@@ -2423,6 +2482,7 @@ impl OutboundConnector {
                     xplus_obfs,
                     wechat_video,
                     node.skip_cert_verify,
+                    self.fwmark,
                 )
                 .await?;
                 let sess = HysteriaV1QuicUdpSession::establish(conn, initial_target).await?;
@@ -2448,6 +2508,7 @@ impl OutboundConnector {
                         alpn_str,
                         token,
                         node.skip_cert_verify,
+                        self.fwmark,
                     )
                     .await?;
                     Ok(Arc::new(TuicV4QuicUdpSession::new_with_mode(conn, quic_mode)))
@@ -2459,6 +2520,7 @@ impl OutboundConnector {
                         uuid_trim,
                         node.credential.as_deref().unwrap_or(""),
                         node.skip_cert_verify,
+                        self.fwmark,
                     )
                     .await?;
                     Ok(Arc::new(TuicV5QuicUdpSession::new_with_mode(conn, quic_mode)))
@@ -2829,5 +2891,9 @@ mod tests {
         let (rx_payload, rx_src) = sess.recv_from().await.unwrap();
         assert_eq!(rx_src, target);
         assert_eq!(rx_payload, b"QUIC_SHLO");
+
+        // Replaying the exact same server UDP packet_id must be rejected by the per-session replay window!
+        let replay_err = sess.decode_datagram(&resp_wire).unwrap_err();
+        assert_eq!(replay_err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

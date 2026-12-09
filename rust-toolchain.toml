@@ -1,0 +1,6 @@
+[toolchain]
+# Latest stable is required (Cargo.lock v4 + recent dependency MSRVs).
+# Pin to a concrete version (e.g. "1.88.0") for fully reproducible release builds.
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

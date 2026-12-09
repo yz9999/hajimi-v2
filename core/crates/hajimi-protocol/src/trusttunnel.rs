@@ -778,6 +778,7 @@ async fn get_or_dial_trusttunnel_h3_conn(
     server_sa: SocketAddr,
     sni_host: &str,
     skip_verify: bool,
+    fwmark: Option<u32>,
 ) -> io::Result<quinn::Connection> {
     let key: PoolKey = (server_sa, sni_host.to_string(), skip_verify);
     let pool = TRUSTTUNNEL_H3_POOL.get_or_init(|| AsyncMutex::new(HashMap::new()));
@@ -791,7 +792,7 @@ async fn get_or_dial_trusttunnel_h3_conn(
         }
     }
     let (ep, conn) =
-        crate::connector::open_quic_endpoint_and_conn(server_sa, sni_host, b"h3", None, skip_verify).await?;
+        crate::connector::open_quic_endpoint_and_conn(server_sa, sni_host, b"h3", None, skip_verify, fwmark).await?;
     // Open RFC 9114 §6.2.1 Client Control Stream (`0x00`) + empty SETTINGS frame (`0x04, 0x00`),
     // plus QPACK encoder (`0x02`) and decoder (`0x03`) uni streams for full quiche::h3 & quic-go/http3 compatibility.
     if let Ok(mut ctrl) = conn.open_uni().await {
@@ -833,7 +834,31 @@ pub async fn open_trusttunnel_h3_connect_authority(
     username: Option<&str>,
     password: Option<&str>,
 ) -> io::Result<BoxedByteStream> {
-    let conn = get_or_dial_trusttunnel_h3_conn(server_sa, sni_host, skip_verify).await?;
+    open_trusttunnel_h3_connect_authority_with_fwmark(
+        server_sa,
+        sni_host,
+        skip_verify,
+        None,
+        authority,
+        ua_suffix,
+        username,
+        password,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_trusttunnel_h3_connect_authority_with_fwmark(
+    server_sa: SocketAddr,
+    sni_host: &str,
+    skip_verify: bool,
+    fwmark: Option<u32>,
+    authority: &str,
+    ua_suffix: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> io::Result<BoxedByteStream> {
+    let conn = get_or_dial_trusttunnel_h3_conn(server_sa, sni_host, skip_verify, fwmark).await?;
     let (mut send, mut recv) = conn
         .open_bi()
         .await
@@ -1177,10 +1202,11 @@ async fn dial_trusttunnel_smart_authority(
     if prefer_quic || learned == Some(LearnedTtPath::H3Quic) {
         match tokio::time::timeout(
             std::time::Duration::from_millis(2200),
-            open_trusttunnel_h3_connect_authority(
+            open_trusttunnel_h3_connect_authority_with_fwmark(
                 server_sa,
                 sni_host,
                 skip_verify,
+                fwmark,
                 authority,
                 ua_suffix,
                 username,
@@ -1218,10 +1244,11 @@ async fn dial_trusttunnel_smart_authority(
             // while accepting QUIC (`h3`) and/or default SNI `"vpn.endpoint"`.
             if let Ok(Ok(h3_s)) = tokio::time::timeout(
                 std::time::Duration::from_millis(2000),
-                open_trusttunnel_h3_connect_authority(
+                open_trusttunnel_h3_connect_authority_with_fwmark(
                     server_sa,
                     sni_host,
                     skip_verify,
+                    fwmark,
                     authority,
                     ua_suffix,
                     username,

@@ -2,13 +2,37 @@
 
 use crate::carriers::BoxedByteStream;
 use crate::connector::ProxyTargetAddr;
-use crate::inbound::verify_inbound_target;
+use crate::inbound::{verify_inbound_domain, verify_inbound_target};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
+
+/// P5: upper bound for the SOCKS5 / HTTP proxy handshake phase (slowloris guard).
+const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn handshake_timeout_err() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "inbound proxy handshake timed out")
+}
+
+/// Anti-reflection policy for both IP and domain targets.
+fn target_allowed(target: &ProxyTargetAddr, block_reflection: bool) -> bool {
+    match target {
+        ProxyTargetAddr::Ip(sa) => verify_inbound_target(sa.ip(), block_reflection).is_ok(),
+        ProxyTargetAddr::Domain(d, _) => verify_inbound_domain(d, block_reflection).is_ok(),
+    }
+}
+
+/// Normalises IPv4-mapped IPv6 so `::ffff:127.0.0.1` and `127.0.0.1` compare equal.
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct InboundRequestContext {
@@ -111,13 +135,7 @@ impl InboundServersHandle {
     }
 }
 
-async fn handle_socks5_client(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    block_reflection: bool,
-    handler: StreamHandlerFn,
-    udp_handler: Option<UdpRelayFn>,
-) -> io::Result<()> {
+async fn socks5_handshake(stream: &mut TcpStream) -> io::Result<(u8, ProxyTargetAddr)> {
     let mut ver_nmethods = [0u8; 2];
     stream.read_exact(&mut ver_nmethods).await?;
     if ver_nmethods[0] != 0x05 {
@@ -125,6 +143,8 @@ async fn handle_socks5_client(
     }
     let mut methods = vec![0u8; ver_nmethods[1] as usize];
     stream.read_exact(&mut methods).await?;
+    // NOTE (P0-5 / audit item d): NO-AUTH only. RFC 1929 cannot be enforced here
+    // because no inbound credential configuration is plumbed into this server.
     stream.write_all(&[0x05, 0x00]).await?; // NO AUTHENTICATION REQUIRED on local loopback
 
     let mut req_hdr = [0u8; 4];
@@ -133,22 +153,41 @@ async fn handle_socks5_client(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 req"));
     }
     let cmd = req_hdr[1];
-    let target = read_socks5_target(&mut stream, req_hdr[3]).await?;
+    let target = read_socks5_target(stream, req_hdr[3]).await?;
+    Ok((cmd, target))
+}
 
-    if let ProxyTargetAddr::Ip(sa) = &target {
-        if verify_inbound_target(sa.ip(), block_reflection).is_err() {
-            let _ = stream.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            return Ok(());
-        }
+async fn handle_socks5_client(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    block_reflection: bool,
+    handler: StreamHandlerFn,
+    udp_handler: Option<UdpRelayFn>,
+) -> io::Result<()> {
+    let (cmd, target) = tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, socks5_handshake(&mut stream))
+        .await
+        .map_err(|_| handshake_timeout_err())??;
+
+    // For TCP CONNECT (`0x01`), `target` is the outbound destination; for UDP ASSOCIATE (`0x03`),
+    // RFC 1928 §6 specifies `DST.ADDR` is the client's own expected UDP address (typically `0.0.0.0:0`),
+    // while each datagram's destination is checked individually in the `0x03` loop below.
+    if cmd != 0x03 && !target_allowed(&target, block_reflection) {
+        let _ = stream.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        return Ok(());
     }
 
     match cmd {
         0x01 => {
             // TCP CONNECT
-            stream
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
-                .await?;
-            stream.flush().await?;
+            tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, async {
+                stream
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await?;
+                stream.flush().await?;
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(|_| handshake_timeout_err())??;
             let ctx = InboundRequestContext {
                 client_addr: peer,
                 inbound_proto: "SOCKS5",
@@ -160,6 +199,12 @@ async fn handle_socks5_client(
         }
         0x03 => {
             // SOCKS5 UDP ASSOCIATE (RFC 1928 Section 7) — supports IPv4, IPv6, and Domain ATYPs + Outbound Proxy Relay!
+            // P4: without an outbound UDP relay handler we must NOT fall back to a
+            // direct (unproxied) UDP socket — that leaks traffic. Reply 0x07.
+            let Some(uh) = udp_handler else {
+                let _ = stream.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                return Ok(());
+            };
             let udp_relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
             let relay_port = udp_relay.local_addr()?.port();
             let mut reply = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
@@ -167,14 +212,9 @@ async fn handle_socks5_client(
             stream.write_all(&reply).await?;
             stream.flush().await?;
 
-            let out_udp = if udp_handler.is_none() {
-                Some(UdpSocket::bind("0.0.0.0:0").await?)
-            } else {
-                None
-            };
-            let mut client_udp_addr: Option<SocketAddr> = None;
+            // P4: only accept datagrams coming from the TCP control connection's IP.
+            let peer_ip = canonical_ip(peer.ip());
             let mut buf_in = vec![0u8; 65535];
-            let mut buf_out = vec![0u8; 65535];
             let mut tcp_eof = [0u8; 1];
 
             loop {
@@ -186,30 +226,21 @@ async fn handle_socks5_client(
                     }
                     recv_in = udp_relay.recv_from(&mut buf_in) => {
                         if let Ok((n, src_sa)) = recv_in {
+                            let src_ip = canonical_ip(src_sa.ip());
+                            // The relay socket is bound to 127.0.0.1, so a client on `::1`
+                            // legitimately sends from 127.0.0.1: treat loopback↔loopback as equal.
+                            if src_ip != peer_ip && !(src_ip.is_loopback() && peer_ip.is_loopback()) {
+                                continue;
+                            }
                             if n > 6 && buf_in[2] == 0 {
-                                client_udp_addr = Some(src_sa);
                                 if let Some((dst_target, used)) = crate::udp_relay::decode_socks_addr(&buf_in[3..n]) {
-                                    let payload = buf_in[3 + used..n].to_vec();
-                                    if let Some(uh) = &udp_handler {
-                                        uh(peer, dst_target, payload, udp_relay.clone(), src_sa);
-                                    } else if let (Some(ref sock), ProxyTargetAddr::Ip(dst_sa)) = (&out_udp, dst_target) {
-                                        let _ = sock.send_to(&payload, dst_sa).await;
+                                    if !target_allowed(&dst_target, block_reflection) {
+                                        continue;
                                     }
+                                    let payload = buf_in[3 + used..n].to_vec();
+                                    uh(peer, dst_target, payload, udp_relay.clone(), src_sa);
                                 }
                             }
-                        }
-                    }
-                    recv_out = async {
-                        match &out_udp {
-                            Some(sock) => sock.recv_from(&mut buf_out).await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if let (Ok((n, remote_sa)), Some(c_sa)) = (recv_out, client_udp_addr) {
-                            let mut pkt = vec![0x00, 0x00, 0x00];
-                            ProxyTargetAddr::Ip(remote_sa).encode_socks_addr(&mut pkt);
-                            pkt.extend_from_slice(&buf_out[..n]);
-                            let _ = udp_relay.send_to(&pkt, c_sa).await;
                         }
                     }
                 }
@@ -283,18 +314,27 @@ async fn handle_http_proxy_client(
 ) -> io::Result<()> {
     let mut hdr = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
-    let hdr_end = loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
+    // P5: bound the header read phase with a timeout (slowloris guard).
+    let hdr_end = match tokio::time::timeout(INBOUND_HANDSHAKE_TIMEOUT, async {
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<Option<usize>, io::Error>(None);
+            }
+            hdr.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(pos + 4));
+            }
+            if hdr.len() > 16384 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP proxy header too large"));
+            }
         }
-        hdr.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if hdr.len() > 16384 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP proxy header too large"));
-        }
+    })
+    .await
+    .map_err(|_| handshake_timeout_err())??
+    {
+        Some(end) => end,
+        None => return Ok(()),
     };
 
     let head_str = String::from_utf8_lossy(&hdr[..hdr_end]);
@@ -308,11 +348,9 @@ async fn handle_http_proxy_client(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let target = parse_authority_target(raw_uri, 443)?;
-        if let ProxyTargetAddr::Ip(sa) = &target {
-            if verify_inbound_target(sa.ip(), block_reflection).is_err() {
-                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
-                return Ok(());
-            }
+        if !target_allowed(&target, block_reflection) {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+            return Ok(());
         }
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -332,11 +370,9 @@ async fn handle_http_proxy_client(
             None => (rest, "/".to_string()),
         };
         let target = parse_authority_target(authority, 80)?;
-        if let ProxyTargetAddr::Ip(sa) = &target {
-            if verify_inbound_target(sa.ip(), block_reflection).is_err() {
-                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
-                return Ok(());
-            }
+        if !target_allowed(&target, block_reflection) {
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+            return Ok(());
         }
         let mut rewritten = format!("{method} {path_part} {}\r\n", parts[2]);
         for line in head_str.lines().skip(1) {
@@ -382,4 +418,96 @@ fn parse_authority_target(authority: &str, default_port: u16) -> io::Result<Prox
         return Ok(ProxyTargetAddr::Ip(SocketAddr::new(ip, default_port)));
     }
     Ok(ProxyTargetAddr::Domain(authority.to_string(), default_port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn test_udp_associate_rejects_without_handler_and_enforces_reflection_policy() {
+        let noop_tcp: StreamHandlerFn = Arc::new(|_ctx, _s| {});
+
+        // 1. Without `udp_handler`, UDP ASSOCIATE must reply `0x07` (Command not supported).
+        let inb_no_udp = InboundServersHandle::bind_and_serve(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            noop_tcp.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut c1 = TcpStream::connect(inb_no_udp.socks_addr).await.unwrap();
+        c1.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut mrep = [0u8; 2];
+        c1.read_exact(&mut mrep).await.unwrap();
+        assert_eq!(mrep, [0x05, 0x00]);
+        c1.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep1 = [0u8; 10];
+        c1.read_exact(&mut rep1).await.unwrap();
+        assert_eq!(rep1[1], 0x07);
+        inb_no_udp.stop();
+
+        // 2. With `udp_handler` and `block_reflection = true`, UDP ASSOCIATE (`0.0.0.0:0`) succeeds,
+        //    blocks `localhost` / `127.0.0.1` datagrams, and forwards public targets (`192.0.2.10:53`).
+        let (tx, mut rx) = mpsc::channel::<(ProxyTargetAddr, Vec<u8>)>(8);
+        let inb_udp = InboundServersHandle::bind_and_serve_with_udp(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            noop_tcp,
+            Some(Arc::new(move |_peer, dst, payload, _sock, _src| {
+                let _ = tx.try_send((dst, payload));
+            })),
+        )
+        .await
+        .unwrap();
+
+        let mut c2 = TcpStream::connect(inb_udp.socks_addr).await.unwrap();
+        c2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        c2.read_exact(&mut mrep).await.unwrap();
+        c2.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep2 = [0u8; 10];
+        c2.read_exact(&mut rep2).await.unwrap();
+        assert_eq!(rep2[1], 0x00);
+        let relay_port = u16::from_be_bytes([rep2[8], rep2[9]]);
+        let relay_sa = SocketAddr::from(([127, 0, 0, 1], relay_port));
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // Blocked domain datagram (`localhost:53`)
+        let mut bad_dom = vec![0x00, 0x00, 0x00];
+        ProxyTargetAddr::Domain("localhost".to_string(), 53).encode_socks_addr(&mut bad_dom);
+        bad_dom.extend_from_slice(b"BAD");
+        cli_udp.send_to(&bad_dom, relay_sa).await.unwrap();
+
+        // Allowed public IP datagram (`192.0.2.10:53`)
+        let allowed_dst = ProxyTargetAddr::Ip("192.0.2.10:53".parse().unwrap());
+        let mut ok_pkt = vec![0x00, 0x00, 0x00];
+        allowed_dst.encode_socks_addr(&mut ok_pkt);
+        ok_pkt.extend_from_slice(b"GOOD_DNS");
+        cli_udp.send_to(&ok_pkt, relay_sa).await.unwrap();
+
+        let (got_dst, got_pay) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_dst, allowed_dst);
+        assert_eq!(got_pay, b"GOOD_DNS");
+
+        // Also verify TCP CONNECT to `foo.localhost:80` is rejected with `0x02`.
+        let mut c3 = TcpStream::connect(inb_udp.socks_addr).await.unwrap();
+        c3.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        c3.read_exact(&mut mrep).await.unwrap();
+        let mut creq = vec![0x05, 0x01, 0x00];
+        ProxyTargetAddr::Domain("foo.localhost".to_string(), 80).encode_socks_addr(&mut creq);
+        c3.write_all(&creq).await.unwrap();
+        let mut rep3 = [0u8; 10];
+        c3.read_exact(&mut rep3).await.unwrap();
+        assert_eq!(rep3[1], 0x02);
+
+        inb_udp.stop();
+    }
 }

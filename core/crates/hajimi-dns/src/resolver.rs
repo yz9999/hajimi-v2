@@ -9,7 +9,7 @@
 //! - IPv4-first (`A` before `AAAA`) candidate ordering so dual-stack hosts never stall on IPv4-only links.
 
 use crate::cache::CoWDnsQueryCache;
-use crate::codec::{build_dns_query, parse_dns_response, QTYPE_A, QTYPE_AAAA};
+use crate::codec::{build_dns_query, parse_dns_response, response_matches_query, QTYPE_A, QTYPE_AAAA};
 use crate::happy_eyeballs::FakeIpPool;
 use crate::wire_analyzer::{check_qname_tunnel_anomaly, verify_soa_is_ancestor};
 use bytes::Bytes;
@@ -213,6 +213,11 @@ pub enum UpstreamDnsSpec {
 }
 
 impl UpstreamDnsSpec {
+    /// `true` for DoT / DoH / DoQ upstreams (queries are not observable on the wire).
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Dot { .. } | Self::Doh { .. } | Self::Doq { .. })
+    }
+
     pub fn parse_endpoint(raw: &str) -> Option<Self> {
         let s = raw.trim();
         if s.is_empty() {
@@ -221,7 +226,7 @@ impl UpstreamDnsSpec {
         if let Some(rest) = s.strip_prefix("tls://") {
             let host_only = rest.split('/').next().unwrap_or(rest);
             let (host, port) = split_host_port(host_only, 853);
-            let ip = bootstrap_known_doh_ip(host).unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+            let ip = bootstrap_known_doh_ip(host).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             Some(Self::Dot {
                 server_addr: SocketAddr::new(ip, port),
                 server_name: host.to_string(),
@@ -232,7 +237,7 @@ impl UpstreamDnsSpec {
                 None => (rest, "/dns-query".to_string()),
             };
             let (host, port) = split_host_port(authority, 443);
-            let ip = bootstrap_known_doh_ip(host).unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+            let ip = bootstrap_known_doh_ip(host).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             Some(Self::Doh {
                 server_addr: SocketAddr::new(ip, port),
                 server_name: host.to_string(),
@@ -241,7 +246,7 @@ impl UpstreamDnsSpec {
         } else if let Some(rest) = s.strip_prefix("quic://") {
             let host_only = rest.split('/').next().unwrap_or(rest);
             let (host, port) = split_host_port(host_only, 853);
-            let ip = bootstrap_known_doh_ip(host).unwrap_or(IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14)));
+            let ip = bootstrap_known_doh_ip(host).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             Some(Self::Doq {
                 server_addr: SocketAddr::new(ip, port),
                 server_name: host.to_string(),
@@ -284,15 +289,17 @@ fn bootstrap_known_doh_ip(host: &str) -> Option<IpAddr> {
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
         return Some(ip);
     }
-    match host.to_ascii_lowercase().as_str() {
+    match host.trim_end_matches('.').to_ascii_lowercase().as_str() {
         "dns.cloudflare.com" | "cloudflare-dns.com" | "one.one.one.one" => {
             Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
         }
         "dns.google" | "dns.google.com" => Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
         "dns.quad9.net" => Some(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))),
         "dns.alidns.com" | "alidns.com" => Some(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))),
-        "doh.pub" | "dot.pub" => Some(IpAddr::V4(Ipv4Addr::new(1, 12, 12, 12))),
+        "doh.pub" | "dot.pub" | "dns.pub" => Some(IpAddr::V4(Ipv4Addr::new(1, 12, 12, 12))),
         "dns.adguard-dns.com" | "dns.adguard.com" => Some(IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14))),
+        "doh.opendns.com" => Some(IpAddr::V4(Ipv4Addr::new(208, 67, 222, 222))),
+        "doh.sb" | "dot.sb" => Some(IpAddr::V4(Ipv4Addr::new(185, 222, 222, 222))),
         _ => None,
     }
 }
@@ -329,6 +336,18 @@ impl Default for DnsResolverConfig {
     }
 }
 
+/// Cache key for DoQ endpoints: (is_ipv6, is_loopback, outbound ifindex, outbound bound IPv4).
+/// The binding parts are included so a network / TUN state change never reuses a socket bound to a
+/// stale (or TUN-looping) interface.
+type DoqEndpointKey = (bool, bool, u32, u32);
+
+/// Max number of hostile/unrelated UDP datagrams ignored per UDP DNS exchange (audit C8).
+const MAX_IGNORED_UDP_DATAGRAMS: usize = 32;
+/// Explicit recursion bound on `resolve_host` (audit C11).
+const MAX_RESOLVE_HOST_DEPTH: u8 = 4;
+/// TTL for bootstrapped DoH/DoT/DoQ server hostname IPs.
+const BOOTSTRAP_CACHE_TTL: Duration = Duration::from_secs(600);
+
 pub struct DnsResolverEngine {
     cfg: RwLock<DnsResolverConfig>,
     pub wire_cache: CoWDnsQueryCache,
@@ -336,21 +355,42 @@ pub struct DnsResolverEngine {
     pub fake_ip: Mutex<FakeIpPool>,
     tls_connector: TlsConnector,
     doh_h2_pool: tokio::sync::Mutex<HashMap<(SocketAddr, String), h2::client::SendRequest<Bytes>>>,
+    /// Audit C1: when `true` (default) and at least one encrypted upstream (DoH/DoT/DoQ) is configured,
+    /// user queries are NEVER sent over plaintext UDP/TCP (no hardcoded plaintext fallback, no OS resolver).
+    strict_encrypted: AtomicBool,
+    /// Audit C15: pre-built DoQ QUIC client configuration + cached QUIC endpoints and connections.
+    doq_client_cfg: quinn::ClientConfig,
+    doq_endpoints: Mutex<HashMap<DoqEndpointKey, quinn::Endpoint>>,
+    doq_conns: Mutex<HashMap<(DoqEndpointKey, SocketAddr, String), quinn::Connection>>,
+    /// Cached plaintext-bootstrapped IPs exclusively for DoH/DoT/DoQ upstream server hostnames.
+    bootstrap_cache: Mutex<HashMap<String, (IpAddr, Instant)>>,
 }
 
 impl DnsResolverEngine {
     pub fn new(cfg: DnsResolverConfig) -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let roots = Arc::new(roots);
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("valid TLS 1.2/1.3 baseline")
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        tls_cfg.resumption = rustls::client::Resumption::in_memory_sessions(64);
+
+        let mut doq_tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("valid TLS 1.2/1.3 baseline")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        tls_cfg.resumption = rustls::client::Resumption::in_memory_sessions(64);
+        doq_tls_cfg.alpn_protocols = vec![b"doq".to_vec()];
+        doq_tls_cfg.resumption = rustls::client::Resumption::in_memory_sessions(32);
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(doq_tls_cfg)
+            .expect("ring provider supports QUIC TLS 1.3");
+        let doq_client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
 
         Self {
             cfg: RwLock::new(cfg),
@@ -359,7 +399,42 @@ impl DnsResolverEngine {
             fake_ip: Mutex::new(FakeIpPool::new()),
             tls_connector: TlsConnector::from(Arc::new(tls_cfg)),
             doh_h2_pool: tokio::sync::Mutex::new(HashMap::new()),
+            strict_encrypted: AtomicBool::new(true),
+            doq_client_cfg,
+            doq_endpoints: Mutex::new(HashMap::new()),
+            doq_conns: Mutex::new(HashMap::new()),
+            bootstrap_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Enables/disables strict encrypted DNS (default: enabled). See `strict_encrypted` field docs.
+    pub fn set_strict_encrypted(&self, strict: bool) {
+        self.strict_encrypted.store(strict, Ordering::SeqCst);
+    }
+
+    pub fn strict_encrypted(&self) -> bool {
+        self.strict_encrypted.load(Ordering::Relaxed)
+    }
+
+    /// `true` when strict mode is on AND at least one encrypted upstream is configured, i.e. plaintext
+    /// DNS must not be used for user queries.
+    pub fn strict_encrypted_active(&self) -> bool {
+        self.strict_encrypted() && self.cfg.read().upstreams.iter().any(UpstreamDnsSpec::is_encrypted)
+    }
+
+    /// Upstreams allowed for user queries (+ timeout and serve-stale window).
+    ///
+    /// In strict mode plaintext upstreams are dropped for user queries; DoH/DoT/DoQ server hostnames
+    /// are bootstrapped separately via `bootstrap_known_doh_ip` / `resolve_encrypted_server_addr`.
+    fn user_query_upstreams(&self) -> (Vec<UpstreamDnsSpec>, Duration, u64) {
+        let g = self.cfg.read();
+        let strict = self.strict_encrypted() && g.upstreams.iter().any(UpstreamDnsSpec::is_encrypted);
+        let ups: Vec<UpstreamDnsSpec> = if strict {
+            g.upstreams.iter().filter(|u| u.is_encrypted()).cloned().collect()
+        } else {
+            g.upstreams.clone()
+        };
+        (ups, g.timeout, g.serve_stale_secs)
     }
 
     pub fn update_config(&self, cfg: DnsResolverConfig) {
@@ -370,9 +445,154 @@ impl DnsResolverEngine {
         self.cfg.read().clone()
     }
 
+    /// Flushes the answer caches only. Audit C10: the Fake-IP pool is intentionally NOT reset here
+    /// (apps keep using cached `198.18.x.x` answers across network changes); use `reset_fake_ip_pool`.
     pub fn flush_caches(&self) {
         self.wire_cache.clear();
         self.negative_cache.lock().clear();
+        self.bootstrap_cache.lock().clear();
+    }
+
+    /// Returns `true` when `host` is the configured `server_name` of a DoT/DoH/DoQ upstream (not an IP literal).
+    fn is_encrypted_upstream_hostname(&self, host: &str) -> bool {
+        let norm = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+        if norm.is_empty() || norm.parse::<IpAddr>().is_ok() {
+            return false;
+        }
+        let g = self.cfg.read();
+        g.upstreams.iter().any(|u| match u {
+            UpstreamDnsSpec::Dot { server_name, .. }
+            | UpstreamDnsSpec::Doh { server_name, .. }
+            | UpstreamDnsSpec::Doq { server_name, .. } => {
+                server_name.trim_end_matches('.').eq_ignore_ascii_case(norm)
+            }
+            UpstreamDnsSpec::Udp(_) | UpstreamDnsSpec::Tcp(_) => false,
+        })
+    }
+
+    /// Acyclic plaintext bootstrap resolver used ONLY for DoH/DoT/DoQ server hostnames (or when
+    /// `strict_encrypted_active()` is false). Never calls `resolve_host`, `query_qtype`, or any
+    /// encrypted upstream, so bootstrap resolution can never recurse.
+    async fn bootstrap_resolve_plaintext(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            if !ip.is_unspecified() && !is_fake_ip_v4(ip) {
+                return Ok(vec![ip]);
+            }
+        }
+        let tx_id: u16 = rand::thread_rng().gen();
+        let qwire = build_dns_query(tx_id, clean, QTYPE_A)?;
+
+        let configured_plain: Vec<UpstreamDnsSpec> = {
+            let g = self.cfg.read();
+            g.upstreams
+                .iter()
+                .filter(|u| matches!(u, UpstreamDnsSpec::Udp(_) | UpstreamDnsSpec::Tcp(_)))
+                .cloned()
+                .collect()
+        };
+
+        for spec in &configured_plain {
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_millis(900), self.exchange_wire(spec, &qwire)).await
+            {
+                if let Ok(parsed) = parse_dns_response(&resp) {
+                    let real_ips: Vec<IpAddr> = parsed
+                        .ips
+                        .into_iter()
+                        .filter(|&ip| !ip.is_unspecified() && !is_fake_ip_v4(ip))
+                        .collect();
+                    if !real_ips.is_empty() {
+                        return Ok(real_ips);
+                    }
+                }
+            }
+        }
+
+        // Protected physical-NIC bootstrap UDP & TCP fallback (strictly bound to physical NIC!)
+        for boot_ip in [
+            Ipv4Addr::new(223, 5, 5, 5),
+            Ipv4Addr::new(119, 29, 29, 29),
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ] {
+            let boot_udp = UpstreamDnsSpec::Udp(SocketAddr::new(IpAddr::V4(boot_ip), 53));
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_millis(900), self.exchange_wire(&boot_udp, &qwire)).await
+            {
+                if let Ok(parsed) = parse_dns_response(&resp) {
+                    let real_ips: Vec<IpAddr> = parsed
+                        .ips
+                        .into_iter()
+                        .filter(|&ip| !ip.is_unspecified() && !is_fake_ip_v4(ip))
+                        .collect();
+                    if !real_ips.is_empty() {
+                        return Ok(real_ips);
+                    }
+                }
+            }
+            let boot_tcp = UpstreamDnsSpec::Tcp(SocketAddr::new(IpAddr::V4(boot_ip), 53));
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(Duration::from_millis(1000), self.exchange_wire(&boot_tcp, &qwire)).await
+            {
+                if let Ok(parsed) = parse_dns_response(&resp) {
+                    let real_ips: Vec<IpAddr> = parsed
+                        .ips
+                        .into_iter()
+                        .filter(|&ip| !ip.is_unspecified() && !is_fake_ip_v4(ip))
+                        .collect();
+                    if !real_ips.is_empty() {
+                        return Ok(real_ips);
+                    }
+                }
+            }
+        }
+        Err(format!("bootstrap plaintext DNS resolution failed for {clean}"))
+    }
+
+    /// Resolves `server_addr` for a DoT/DoH/DoQ upstream when `parse_endpoint` left an unspecified IP
+    /// (`0.0.0.0`) for a custom hostname, caching the bootstrapped IP without ever leaking user queries.
+    async fn resolve_encrypted_server_addr(
+        &self,
+        server_addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<SocketAddr, String> {
+        if !server_addr.ip().is_unspecified() {
+            return Ok(server_addr);
+        }
+        if let Some(ip) = bootstrap_known_doh_ip(server_name) {
+            return Ok(SocketAddr::new(ip, server_addr.port()));
+        }
+        let key = server_name.trim().trim_end_matches('.').to_ascii_lowercase();
+        {
+            let now = Instant::now();
+            let guard = self.bootstrap_cache.lock();
+            if let Some(&(ip, exp)) = guard.get(&key) {
+                if now < exp {
+                    return Ok(SocketAddr::new(ip, server_addr.port()));
+                }
+            }
+        }
+        let ips = self.bootstrap_resolve_plaintext(&key).await?;
+        let ip = *ips
+            .first()
+            .ok_or_else(|| format!("no bootstrap IP resolved for encrypted DNS host {server_name}"))?;
+        {
+            let now = Instant::now();
+            let mut guard = self.bootstrap_cache.lock();
+            if guard.len() >= 64 {
+                guard.retain(|_, &mut (_, exp)| exp > now);
+                if guard.len() >= 64 {
+                    guard.clear();
+                }
+            }
+            guard.insert(key, (ip, now + BOOTSTRAP_CACHE_TTL));
+        }
+        Ok(SocketAddr::new(ip, server_addr.port()))
+    }
+
+    /// Explicitly drops every Fake-IP mapping (e.g. on full engine restart).
+    pub fn reset_fake_ip_pool(&self) {
         *self.fake_ip.lock() = FakeIpPool::new();
     }
 
@@ -380,16 +600,34 @@ impl DnsResolverEngine {
         self.fake_ip.lock().allocate(domain)
     }
 
+    /// Like `allocate_fake_ip`, but returns `None` for IP-literal qnames (no mapping is created).
+    pub fn try_allocate_fake_ip(&self, domain: &str) -> Option<Ipv4Addr> {
+        self.fake_ip.lock().try_allocate(domain)
+    }
+
     pub fn lookup_fake_ip_domain(&self, ip: Ipv4Addr) -> Option<String> {
-        self.fake_ip.lock().reverse_lookup(ip)
+        // Refreshes the LRU position: the mapping is actively used by a connection.
+        self.fake_ip.lock().reverse_lookup_touch(ip)
     }
 
     pub async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        self.resolve_host_with_depth(host, 0).await
+    }
+
+    async fn resolve_host_with_depth(&self, host: &str, depth: u8) -> Result<Vec<IpAddr>, String> {
+        if depth > MAX_RESOLVE_HOST_DEPTH {
+            return Err(format!("DNS resolve_host recursion depth exceeded for {host}"));
+        }
         let clean_host = host.trim().trim_matches(['[', ']']);
         if let Ok(ip) = clean_host.parse::<IpAddr>() {
             if let IpAddr::V4(v4) = ip {
                 if let Some(real_domain) = self.lookup_fake_ip_domain(v4) {
-                    return Box::pin(self.resolve_host(&real_domain)).await;
+                    // Recursion guard (audit C11): a fake mapping must point at a real domain name; if it
+                    // were an IP literal the recursive call could loop forever.
+                    if real_domain.trim().trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+                        return Err(format!("Fake-IP {v4} maps to IP literal {real_domain}"));
+                    }
+                    return Box::pin(self.resolve_host_with_depth(&real_domain, depth + 1)).await;
                 }
             }
             return Ok(vec![ip]);
@@ -419,40 +657,17 @@ impl DnsResolverEngine {
             return Ok(addrs);
         }
 
-        // Protected physical-NIC bootstrap UDP & TCP fallback (strictly bound to physical NIC!)
-        let tx_id: u16 = rand::thread_rng().gen();
-        if let Ok(qwire) = build_dns_query(tx_id, clean_host.trim_end_matches('.'), QTYPE_A) {
-            for boot_ip in [
-                Ipv4Addr::new(223, 5, 5, 5),
-                Ipv4Addr::new(119, 29, 29, 29),
-                Ipv4Addr::new(1, 1, 1, 1),
-                Ipv4Addr::new(8, 8, 8, 8),
-            ] {
-                let boot_udp = UpstreamDnsSpec::Udp(SocketAddr::new(IpAddr::V4(boot_ip), 53));
-                if let Ok(Ok(resp)) =
-                    tokio::time::timeout(Duration::from_millis(900), self.exchange_wire(&boot_udp, &qwire)).await
-                {
-                    if let Ok(parsed) = parse_dns_response(&resp) {
-                        let real_ips: Vec<IpAddr> =
-                            parsed.ips.into_iter().filter(|&ip| !is_fake_ip_v4(ip)).collect();
-                        if !real_ips.is_empty() {
-                            return Ok(real_ips);
-                        }
-                    }
-                }
-                let boot_tcp = UpstreamDnsSpec::Tcp(SocketAddr::new(IpAddr::V4(boot_ip), 53));
-                if let Ok(Ok(resp)) =
-                    tokio::time::timeout(Duration::from_millis(1000), self.exchange_wire(&boot_tcp, &qwire)).await
-                {
-                    if let Ok(parsed) = parse_dns_response(&resp) {
-                        let real_ips: Vec<IpAddr> =
-                            parsed.ips.into_iter().filter(|&ip| !is_fake_ip_v4(ip)).collect();
-                        if !real_ips.is_empty() {
-                            return Ok(real_ips);
-                        }
-                    }
-                }
-            }
+        // Audit C1: with strict encrypted DNS and at least one encrypted upstream configured, never
+        // fall back to hardcoded plaintext resolvers or the OS resolver for user queries (both leak
+        // the qname). Bootstrap resolution is permitted ONLY for configured DoH/DoT/DoQ server hostnames.
+        if self.strict_encrypted_active() && !self.is_encrypted_upstream_hostname(clean_host) {
+            return Err(format!(
+                "encrypted DNS resolution failed for {clean_host} (strict mode, no plaintext fallback)"
+            ));
+        }
+
+        if let Ok(boot_ips) = self.bootstrap_resolve_plaintext(clean_host).await {
+            return Ok(boot_ips);
         }
 
         // CRITICAL ANTI-LOOP: When TUN is active, NEVER call `tokio::net::lookup_host` (`getaddrinfo`),
@@ -486,10 +701,7 @@ impl DnsResolverEngine {
     }
 
     pub async fn exchange_raw_dns_query(&self, query_wire: &[u8]) -> Result<Vec<u8>, String> {
-        let (upstreams, timeout) = {
-            let g = self.cfg.read();
-            (g.upstreams.clone(), g.timeout)
-        };
+        let (upstreams, timeout, _) = self.user_query_upstreams();
         let mut last_err = "no DNS upstreams configured".to_string();
         for upstream in &upstreams {
             match tokio::time::timeout(timeout, self.exchange_wire(upstream, query_wire)).await {
@@ -518,10 +730,7 @@ impl DnsResolverEngine {
         }
 
         let query_wire = build_dns_query(tx_id, &norm, qtype)?;
-        let (upstreams, timeout, serve_stale_secs) = {
-            let g = self.cfg.read();
-            (g.upstreams.clone(), g.timeout, g.serve_stale_secs)
-        };
+        let (upstreams, timeout, serve_stale_secs) = self.user_query_upstreams();
 
         let mut last_err = String::from("no DNS upstreams configured");
         for upstream in &upstreams {
@@ -580,7 +789,86 @@ impl DnsResolverEngine {
         Err(last_err)
     }
 
+    #[inline]
+    fn doq_endpoint_key(server_addr: &SocketAddr) -> DoqEndpointKey {
+        (
+            server_addr.is_ipv6(),
+            server_addr.ip().is_loopback(),
+            get_dns_windows_outbound_ifindex(),
+            DNS_WINDOWS_OUTBOUND_IPV4.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Returns a cached QUIC endpoint for DoQ (audit C15), creating it on first use.
+    fn doq_endpoint(&self, server_addr: &SocketAddr) -> Result<(DoqEndpointKey, quinn::Endpoint), String> {
+        let key = Self::doq_endpoint_key(server_addr);
+        if let Some(ep) = self.doq_endpoints.lock().get(&key) {
+            return Ok((key, ep.clone()));
+        }
+
+        let std_udp = bind_protected_dns_std_udp(key.0, key.1).map_err(|e| e.to_string())?;
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            std_udp,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| e.to_string())?;
+        endpoint.set_default_client_config(self.doq_client_cfg.clone());
+
+        let mut guard = self.doq_endpoints.lock();
+        if guard.len() >= 8 {
+            // Old keys belong to previous network bindings; drop them.
+            guard.clear();
+        }
+        guard.insert(key, endpoint.clone());
+        Ok((key, endpoint))
+    }
+
+    /// Returns a cached live QUIC connection to `(server_addr, server_name)` for DoQ (audit C15).
+    async fn doq_connection(&self, server_addr: SocketAddr, server_name: &str) -> Result<quinn::Connection, String> {
+        let (ep_key, endpoint) = self.doq_endpoint(&server_addr)?;
+        let conn_key = (ep_key, server_addr, server_name.to_string());
+        {
+            let mut guard = self.doq_conns.lock();
+            if let Some(existing) = guard.get(&conn_key) {
+                if existing.close_reason().is_none() {
+                    return Ok(existing.clone());
+                }
+                guard.remove(&conn_key);
+            }
+        }
+        let conn = endpoint
+            .connect(server_addr, server_name)
+            .map_err(|e| e.to_string())?
+            .await
+            .map_err(|e| e.to_string())?;
+        {
+            let mut guard = self.doq_conns.lock();
+            guard.retain(|_, c| c.close_reason().is_none());
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(conn_key, conn.clone());
+        }
+        Ok(conn)
+    }
+
+    /// Performs one exchange and validates the answer against the query (audit C8): the response must
+    /// be a reply (QR=1) with the same TxID and the same question (case-insensitive QNAME + QTYPE).
     async fn exchange_wire(&self, upstream: &UpstreamDnsSpec, query_wire: &[u8]) -> Result<Vec<u8>, String> {
+        let resp = self.exchange_wire_unchecked(upstream, query_wire).await?;
+        if !response_matches_query(query_wire, &resp) {
+            return Err("DNS response does not match query (TxID/question mismatch)".to_string());
+        }
+        Ok(resp)
+    }
+
+    async fn exchange_wire_unchecked(
+        &self,
+        upstream: &UpstreamDnsSpec,
+        query_wire: &[u8],
+    ) -> Result<Vec<u8>, String> {
         match upstream {
             UpstreamDnsSpec::Udp(addr) => {
                 let std_udp = bind_protected_dns_std_udp(addr.is_ipv6(), addr.ip().is_loopback())
@@ -588,8 +876,19 @@ impl DnsResolverEngine {
                 let sock = UdpSocket::from_std(std_udp).map_err(|e| e.to_string())?;
                 sock.send_to(query_wire, addr).await.map_err(|e| e.to_string())?;
                 let mut buf = [0u8; 4096];
-                let (n, _) = sock.recv_from(&mut buf).await.map_err(|e| e.to_string())?;
-                Ok(buf[..n].to_vec())
+                // Audit C8: ignore datagrams from other sources or not answering our question
+                // (off-path spoofing); keep waiting – callers bound this with a timeout.
+                for _ in 0..MAX_IGNORED_UDP_DATAGRAMS {
+                    let (n, src) = sock.recv_from(&mut buf).await.map_err(|e| e.to_string())?;
+                    if src.ip() != addr.ip() || src.port() != addr.port() {
+                        continue;
+                    }
+                    if !response_matches_query(query_wire, &buf[..n]) {
+                        continue;
+                    }
+                    return Ok(buf[..n].to_vec());
+                }
+                Err("too many unmatched UDP DNS datagrams".to_string())
             }
             UpstreamDnsSpec::Tcp(addr) => {
                 let mut stream = dial_protected_dns_tcp(*addr).await.map_err(|e| e.to_string())?;
@@ -599,7 +898,8 @@ impl DnsResolverEngine {
                 server_addr,
                 server_name,
             } => {
-                let tcp = dial_protected_dns_tcp(*server_addr)
+                let resolved_addr = self.resolve_encrypted_server_addr(*server_addr, server_name).await?;
+                let tcp = dial_protected_dns_tcp(resolved_addr)
                     .await
                     .map_err(|e| e.to_string())?;
                 let sni = ServerName::try_from(server_name.clone()).map_err(|e| e.to_string())?;
@@ -615,7 +915,8 @@ impl DnsResolverEngine {
                 server_name,
                 path,
             } => {
-                let pool_key = (*server_addr, server_name.clone());
+                let resolved_addr = self.resolve_encrypted_server_addr(*server_addr, server_name).await?;
+                let pool_key = (resolved_addr, server_name.clone());
                 let cached_h2 = {
                     let guard = self.doh_h2_pool.lock().await;
                     guard.get(&pool_key).cloned()
@@ -623,7 +924,7 @@ impl DnsResolverEngine {
                 let mut h2_client = match cached_h2 {
                     Some(c) if c.clone().ready().await.is_ok() => c,
                     _ => {
-                        let tcp = dial_protected_dns_tcp(*server_addr)
+                        let tcp = dial_protected_dns_tcp(resolved_addr)
                             .await
                             .map_err(|e| e.to_string())?;
                         let sni = ServerName::try_from(server_name.clone()).map_err(|e| e.to_string())?;
@@ -683,38 +984,19 @@ impl DnsResolverEngine {
                 server_addr,
                 server_name,
             } => {
-                let mut roots = rustls::RootCertStore::empty();
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                #[allow(deprecated)]
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
-                let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .map_err(|e| e.to_string())?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                tls_cfg.alpn_protocols = vec![b"doq".to_vec()];
-                let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
-                    .map_err(|e| e.to_string())?;
-                let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-                let std_udp = bind_protected_dns_std_udp(
-                    server_addr.is_ipv6(),
-                    server_addr.ip().is_loopback(),
-                )
-                .map_err(|e| e.to_string())?;
-                let mut endpoint = quinn::Endpoint::new(
-                    quinn::EndpointConfig::default(),
-                    None,
-                    std_udp,
-                    Arc::new(quinn::TokioRuntime),
-                )
-                .map_err(|e| e.to_string())?;
-                endpoint.set_default_client_config(client_cfg);
-                let conn = endpoint
-                    .connect(*server_addr, server_name)
-                    .map_err(|e| e.to_string())?
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let (mut send_s, mut recv_s) = conn.open_bi().await.map_err(|e| e.to_string())?;
+                let resolved_addr = self.resolve_encrypted_server_addr(*server_addr, server_name).await?;
+                let conn = self.doq_connection(resolved_addr, server_name).await?;
+                let (mut send_s, mut recv_s) = match conn.open_bi().await {
+                    Ok(bi) => bi,
+                    Err(_) => {
+                        let ep_key = Self::doq_endpoint_key(&resolved_addr);
+                        self.doq_conns
+                            .lock()
+                            .remove(&(ep_key, resolved_addr, server_name.clone()));
+                        let fresh = self.doq_connection(resolved_addr, server_name).await?;
+                        fresh.open_bi().await.map_err(|e| e.to_string())?
+                    }
+                };
                 let mut doq_frame = Vec::with_capacity(2 + query_wire.len());
                 doq_frame.extend_from_slice(&(query_wire.len() as u16).to_be_bytes());
                 doq_frame.extend_from_slice(query_wire);
@@ -787,5 +1069,165 @@ mod tests {
 
         let cached_ips = resolver.query_qtype("example.com", QTYPE_A).await.unwrap();
         assert_eq!(cached_ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    }
+
+    #[tokio::test]
+    async fn test_udp_ignores_mismatched_question_then_accepts_valid() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = server_sock.recv_from(&mut buf).await {
+                // 1) Spoofed answer for a different name, same TxID: must be ignored.
+                let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+                let other_q = build_dns_query(tx_id, "evil.example", QTYPE_A).unwrap();
+                if let Some(bad) = build_fake_ip_a_reply(&other_q, Ipv4Addr::new(6, 6, 6, 6), 120) {
+                    let _ = server_sock.send_to(&bad, peer).await;
+                }
+                // 2) Genuine answer.
+                if let Some(reply) = build_fake_ip_a_reply(&buf[..n], Ipv4Addr::new(93, 184, 216, 34), 120) {
+                    let _ = server_sock.send_to(&reply, peer).await;
+                }
+            }
+        });
+
+        let resolver = DnsResolverEngine::new(DnsResolverConfig {
+            upstreams: vec![UpstreamDnsSpec::Udp(server_addr)],
+            timeout: Duration::from_secs(2),
+            serve_stale_secs: 60,
+            ipv6_enabled: false,
+        });
+        let ips = resolver.query_qtype("example.com", QTYPE_A).await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    }
+
+    #[test]
+    fn test_strict_encrypted_filters_plaintext_upstreams() {
+        let resolver = DnsResolverEngine::new(DnsResolverConfig::default());
+        assert!(resolver.strict_encrypted());
+        assert!(resolver.strict_encrypted_active());
+        let (ups, _, _) = resolver.user_query_upstreams();
+        assert!(!ups.is_empty());
+        assert!(ups.iter().all(UpstreamDnsSpec::is_encrypted));
+
+        resolver.set_strict_encrypted(false);
+        assert!(!resolver.strict_encrypted_active());
+        let (ups, _, _) = resolver.user_query_upstreams();
+        assert!(ups.iter().any(|u| !u.is_encrypted()));
+
+        // Plaintext-only configuration keeps working even in strict mode.
+        resolver.set_strict_encrypted(true);
+        resolver.update_config(DnsResolverConfig {
+            upstreams: vec![UpstreamDnsSpec::Udp("127.0.0.1:53".parse().unwrap())],
+            timeout: Duration::from_secs(1),
+            serve_stale_secs: 0,
+            ipv6_enabled: false,
+        });
+        assert!(!resolver.strict_encrypted_active());
+        assert_eq!(resolver.user_query_upstreams().0.len(), 1);
+    }
+
+    #[test]
+    fn test_flush_caches_keeps_fake_ip_mappings() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_send<T: Send>(_: T) {}
+        assert_send_sync::<DnsResolverEngine>();
+
+        let resolver = DnsResolverEngine::new(DnsResolverConfig::default());
+        assert_send(resolver.resolve_host("example.com"));
+        assert_send(resolver.exchange_raw_dns_query(b""));
+        let ip = resolver.allocate_fake_ip("keep.example.com");
+        resolver.flush_caches();
+        assert_eq!(resolver.lookup_fake_ip_domain(ip).as_deref(), Some("keep.example.com"));
+        resolver.reset_fake_ip_pool();
+        assert_eq!(resolver.lookup_fake_ip_domain(ip), None);
+        assert_eq!(resolver.try_allocate_fake_ip("198.18.0.9"), None);
+    }
+
+    #[tokio::test]
+    async fn test_udp_ignores_spoofed_source_addr() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let spoof_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = server_sock.recv_from(&mut buf).await {
+                // 1) Matching TxID & QNAME, but sent from an unrelated UDP source port -> must be rejected.
+                if let Some(spoofed) = build_fake_ip_a_reply(&buf[..n], Ipv4Addr::new(6, 6, 6, 6), 120) {
+                    let _ = spoof_sock.send_to(&spoofed, peer).await;
+                }
+                // 2) Authentic response from `server_addr`.
+                if let Some(reply) = build_fake_ip_a_reply(&buf[..n], Ipv4Addr::new(93, 184, 216, 34), 120) {
+                    let _ = server_sock.send_to(&reply, peer).await;
+                }
+            }
+        });
+
+        let resolver = DnsResolverEngine::new(DnsResolverConfig {
+            upstreams: vec![UpstreamDnsSpec::Udp(server_addr)],
+            timeout: Duration::from_secs(2),
+            serve_stale_secs: 60,
+            ipv6_enabled: false,
+        });
+        let ips = resolver.query_qtype("example.com", QTYPE_A).await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    }
+
+    #[tokio::test]
+    async fn test_strict_encrypted_bootstraps_doh_host_without_leaking_user_query() {
+        use crate::codec::parse_dns_question;
+
+        let boot_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let boot_addr = boot_sock.local_addr().unwrap();
+        let seen_qnames: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_qnames.clone();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = boot_sock.recv_from(&mut buf).await {
+                if let Some((_, qname, _)) = parse_dns_question(&buf[..n]) {
+                    seen_clone.lock().push(qname.clone());
+                    let ans_ip = if qname == "my-doh.example.test" {
+                        Ipv4Addr::LOCALHOST
+                    } else {
+                        Ipv4Addr::new(203, 0, 113, 99)
+                    };
+                    if let Some(reply) = build_fake_ip_a_reply(&buf[..n], ans_ip, 120) {
+                        let _ = boot_sock.send_to(&reply, peer).await;
+                    }
+                }
+            }
+        });
+
+        // Pick an ephemeral port guaranteed to refuse TCP connections immediately.
+        let closed_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_tcp.local_addr().unwrap().port();
+        drop(closed_tcp);
+
+        let doh_spec =
+            UpstreamDnsSpec::parse_endpoint(&format!("https://my-doh.example.test:{closed_port}/dns-query")).unwrap();
+        let resolver = DnsResolverEngine::new(DnsResolverConfig {
+            upstreams: vec![doh_spec, UpstreamDnsSpec::Udp(boot_addr)],
+            timeout: Duration::from_millis(500),
+            serve_stale_secs: 0,
+            ipv6_enabled: false,
+        });
+        assert!(resolver.strict_encrypted_active());
+
+        // 1) User query: DoH server hostname IS bootstrapped via `boot_sock`, DoH TCP fails on `closed_port`,
+        //    and strict mode MUST NOT leak `"secret-user.example"` to `boot_sock`.
+        let err = resolver.resolve_host("secret-user.example").await.unwrap_err();
+        assert!(err.contains("strict mode"), "unexpected error: {err}");
+        {
+            let seen = seen_qnames.lock();
+            assert!(seen.iter().any(|q| q == "my-doh.example.test"));
+            assert!(!seen.iter().any(|q| q == "secret-user.example"));
+        }
+
+        // 2) Resolving the configured DoH upstream's own hostname succeeds via bootstrap without recursion.
+        let boot_ips = resolver.resolve_host("my-doh.example.test").await.unwrap();
+        assert_eq!(boot_ips, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
     }
 }

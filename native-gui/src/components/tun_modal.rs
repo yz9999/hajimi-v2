@@ -150,9 +150,18 @@ pub fn render_tun_wizard_modal(
                     }
                 } else if !readiness.driver_ready && cfg!(windows) {
                     if ui.add(primary_button("离线释放内置 WHQL wintun.dll", p)).clicked() {
-                        platform::extract_bundled_windows_binaries(data_dir);
-                        *last_err = None;
-                        outcome = TunModalOutcome::Banner("已释放内置 WireGuard WHQL wintun.dll 驱动文件".to_string());
+                        match platform::extract_bundled_windows_binaries(data_dir) {
+                            Ok(()) => {
+                                *last_err = None;
+                                outcome = TunModalOutcome::Banner(
+                                    "已释放内置 WireGuard WHQL wintun.dll 驱动文件".to_string(),
+                                );
+                            }
+                            Err(e) => {
+                                *last_err = Some(e.clone());
+                                outcome = TunModalOutcome::Banner(e);
+                            }
+                        }
                     }
                 } else if !readiness.privilege_ready {
                     if cfg!(windows) {

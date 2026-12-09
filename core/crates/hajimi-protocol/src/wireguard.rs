@@ -169,6 +169,35 @@ impl ReplayWindow2048 {
         }
     }
 
+    /// Read-only replay check: `true` if `seq` would be accepted by [`commit`](Self::commit).
+    ///
+    /// SECURITY (P0-5): callers must call `check()` before AEAD decryption and only
+    /// `commit()` after the tag verified, so a forged packet with a huge counter and
+    /// a bad tag cannot advance the window and blackhole subsequent valid packets.
+    pub fn check(&self, seq: u64) -> bool {
+        if seq >= (1u64 << 60) {
+            return false;
+        }
+        if !self.initialized || seq > self.max_seq {
+            return true;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= 2048 {
+            return false;
+        }
+        let w = (diff >> 6) as usize;
+        let b = 1u64 << (diff & 63);
+        (self.bitmap[w] & b) == 0
+    }
+
+    /// Marks `seq` as received (only call after successful authentication).
+    /// Returns `false` (without mutating) if `seq` is not acceptable.
+    pub fn commit(&mut self, seq: u64) -> bool {
+        self.accept(seq)
+    }
+
+    /// Combined check + commit (kept for API compatibility). Prefer
+    /// `check()` -> decrypt -> `commit()` on authenticated paths.
     pub fn accept(&mut self, seq: u64) -> bool {
         if seq >= (1u64 << 60) {
             return false;
@@ -422,13 +451,18 @@ impl WireGuardSession {
             return Ok(None);
         }
         let counter = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
-        if !self.replay.accept(counter) {
+        // check (read-only) -> AEAD open -> commit: unauthenticated packets must
+        // never mutate the replay window.
+        if !self.replay.check(counter) {
             return Ok(None);
         }
         let mut ct = pkt[16..].to_vec();
         self.recv_cipher
             .decrypt_in_place(Nonce::from_slice(&wg_nonce(counter)), b"", &mut ct)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "WG Type 4 open failed"))?;
+        if !self.replay.commit(counter) {
+            return Ok(None);
+        }
         if ct.is_empty() {
             return Ok(None);
         }
@@ -701,7 +735,7 @@ async fn get_or_dial_wg_peer_with_fallbacks(
     // Build ordered candidate endpoints:
     // 1) Previously verified reachable endpoint for this `(client_priv, server_pub)` peer (if in `endpoint_sa` or `fallback_endpoints`)
     // 2) Configured `endpoint_sa`
-    // 3) Dual-stack sibling / fallback endpoints (e.g. IPv6 `[2406:da18:...]:51820` when ISP drops IPv4 `:51820` UDP!)
+    // 3) Dual-stack sibling / fallback endpoints (e.g. IPv6 `[2001:db8::10]:51820` when ISP drops IPv4 `:51820` UDP!)
     let mut candidate_eps: Vec<SocketAddr> = Vec::with_capacity(1 + fallback_endpoints.len());
     if let Some(&(cached_ep, ts)) = WG_REACHABLE_ENDPOINT_CACHE
         .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
@@ -1133,7 +1167,8 @@ async fn get_or_dial_wg_peer_with_fallbacks(
                         } else {
                             let decap = match cur_wg.decapsulate_l3(pkt) {
                                 Ok(Some(p)) => Some(p),
-                                _ => prev_wg.as_mut().and_then(|old| old.decapsulate_l3(pkt).ok().flatten()),
+                                Ok(None) => prev_wg.as_mut().and_then(|old| old.decapsulate_l3(pkt).ok().flatten()),
+                                Err(_) => None,
                             };
                             if let Some(l3) = decap {
                                 phy.rx.push_back(l3);
@@ -2006,6 +2041,26 @@ impl AsyncUdpSession for WireGuardUdpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_replay_window_check_is_read_only_and_commit_updates() {
+        let mut w = ReplayWindow2048::new();
+        assert!(w.commit(0));
+        assert!(w.commit(1));
+        // A forged huge counter only gets *checked* (bad AEAD tag => never committed).
+        assert!(w.check((1u64 << 59) + 12345));
+        // Subsequent legitimate low counters must still be accepted.
+        assert!(w.check(2));
+        assert!(w.commit(2));
+        // Replays are rejected by both check and commit.
+        assert!(!w.check(2));
+        assert!(!w.commit(2));
+        assert!(!w.check(1u64 << 60));
+        // After a real advance, too-old counters fall out of the window.
+        assert!(w.commit(5000));
+        assert!(!w.check(3));
+        assert!(w.check(4999));
+    }
 
     #[test]
     fn test_wireguard_noise_ikpsk2_monotonic_tai64n_and_smoltcp_udp() {

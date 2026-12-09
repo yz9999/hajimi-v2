@@ -696,14 +696,29 @@ impl AsyncRead for SsrStream {
                         self.rx_wire.extend_from_slice(filled);
                         self.drain_tls_records();
                     } else {
+                        let prev_len = self.rx_raw.len();
                         self.rx_raw.extend_from_slice(filled);
-                    }
-                    if self.obfs_strip_http {
-                        if let Some(pos) = self.rx_raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            self.rx_raw.drain(..pos + 4);
-                            self.obfs_strip_http = false;
-                        } else {
-                            continue;
+                        if self.obfs_strip_http {
+                            let scan_from = prev_len.saturating_sub(3);
+                            if let Some(rel) = self.rx_raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_end = scan_from + rel + 4;
+                                if hdr_end > 16384 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "SSR HTTP obfs response header exceeds 16 KiB limit",
+                                    )));
+                                }
+                                self.rx_raw.drain(..hdr_end);
+                                self.obfs_strip_http = false;
+                            } else {
+                                if self.rx_raw.len() > 16384 {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "SSR HTTP obfs response header exceeds 16 KiB limit",
+                                    )));
+                                }
+                                continue;
+                            }
                         }
                     }
                     if self.dec.is_none() && self.rx_raw.len() >= self.iv_len {
@@ -844,5 +859,65 @@ mod tests {
             assert_eq!(&out, b"PONG!");
             srv.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn test_ssr_http_obfs_header_16kib_cap_and_split_crlf() {
+        let target = ProxyTargetAddr::Domain("ssr.hajimi.dev".to_string(), 443);
+
+        // 1. Oversized HTTP obfs response header (>16 KiB without `\r\n\r\n`) must fail with InvalidData.
+        let (c_bad, mut s_bad) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            let mut sink = [0u8; 1024];
+            let _ = s_bad.read(&mut sink).await;
+            let _ = s_bad.write_all(&vec![b'X'; 17_000]).await;
+        });
+        let mut ssr_bad = establish_ssr_stream(
+            Box::new(c_bad),
+            "aes-128-cfb",
+            "ssr-pass",
+            "origin",
+            "http_simple",
+            "www.bing.com",
+            &target,
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 16];
+        let err = ssr_bad.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Valid HTTP obfs header split across `\r\n` + `\r\n` must strip cleanly.
+        let (c_ok, mut s_ok) = tokio::io::duplex(65536);
+        tokio::spawn(async move {
+            let mut sink = [0u8; 1024];
+            let _ = s_ok.read(&mut sink).await;
+            let (klen, ivlen) = ssr_key_iv_lens("aes-128-cfb").unwrap();
+            let key = evp_bytes_to_key(b"ssr-pass", klen);
+            let tx_iv = vec![0x33u8; ivlen];
+            let mut enc = SsrStreamEncryptor::new("aes-128-cfb", &key, &tx_iv).unwrap();
+            let mut reply = b"HTTP_OBFS_OK".to_vec();
+            enc.apply(&mut reply);
+
+            s_ok.write_all(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r").await.unwrap();
+            s_ok.flush().await.unwrap();
+            s_ok.write_all(b"\n\r\n").await.unwrap();
+            s_ok.write_all(&tx_iv).await.unwrap();
+            s_ok.write_all(&reply).await.unwrap();
+        });
+        let mut ssr_ok = establish_ssr_stream(
+            Box::new(c_ok),
+            "aes-128-cfb",
+            "ssr-pass",
+            "origin",
+            "http_simple",
+            "www.bing.com",
+            &target,
+        )
+        .await
+        .unwrap();
+        let mut got = [0u8; 12];
+        ssr_ok.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"HTTP_OBFS_OK");
     }
 }

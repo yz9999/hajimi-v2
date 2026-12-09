@@ -276,7 +276,7 @@ async fn test_official_snell_servers_and_all_5_compat_modes_e2e() {
         SnellCompatFlavor::Compat16Pool7,
     ] {
         let srv_sa = spawn_mock_compat_snell_server(
-            "SnellPSK-Hajimi-2026-TestKey",
+            "ExampleSnellPskPlaceholder00",
             flavor,
             echo_tcp_sa,
             echo_udp_sa,
@@ -288,7 +288,7 @@ async fn test_official_snell_servers_and_all_5_compat_modes_e2e() {
             let target = ProxyTargetAddr::Ip(echo_tcp_sa);
             let mut s = dial_snell_smart_tcp_ext(
                 srv_sa,
-                "SnellPSK-Hajimi-2026-TestKey",
+                "ExampleSnellPskPlaceholder00",
                 None,
                 4,
                 false,
@@ -320,7 +320,7 @@ async fn test_official_snell_servers_and_all_5_compat_modes_e2e() {
         let udp_task = tokio::spawn(async move {
             let sess = dial_snell_smart_udp_ext(
                 srv_sa,
-                "SnellPSK-Hajimi-2026-TestKey",
+                "ExampleSnellPskPlaceholder00",
                 None,
                 4,
                 false,
@@ -372,7 +372,7 @@ async fn test_official_snell_servers_and_all_5_compat_modes_e2e() {
         let bin_path = format!("{base_dir}/{bin_ver}/snell-server");
         let cfg_path = format!("{base_dir}/e2e_{label}.conf");
         let mut cfg = format!(
-            "[snell-server]\nlisten = 127.0.0.1:{port}\npsk = SnellPSK-Hajimi-2026-TestKey\nipv6 = false\n"
+            "[snell-server]\nlisten = 127.0.0.1:{port}\npsk = ExampleSnellPskPlaceholder00\nipv6 = false\n"
         );
         if let Some(ob) = obfs_opt {
             cfg.push_str(&format!("obfs = {ob}\n"));
@@ -396,7 +396,7 @@ async fn test_official_snell_servers_and_all_5_compat_modes_e2e() {
         // 1. Multi-frame 36 KB HTTP response over Snell
         let mut s1 = dial_snell_smart_tcp_ext(
             srv_sa,
-            "SnellPSK-Hajimi-2026-TestKey",
+            "ExampleSnellPskPlaceholder00",
             None,
             ver,
             false,
@@ -428,7 +428,7 @@ async fn test_official_snell_servers_and_all_5_compat_modes_e2e() {
         // 2. Client write + `shutdown()` half-close test (`HALF_CLOSE_TEST:`)
         let mut s2 = dial_snell_smart_tcp_ext(
             srv_sa,
-            "SnellPSK-Hajimi-2026-TestKey",
+            "ExampleSnellPskPlaceholder00",
             None,
             ver,
             false,
@@ -458,7 +458,7 @@ async fn test_official_snell_servers_and_all_5_compat_modes_e2e() {
         // 3. UDP datagram roundtrip over Snell
         let usess = dial_snell_smart_udp_ext(
             srv_sa,
-            "SnellPSK-Hajimi-2026-TestKey",
+            "ExampleSnellPskPlaceholder00",
             None,
             ver,
             false,

@@ -3457,7 +3457,7 @@ mod tests {
 
     #[test]
     fn test_sudoku_ws_auth_token_and_split_key_recovery() {
-        let yaml_key = "e71dc96228fd0db8edbcf5a34a3627566edc567ded4a2a5a10ca93e5260a580335e04bd31a8cd881f864960f3c8f147d430e3468531d0191530ac60c6f2feb08";
+        let yaml_key = "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000";
         let (psk, user_hash) = normalize_sudoku_client_key(yaml_key);
         assert_eq!(psk.len(), 64);
         assert_ne!(psk, yaml_key);
@@ -3472,7 +3472,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sudoku_legacy_v2_aead_roundtrip_and_auto_fallback() {
-        let yaml_key = "e71dc96228fd0db8edbcf5a34a3627566edc567ded4a2a5a10ca93e5260a580335e04bd31a8cd881f864960f3c8f147d430e3468531d0191530ac60c6f2feb08";
+        let yaml_key = "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000";
         let (psk, want_uh) = normalize_sudoku_client_key(yaml_key);
         let key32: [u8; 32] = Sha256::digest(psk.as_bytes()).into();
 
@@ -3597,7 +3597,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sudoku_zero_rtt_auto_adapts_server_packed_or_entropy_downlink() {
-        let yaml_key = "e71dc96228fd0db8edbcf5a34a3627566edc567ded4a2a5a10ca93e5260a580335e04bd31a8cd881f864960f3c8f147d430e3468531d0191530ac60c6f2feb08";
+        let yaml_key = "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000";
         let (psk, _) = normalize_sudoku_client_key(yaml_key);
 
         for (srv_down_ascii, srv_pure) in [(true, false), (false, false), (false, true)] {
@@ -3669,7 +3669,7 @@ mod tests {
                 padding_max: 7,
                 enable_pure_downlink: true,
                 disable_http_mask: false,
-                mask_host: "18.143.185.178:20012",
+                mask_host: "192.0.2.20:20012",
                 send_table_hint: false,
                 http_mask_mode: SudokuHttpMaskMode::Legacy,
                 mask_path_root: None,

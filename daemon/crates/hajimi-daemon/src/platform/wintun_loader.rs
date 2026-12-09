@@ -1,12 +1,12 @@
 //! Safe Win32 Dynamic Loader & Session Wrapper for `wintun.dll` L3 Ring-Buffer Virtual Adapter.
-//! Hardened against Win32 Error 2 (`ERROR_FILE_NOT_FOUND` on stale `SuggestedInstanceId` / missing `%WINDIR%\Temp`).
+//! Retained for future daemon-hosted Wintun ring pump integration (see audit D5 / Appendix B).
+#![allow(dead_code)]
 
+use hajimi_ipc::{is_trusted_windows_install_path, windows_trusted_install_roots};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
-const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
-const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const COINIT_MULTITHREADED: u32 = 0x0;
 const WINTUN_RING_CAPACITY: u32 = 0x0040_0000; // 4 MiB ring buffer
@@ -69,26 +69,24 @@ impl WintunActiveSession {
         unsafe {
             let _ = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
 
+            let roots = windows_trusted_install_roots();
             let mut h_mod = null_mut();
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
                     let candidate = dir.join("wintun.dll");
-                    if candidate.is_file() {
-                        let cw = to_wide_nul(&candidate.to_string_lossy());
-                        h_mod = LoadLibraryExW(cw.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if let Some(cs) = candidate.to_str() {
+                        if candidate.is_file() && is_trusted_windows_install_path(cs, &roots) {
+                            let cw = to_wide_nul(cs);
+                            h_mod = LoadLibraryExW(cw.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                        }
                     }
                 }
             }
             if h_mod.is_null() {
-                let dll_w = to_wide_nul("wintun.dll");
-                h_mod = LoadLibraryExW(
-                    dll_w.as_ptr(),
-                    null_mut(),
-                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-                );
-            }
-            if h_mod.is_null() {
-                return Err(format!("LoadLibraryExW(wintun.dll) failed (Win32 error {})", GetLastError()));
+                return Err(format!(
+                    "LoadLibraryExW(trusted ProgramFiles wintun.dll) failed (Win32 error {})",
+                    GetLastError()
+                ));
             }
 
             macro_rules! sym {
@@ -163,12 +161,10 @@ impl WintunActiveSession {
         }
     }
 
-    #[allow(dead_code)]
     pub fn read_wait_event_handle(&self) -> *mut c_void {
         unsafe { (self.fn_read_wait_event)(self.session) }
     }
 
-    #[allow(dead_code)]
     pub fn try_recv_l3_packet(&self) -> Option<Vec<u8>> {
         unsafe {
             let mut pkt_size: u32 = 0;
@@ -182,7 +178,6 @@ impl WintunActiveSession {
         }
     }
 
-    #[allow(dead_code)]
     pub fn send_l3_packet(&self, l3_frame: &[u8]) -> Result<(), String> {
         if l3_frame.is_empty() {
             return Ok(());

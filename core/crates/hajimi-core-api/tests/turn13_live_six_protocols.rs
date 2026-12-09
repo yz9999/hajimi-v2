@@ -180,7 +180,7 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
                 }
             });
 
-            let ss2022_psk = "W1uxlUdZxIOzco6tj1YDhCMQT6rJPRGHQGrkzmhrkgw=".to_string();
+            let ss2022_psk = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".to_string();
             let ss_lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ss_sa = ss_lis.local_addr().unwrap();
             let ss_psk_srv = ss2022_psk.clone();
@@ -239,8 +239,8 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
                         let mut salt = [0u8; 16];
                         salt.copy_from_slice(&raw[..16]);
                         raw.drain(..16);
-                        let mut dec = SnellDecoder::from_salt_versioned("SnellPSK-Hajimi-2026-TestKey", &salt, 4).unwrap();
-                        let mut probe_dec = SnellDecoder::from_salt_versioned("SnellPSK-Hajimi-2026-TestKey", &salt, 4).unwrap();
+                        let mut dec = SnellDecoder::from_salt_versioned("ExampleSnellPskPlaceholder00", &salt, 4).unwrap();
+                        let mut probe_dec = SnellDecoder::from_salt_versioned("ExampleSnellPskPlaceholder00", &salt, 4).unwrap();
                         let mut probe_buf = raw.clone();
                         let _ = probe_dec.try_decode(&mut probe_buf).unwrap().unwrap();
                         let _ = probe_buf;
@@ -269,7 +269,7 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
                         }
                         let mut uresp = Vec::new();
                         up.read_to_end(&mut uresp).await.unwrap();
-                        let mut enc = SnellEncoder::new_versioned("SnellPSK-Hajimi-2026-TestKey", 4, 280).unwrap();
+                        let mut enc = SnellEncoder::new_versioned("ExampleSnellPskPlaceholder00", 4, 280).unwrap();
                         let mut first_reply = vec![0x00];
                         first_reply.extend_from_slice(&uresp);
                         tcp.write_all(&enc.encode_frame(&first_reply).unwrap()).await.unwrap();
@@ -301,7 +301,7 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
                         let mut p_bytes = vec![0u8; plen[0] as usize];
                         tcp.read_exact(&mut p_bytes).await.unwrap();
                         assert_eq!(u_bytes, b"hajimi");
-                        assert_eq!(p_bytes, b"HajimiTestPass2026");
+                        assert_eq!(p_bytes, b"ExamplePassword000");
                         tcp.write_all(&[0x01, 0x00]).await.unwrap();
 
                         let mut chdr = [0u8; 4];
@@ -390,19 +390,22 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
     let snell_bin_buf = format!("{ref_dir}/snell-server");
     let snell_bin = snell_bin_buf.as_str();
     let mut real_snell_present = false;
-    if std::path::Path::new(snell_bin).exists() {
+    if !ref_dir.is_empty() && std::path::Path::new(snell_bin).exists() {
         let p_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let scfg = format!("[snell-server]\nlisten = 127.0.0.1:{p_port}\npsk = SnellPSK-Hajimi-2026-TestKey\nipv6 = false\n");
-        let scfg_p = format!("/tmp/hajimi_snell_real_{p_port}.conf");
+        let scfg = format!("[snell-server]\nlisten = 127.0.0.1:{p_port}\npsk = ExampleSnellPskPlaceholder00\nipv6 = false\n");
+        let tmp_base = std::env::temp_dir();
+        let scfg_p = tmp_base.join(format!("hajimi_snell_real_{p_port}.conf"));
         std::fs::write(&scfg_p, scfg).unwrap();
         if let Ok(c) = std::process::Command::new(snell_bin)
-            .args(["-c", &scfg_p, "-l", "verbose"]).stdout(std::fs::File::create("/tmp/snell_srv.log").unwrap()).stderr(std::fs::File::create("/tmp/snell_srv_err.log").unwrap())
+            .args(["-c", scfg_p.to_str().unwrap_or_default(), "-l", "verbose"])
+            .stdout(std::fs::File::create(tmp_base.join("snell_srv.log")).unwrap())
+            .stderr(std::fs::File::create(tmp_base.join("snell_srv_err.log")).unwrap())
             .spawn()
         {
             children.0.push(c);
             real_snell_present = true;
             extra_nodes.push_str(&format!(
-                "Snell-Official = snell, 127.0.0.1, {p_port}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true\nSnell-Official-NoReuse = snell, 127.0.0.1, {p_port}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=false, udp-relay=true\n"
+                "Snell-Official = snell, 127.0.0.1, {p_port}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true\nSnell-Official-NoReuse = snell, 127.0.0.1, {p_port}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=false, udp-relay=true\n"
             ));
         }
     }
@@ -410,15 +413,18 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
     let sudoku_bin_buf = format!("{ref_dir}/sudoku");
     let sudoku_bin = sudoku_bin_buf.as_str();
     let mut real_sudoku_present = false;
-    if std::path::Path::new(sudoku_bin).exists() {
+    if !ref_dir.is_empty() && std::path::Path::new(sudoku_bin).exists() {
         let free_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let cfg_path = format!("/tmp/hajimi_sudoku_multitable_{free_port}.json");
+        let cfg_path = std::env::temp_dir()
+            .join(format!("hajimi_sudoku_multitable_{free_port}.json"))
+            .to_string_lossy()
+            .into_owned();
         let srv_cfg = serde_json::json!({
             "mode": "server",
             "local_port": free_port,
             "fallback_address": "127.0.0.1:9",
             "suspicious_action": "silent",
-            "key": "a96320b7d6f2fd575ddd4803316e38ca95c0be55b06e4a4123e43240cd4e6e4a",
+            "key": "d4b4f5784868c3020403246717ec169ff79e26608ea126a1ab69ee77d1b16712",
             "aead": "aes-128-gcm",
             "padding_min": 2,
             "padding_max": 7,
@@ -438,7 +444,7 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
             children.0.push(c);
             real_sudoku_present = true;
             extra_nodes.push_str(&format!(
-                "Sudoku-Entropy = sudoku, 127.0.0.1, {free_port}, key=e71dc96228fd0db8edbcf5a34a3627566edc567ded4a2a5a10ca93e5260a580335e04bd31a8cd881f864960f3c8f147d430e3468531d0191530ac60c6f2feb08, aead-method=aes-128-gcm, table-type=up_ascii_down_entropy, custom-table=xvxvppvv, padding-min=2, padding-max=7, enable-pure-downlink=false, http-mask=true, http-mask-mode=legacy, udp-relay=true\n"
+                "Sudoku-Entropy = sudoku, 127.0.0.1, {free_port}, key=01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000, aead-method=aes-128-gcm, table-type=up_ascii_down_entropy, custom-table=xvxvppvv, padding-min=2, padding-max=7, enable-pure-downlink=false, http-mask=true, http-mask-mode=legacy, udp-relay=true\n"
             ));
         }
     }
@@ -448,7 +454,10 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
     if !ref_dir.is_empty() && std::path::Path::new(mihomo_bin).exists() {
         let wg_p = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let ss_p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mdir = format!("/tmp/hajimi_mihomo_test_{wg_p}");
+        let mdir = std::env::temp_dir()
+            .join(format!("hajimi_mihomo_test_{wg_p}"))
+            .to_string_lossy()
+            .into_owned();
         let _ = std::fs::create_dir_all(&mdir);
         // Generate self-signed cert/key via openssl for HTTPS-Connect & SOCKS5-TLS
         let cert_p = format!("{mdir}/srv.crt");
@@ -468,7 +477,7 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
         let s5tls_p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
         // Exact user WireGuard keypair derivation:
-        // Server private key = [0x55; 32] -> public key `k88...`, Client private key from user config `SHn26ahgQiSExc9rG/3vG0RhuFLSatg5w89jHqeag2A=` -> public key `0h...`
+        // Server private key = [0x55; 32] -> public key `k88...`, Client private key from user config `BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=` -> public key `0h...`
         let srv_wg_priv = "VTVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU="; // 32 bytes 0x55 -> clamped by WG
         // Compute x25519 public keys via python or precomputed RFC 7748 vectors:
         // priv = [9u8; 32] (`CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=`) -> pub = `hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTo=`? Let's use exact RFC 7748 pair!
@@ -484,7 +493,7 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
     private-key: {key_p}
     users:
       - username: hajimi
-        password: HajimiTestPass2026
+        password: ExamplePassword000
   - name: in-s5tls
     type: socks
     port: {s5tls_p}
@@ -493,7 +502,7 @@ fn test_live_ss2022_snell_socks5_http_and_sudoku_e2e() {
     private-key: {key_p}
     users:
       - username: hajimi
-        password: HajimiTestPass2026
+        password: ExamplePassword000
 "#)
         } else {
             String::new()
@@ -507,7 +516,7 @@ listeners:
     port: {ss_p}
     listen: 127.0.0.1
     cipher: 2022-blake3-chacha20-poly1305
-    password: "W1uxlUdZxIOzco6tj1YDhCMQT6rJPRGHQGrkzmhrkgw="
+    password: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
     udp: true{tls_listeners}
 "#);
         let mcfg_p = format!("{mdir}/config.yaml");
@@ -521,11 +530,11 @@ listeners:
             children.0.push(c);
             real_mihomo_present = ossl_ok;
             extra_nodes.push_str(&format!(
-                "SS2022-Mihomo = ss, 127.0.0.1, {ss_p}, encrypt-method=2022-blake3-chacha20-poly1305, password=\"W1uxlUdZxIOzco6tj1YDhCMQT6rJPRGHQGrkzmhrkgw=\", udp-relay=true\n"
+                "SS2022-Mihomo = ss, 127.0.0.1, {ss_p}, encrypt-method=2022-blake3-chacha20-poly1305, password=\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\", udp-relay=true\n"
             ));
             if ossl_ok {
                 extra_nodes.push_str(&format!(
-                    "HTTPS-Connect = https, 127.0.0.1, {https_p}, username=hajimi, password=HajimiTestPass2026, sni=127.0.0.1, skip-cert-verify=true\nSOCKS5-TLS = socks5-tls, 127.0.0.1, {s5tls_p}, username=hajimi, password=HajimiTestPass2026, sni=127.0.0.1, skip-cert-verify=true\n"
+                    "HTTPS-Connect = https, 127.0.0.1, {https_p}, username=hajimi, password=ExamplePassword000, sni=127.0.0.1, skip-cert-verify=true\nSOCKS5-TLS = socks5-tls, 127.0.0.1, {s5tls_p}, username=hajimi, password=ExamplePassword000, sni=127.0.0.1, skip-cert-verify=true\n"
                 ));
             }
         }
@@ -542,9 +551,9 @@ socks-port = 0
 
 [Proxy]
 SS2022-ChaCha20 = ss, 127.0.0.1, {ss_port}, encrypt-method=2022-blake3-chacha20-poly1305, password="{ss2022_psk_b64}", udp-relay=true
-Snell-v4 = snell, 127.0.0.1, {snell_port}, psk=SnellPSK-Hajimi-2026-TestKey, version=4, reuse=true, udp-relay=true
-SOCKS5-Auth = socks5, 127.0.0.1, {socks5_port}, username=hajimi, password=HajimiTestPass2026, udp-relay=true
-HTTP-Plain = http, 127.0.0.1, {http_acl_port}, username=hajimi, password=HajimiTestPass2026
+Snell-v4 = snell, 127.0.0.1, {snell_port}, psk=ExampleSnellPskPlaceholder00, version=4, reuse=true, udp-relay=true
+SOCKS5-Auth = socks5, 127.0.0.1, {socks5_port}, username=hajimi, password=ExamplePassword000, udp-relay=true
+HTTP-Plain = http, 127.0.0.1, {http_acl_port}, username=hajimi, password=ExamplePassword000
 {extra_nodes}
 [Proxy Group]
 Proxy = select, SS2022-ChaCha20, Snell-v4, SOCKS5-Auth, HTTP-Plain

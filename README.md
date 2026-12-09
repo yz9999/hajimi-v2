@@ -52,16 +52,19 @@ hajimi-v2/
 │       ├── hajimi-core-api/        # 运行时引擎、多格式配置解析、REST 控制器、内置 WebUI、Wintun/Unix TUN 泵与 C ABI
 │       ├── hajimi-protocol/        # 19 种出站协议线级实现、入站 HTTP/SOCKS5 服务、包长整形与 UCB1 评分器
 │       ├── hajimi-dataplane/       # smoltcp 用户态双栈 TUN 协议栈、L3/L4 报文解析与 TLS SNI / HTTP Host 嗅探
-│       ├── hajimi-dns/             # DoH / DoT / DoQ / UDP / TCP 解析器、CoW 缓存与双栈 Fake-IP 引擎
-│       └── hajimi-routing/         # 后缀字典树、进程名匹配器、内置规则集与 MaxMind MMDB GeoIP 解析器
+│       ├── hajimi-dns/             # DoH / DoT / DoQ / UDP / TCP 解析器、严格加密防泄漏、CoW 缓存与双栈 Fake-IP 引擎
+│       └── hajimi-routing/         # 后缀字典树、进程名匹配器、内置规则集与限深安全 MaxMind MMDB GeoIP 解析器
 ├── daemon/                         # 跨平台最小权限隔离守护服务 Workspace
 │   ├── crates/
-│   │   ├── hajimi-daemon/          # Windows Service / macOS LaunchDaemon / Linux Systemd TUN 服务与崩溃回滚日志
-│   │   └── hajimi-ipc/             # 路径隔离校验与 Unix SCM_RIGHTS 跨进程文件描述符传递
-│   └── assets/windows/wintun.dll   # Windows 官方签名 Wintun 虚拟网卡驱动
+│   │   ├── hajimi-daemon/          # macOS LaunchDaemon / Linux Systemd / Windows Service TUN 服务与原子回滚日志
+│   │   └── hajimi-ipc/             # 可信安装路径白名单校验与 Unix SCM_RIGHTS 跨进程文件描述符传递
+│   └── assets/windows/wintun.dll   # Windows 官方签名 Wintun 0.14.1 虚拟网卡驱动（运行时强制 SHA-256 核验）
 ├── native-gui/                     # Hajimi-Desktop 原生跨平台 GPU 桌面客户端 (eframe / egui)
-├── scripts/                        # Windows NSIS / Linux .deb / 跨平台自动化打包脚本
-├── tests/                          # C11 ABI 内存布局回归测试、Unix IPC 测试与多协议基准测试夹具
+├── scripts/                        # Windows NSIS / Linux .deb / macOS .dmg 自动化构建与打包脚本
+├── tests/                          # C11 ABI 内存布局、Unix IPC、协议线级向量回归测试与脱敏夹具
+├── ARCHITECTURE.md                 # 详细架构与安全边界设计说明书
+├── SECURITY.md                     # 安全模型与私密漏洞上报指南
+├── LICENSE                         # Apache License 2.0
 └── hajimi.example.conf             # 19 协议完整配置示例文件
 ```
 
@@ -70,7 +73,7 @@ hajimi-v2/
 ### 多格式订阅与配置直读
 桌面端支持**文件拖拽导入**、**本地文件浏览导入**、**远程订阅 URL 自动拉取（含 UA 轮换与代理回退）**以及**剪贴板分享链接批量导入**，原生兼容：
 1. **Surge / Hajimi `.conf`**：完整支持 `[General]`、`[Proxy]`、`[Proxy Group]`、`[Rule]`、`[WireGuard ...]` 语法。
-2. **Clash / Mihomo `.yaml`**：原生解析节点、策略组（`select` / `url-test` / `fallback` / `load-balance`）、`rule-providers` 与分流规则。
+2. **Clash / Mihomo `.yaml`**：原生解析节点、策略组（`select` / `url-test` / `fallback` / `load-balance`）、`rule-providers` 与分流规则（导入时自动隔离忽略外部 `external-controller` / `secret`，防止远程订阅篡改本地控制面）。
 3. **QVeil `.json` / `.jsonc`** 与 **Hajimi JSON** 持久化配置。
 4. **Base64 / 多行分享链接**：支持 `qveil://`、`vless://`、`vmess://`、`ss://`、`ssr://`、`trojan://`、`hy2://`、`hysteria://`、`tuic://`、`anytls://`、`snell://`、`wg://`、`socks5://`。
 
@@ -80,19 +83,25 @@ hajimi-v2/
 - `Ctrl/Cmd + 1 ~ 9`：快速切换「概览、节点、订阅、规则、DNS、连接、日志、TUN 诊断、主题外观」九大页面。
 
 ### 本地控制接口与内置 WebUI
-核心默认在 `127.0.0.1:6171` 启动带鉴权保护（`X-Key` 请求头 + Host / Sec-Fetch-Site 防护）的本地控制器与可视化 Web 控制台：
-- `GET /`：浏览器访问内置 Web 控制中心。
+核心默认仅在回环地址 `127.0.0.1:6171` 启动带对端回环校验与鉴权保护（常量时间 `X-Key` 请求头 + `Host` / `Origin` / `Sec-Fetch-Site` 防护 + `OsRng` 随机密钥）的本地控制器与可视化 Web 控制台：
+- `GET /`：本机浏览器访问内置 Web 控制中心。
 - `GET /v1/traffic`、`GET /v1/requests/active`、`POST /v1/requests/kill`：实时上下行速率与活跃连接管理。
 - `GET /v1/policies`、`GET /v1/policy_groups`、`POST /v1/policy_groups/select`、`POST /v1/policy_groups/test`：节点策略与并发测速。
-- `POST /v1/dns/flush`、`POST /v1/rulesets/refresh`：刷新加密 DNS / Fake-IP 缓存与远程规则集。
+- `POST /v1/dns/flush`、`POST /v1/rulesets/refresh`：刷新加密 DNS 响应缓存（保持活跃 Fake-IP 不断流）与远程规则集。
 - `GET /v1/logs`、`POST /v1/logs/enabled`、`POST /v1/logs/clear`：查看日志、热切换内核日志静默开关与清空缓冲。
 
 ## 从源码编译
 
-环境要求：安装最新稳定版 Rust 工具链（`rustup`，MSRV `1.80+`）。
+环境要求：安装最新稳定版 Rust 工具链（`rustup`，仓库自带 `rust-toolchain.toml`）。
 
-### Windows (`x64`)
-编译单文件独立版（将 `hajimi-daemon.exe` 与 `wintun.dll` 直接内嵌进 `Hajimi-Desktop.exe`，运行时自动释放）：
+### Windows (`x64` / `ARM64`)
+一键跑完测试并生成独立单文件版、便携压缩包与可选 NSIS 安装包（产物位于 `release-installer\`）：
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-windows-release.ps1
+# 如需同时编译 NSIS 安装包（需安装 NSIS）：
+powershell -ExecutionPolicy Bypass -File scripts/build-windows-release.ps1 -Installer
+```
+也可手动编译单文件独立版：
 ```powershell
 cargo build --manifest-path daemon/Cargo.toml --bin hajimi-daemon --release
 $env:HAJIMI_WIN_DAEMON_EXE = (Resolve-Path "daemon/target/release/hajimi-daemon.exe").Path
@@ -109,16 +118,20 @@ sudo apt-get update && sudo apt-get install -y \
 
 ./scripts/build-all-platforms.sh
 ```
-脚本会自动运行全套协议测试并在 `dist-v0.9.4/` 下生成便携包 `.tar.gz` 与 Debian/Ubuntu 安装包 `.deb`。
+脚本会自动运行全套测试并在 `release-installer/` 下生成便携包 `.tar.gz` 与 Debian/Ubuntu 安装包 `.deb`。
 
 ### macOS (`macOS 14.0+` Apple Silicon / Intel / Universal)
 ```bash
 ./scripts/build-all-platforms.sh
 ```
-自动完成 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 双架构编译、`lipo` 合并签名并打包 `.dmg` 镜像。
+自动完成 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 双架构编译、`lipo` 合并签名并在 `release-installer/` 下生成 `.dmg` 镜像（支持通过 `MACOS_SIGN_IDENTITY` 与 `MACOS_NOTARY_PROFILE` 环境变量启用 Developer ID 签名与公证）。
 
 ### 运行自动化测试套件
 ```bash
+# 使用 Make（Linux / macOS）
+make test && make test-c
+
+# 或直接使用 Cargo（全平台）
 cargo test --manifest-path core/Cargo.toml --workspace
 cargo test --manifest-path daemon/Cargo.toml --workspace
 cargo test --manifest-path native-gui/Cargo.toml

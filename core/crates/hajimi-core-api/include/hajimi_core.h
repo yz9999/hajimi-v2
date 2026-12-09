@@ -22,8 +22,10 @@ typedef struct HajimiTelemetrySnapshot {
     uint64_t total_uplink_bytes;
     uint64_t total_downlink_bytes;
     uint32_t active_tcp_sessions;
+    /* Current count of active NAT-tracked UDP relay sessions. */
     uint32_t active_udp_flows;
     uint32_t runtime_state;
+    /* Count of active TCP sessions routed via PQC-enabled outbound nodes (e.g. QVeil / PQC=true). */
     uint32_t pqc_active_sessions;
 } HajimiTelemetrySnapshot;
 

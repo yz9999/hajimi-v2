@@ -2,8 +2,27 @@
 //! Features Midnight Sapphire glassmorphism (`backdrop-filter: blur(18px)`), tabular monospace numerals,
 //! live SVG smooth spline telemetry chart, XSS-safe rendering, and 19-protocol security badges.
 
+/// Serializes `s` as a double-quoted JSON string literal suitable for embedding directly inside
+/// an HTML `<script>` block (`const API_KEY = {literal};`), escaping `<`, `>`, `&`, U+2028, and
+/// U+2029 so `</script>` or `<!--` can never break out of `<script>` (P0-4 / C23).
+pub fn encode_script_safe_json_str(s: &str) -> String {
+    let json_lit = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    let mut out = String::with_capacity(json_lit.len() + 16);
+    for ch in json_lit.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn render_control_center_html(api_key: &str) -> String {
-    let escaped_key = api_key.replace('\\', "\\\\").replace('\'', "\\'");
+    let safe_api_key_json = encode_script_safe_json_str(api_key);
     format!(
         r##"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -184,7 +203,7 @@ pub fn render_control_center_html(api_key: &str) -> String {
 </main>
 <div class="toast" id="toast"></div>
 <script>
-const API_KEY = '{escaped_key}';
+const API_KEY = {safe_api_key_json};
 let activeGroup = 'Proxy';
 let groupsCache = {{}};
 let latencies = {{}};
@@ -367,4 +386,28 @@ setInterval(() => {{ if (!document.hidden) pollTick(); }}, 2000);
 </body>
 </html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_script_safe_api_key_blocks_xss_breakout_and_roundtrips() {
+        let payload = "</script><script>alert(1)</script>&\u{2028}\u{2029}'\"\\";
+        let lit = encode_script_safe_json_str(payload);
+        assert!(lit.starts_with('"') && lit.ends_with('"'));
+        assert!(!lit.contains('<'));
+        assert!(!lit.contains('>'));
+        assert!(!lit.contains('&'));
+        assert!(!lit.contains('\u{2028}'));
+        assert!(!lit.contains('\u{2029}'));
+        assert!(lit.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
+        let decoded: String = serde_json::from_str(&lit).expect("must remain valid JSON string literal");
+        assert_eq!(decoded, payload);
+
+        let html = render_control_center_html(payload);
+        assert!(!html.contains("</script><script>alert(1)"));
+        assert!(html.contains(&format!("const API_KEY = {lit};")));
+    }
 }
