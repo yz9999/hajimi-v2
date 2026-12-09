@@ -32,7 +32,7 @@ webpki-roots = "0.26"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 h2 = "0.4"
 http = "1.1"
-aes = "0.8"
+aes = "0.9"
 aes-gcm = "0.10"
 ctr = "0.9"
 chacha20 = "0.9"
