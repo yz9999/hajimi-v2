@@ -4957,13 +4957,22 @@ rules:
             53,
             &dns_q,
         );
-        let sent = unsafe { libc::write(test_peer_fd, pkt.as_ptr() as *const _, pkt.len()) };
-        assert_eq!(sent as usize, pkt.len());
+        let wire_in = hajimi_dataplane::tun_stack::VirtualTunStack::encode_os_tun_frame(
+            &pkt,
+            cfg!(target_os = "macos"),
+        );
+        let sent = unsafe { libc::write(test_peer_fd, wire_in.as_ptr() as *const _, wire_in.len()) };
+        assert_eq!(sent as usize, wire_in.len());
 
         let mut reply_buf = [0u8; 512];
         let rlen = unsafe { libc::read(test_peer_fd, reply_buf.as_mut_ptr() as *mut _, reply_buf.len()) };
         assert!(rlen > 28, "expected synthesized IPv4+UDP DNS Fake-IP reply from TUN pump");
-        let ip_view = IpPacketView::parse(&reply_buf[..(rlen as usize)]).unwrap();
+        let l3_reply = hajimi_dataplane::tun_stack::VirtualTunStack::normalize_os_tun_frame(
+            &reply_buf[..(rlen as usize)],
+            cfg!(target_os = "macos"),
+        )
+        .expect("valid OS TUN frame");
+        let ip_view = IpPacketView::parse(l3_reply).unwrap();
         match ip_view.transport().unwrap() {
             TransportHeaderView::Udp { src_port: 53, dst_port: 53000, payload } => {
                 let dns_msg = parse_dns_response(payload).unwrap();

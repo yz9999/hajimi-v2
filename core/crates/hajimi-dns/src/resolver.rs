@@ -14,7 +14,6 @@ use crate::happy_eyeballs::FakeIpPool;
 use crate::wire_analyzer::{check_qname_tunnel_anomaly, verify_soa_is_ancestor};
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
-use rand::Rng;
 use rustls::pki_types::ServerName;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
@@ -480,21 +479,27 @@ impl DnsResolverEngine {
                 return Ok(vec![ip]);
             }
         }
-        let tx_id: u16 = rand::thread_rng().gen();
+        let tx_id: u16 = rand::random();
         let qwire = build_dns_query(tx_id, clean, QTYPE_A)?;
 
-        let configured_plain: Vec<UpstreamDnsSpec> = {
+        let configured_plain: Vec<(SocketAddr, bool)> = {
             let g = self.cfg.read();
             g.upstreams
                 .iter()
-                .filter(|u| matches!(u, UpstreamDnsSpec::Udp(_) | UpstreamDnsSpec::Tcp(_)))
-                .cloned()
+                .filter_map(|u| match u {
+                    UpstreamDnsSpec::Udp(addr) => Some((*addr, false)),
+                    UpstreamDnsSpec::Tcp(addr) => Some((*addr, true)),
+                    _ => None,
+                })
                 .collect()
         };
 
-        for spec in &configured_plain {
-            if let Ok(Ok(resp)) =
-                tokio::time::timeout(Duration::from_millis(900), self.exchange_wire(spec, &qwire)).await
+        for &(addr, is_tcp) in &configured_plain {
+            if let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_millis(900),
+                self.exchange_wire_plaintext(addr, is_tcp, &qwire),
+            )
+            .await
             {
                 if let Ok(parsed) = parse_dns_response(&resp) {
                     let real_ips: Vec<IpAddr> = parsed
@@ -516,9 +521,12 @@ impl DnsResolverEngine {
             Ipv4Addr::new(1, 1, 1, 1),
             Ipv4Addr::new(8, 8, 8, 8),
         ] {
-            let boot_udp = UpstreamDnsSpec::Udp(SocketAddr::new(IpAddr::V4(boot_ip), 53));
-            if let Ok(Ok(resp)) =
-                tokio::time::timeout(Duration::from_millis(900), self.exchange_wire(&boot_udp, &qwire)).await
+            let boot_sa = SocketAddr::new(IpAddr::V4(boot_ip), 53);
+            if let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_millis(900),
+                self.exchange_wire_plaintext(boot_sa, false, &qwire),
+            )
+            .await
             {
                 if let Ok(parsed) = parse_dns_response(&resp) {
                     let real_ips: Vec<IpAddr> = parsed
@@ -531,9 +539,11 @@ impl DnsResolverEngine {
                     }
                 }
             }
-            let boot_tcp = UpstreamDnsSpec::Tcp(SocketAddr::new(IpAddr::V4(boot_ip), 53));
-            if let Ok(Ok(resp)) =
-                tokio::time::timeout(Duration::from_millis(1000), self.exchange_wire(&boot_tcp, &qwire)).await
+            if let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_millis(1000),
+                self.exchange_wire_plaintext(boot_sa, true, &qwire),
+            )
+            .await
             {
                 if let Ok(parsed) = parse_dns_response(&resp) {
                     let real_ips: Vec<IpAddr> = parsed
@@ -722,7 +732,7 @@ impl DnsResolverEngine {
             }
         }
 
-        let tx_id: u16 = rand::thread_rng().gen();
+        let tx_id: u16 = rand::random();
         if let Some((cached_wire, _stale)) = self.wire_cache.lookup(&norm, qtype, tx_id, false) {
             if let Ok(parsed) = parse_dns_response(&cached_wire) {
                 return Ok(parsed.ips);
@@ -854,6 +864,45 @@ impl DnsResolverEngine {
         Ok(conn)
     }
 
+    /// Performs one plaintext UDP or TCP DNS exchange and validates the answer against `query_wire`
+    /// (audit C8). Kept separate from `exchange_wire` so `bootstrap_resolve_plaintext` is statically acyclic.
+    async fn exchange_wire_plaintext(
+        &self,
+        addr: SocketAddr,
+        is_tcp: bool,
+        query_wire: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let resp = if is_tcp {
+            let mut stream = dial_protected_dns_tcp(addr).await.map_err(|e| e.to_string())?;
+            send_tcp_dns_frame(&mut stream, query_wire).await?
+        } else {
+            let std_udp = bind_protected_dns_std_udp(addr.is_ipv6(), addr.ip().is_loopback())
+                .map_err(|e| e.to_string())?;
+            let sock = UdpSocket::from_std(std_udp).map_err(|e| e.to_string())?;
+            sock.send_to(query_wire, addr).await.map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 4096];
+            // Audit C8: ignore datagrams from other sources or not answering our question
+            // (off-path spoofing); keep waiting – callers bound this with a timeout.
+            let mut matched = None;
+            for _ in 0..MAX_IGNORED_UDP_DATAGRAMS {
+                let (n, src) = sock.recv_from(&mut buf).await.map_err(|e| e.to_string())?;
+                if src.ip() != addr.ip() || src.port() != addr.port() {
+                    continue;
+                }
+                if !response_matches_query(query_wire, &buf[..n]) {
+                    continue;
+                }
+                matched = Some(buf[..n].to_vec());
+                break;
+            }
+            matched.ok_or_else(|| "too many unmatched UDP DNS datagrams".to_string())?
+        };
+        if !response_matches_query(query_wire, &resp) {
+            return Err("DNS response does not match query (TxID/question mismatch)".to_string());
+        }
+        Ok(resp)
+    }
+
     /// Performs one exchange and validates the answer against the query (audit C8): the response must
     /// be a reply (QR=1) with the same TxID and the same question (case-insensitive QNAME + QTYPE).
     async fn exchange_wire(&self, upstream: &UpstreamDnsSpec, query_wire: &[u8]) -> Result<Vec<u8>, String> {
@@ -870,30 +919,8 @@ impl DnsResolverEngine {
         query_wire: &[u8],
     ) -> Result<Vec<u8>, String> {
         match upstream {
-            UpstreamDnsSpec::Udp(addr) => {
-                let std_udp = bind_protected_dns_std_udp(addr.is_ipv6(), addr.ip().is_loopback())
-                    .map_err(|e| e.to_string())?;
-                let sock = UdpSocket::from_std(std_udp).map_err(|e| e.to_string())?;
-                sock.send_to(query_wire, addr).await.map_err(|e| e.to_string())?;
-                let mut buf = [0u8; 4096];
-                // Audit C8: ignore datagrams from other sources or not answering our question
-                // (off-path spoofing); keep waiting – callers bound this with a timeout.
-                for _ in 0..MAX_IGNORED_UDP_DATAGRAMS {
-                    let (n, src) = sock.recv_from(&mut buf).await.map_err(|e| e.to_string())?;
-                    if src.ip() != addr.ip() || src.port() != addr.port() {
-                        continue;
-                    }
-                    if !response_matches_query(query_wire, &buf[..n]) {
-                        continue;
-                    }
-                    return Ok(buf[..n].to_vec());
-                }
-                Err("too many unmatched UDP DNS datagrams".to_string())
-            }
-            UpstreamDnsSpec::Tcp(addr) => {
-                let mut stream = dial_protected_dns_tcp(*addr).await.map_err(|e| e.to_string())?;
-                send_tcp_dns_frame(&mut stream, query_wire).await
-            }
+            UpstreamDnsSpec::Udp(addr) => self.exchange_wire_plaintext(*addr, false, query_wire).await,
+            UpstreamDnsSpec::Tcp(addr) => self.exchange_wire_plaintext(*addr, true, query_wire).await,
             UpstreamDnsSpec::Dot {
                 server_addr,
                 server_name,
