@@ -19,7 +19,7 @@ Unicode True
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\HajimiDesktop"
 
 Name "${APP_NAME} v${VERSION}"
-OutFile "../release-installer/Hajimi-Desktop-v${VERSION}-Windows-${ARCH}-Setup.exe"
+OutFile "..\release-installer\Hajimi-Desktop-v${VERSION}-Windows-${ARCH}-Setup.exe"
 InstallDir "$PROGRAMFILES64\Hajimi"
 InstallDirRegKey HKLM "${UNINST_KEY}" "InstallLocation"
 RequestExecutionLevel admin
@@ -55,13 +55,13 @@ FunctionEnd
 Section "Hajimi Desktop" SecMain
   SetShellVarContext all
   SetOutPath "$INSTDIR"
-  File "../release-bundle/${APP_EXE}"
-  File "../release-bundle/hajimi-daemon.exe"
-  File "../release-bundle/wintun.dll"
-  File /nonfatal "../release-bundle/LICENSE"
-  File /nonfatal "../release-bundle/THIRD_PARTY_NOTICES.txt"
+  File "..\release-bundle\${APP_EXE}"
+  File "..\release-bundle\hajimi-daemon.exe"
+  File "..\release-bundle\wintun.dll"
+  File /nonfatal "..\release-bundle\LICENSE"
+  File /nonfatal "..\release-bundle\THIRD_PARTY_NOTICES.txt"
   ; Example config only; user profiles live in %LOCALAPPDATA%\Hajimi
-  File "/oname=hajimi.example.conf" "../release-bundle/hajimi.conf"
+  File "/oname=hajimi.example.conf" "..\release-bundle\hajimi.conf"
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
