@@ -1,0 +1,393 @@
+name: Build, Test & Release Hajimi Desktop
+
+# 触发策略（修复审计 P0-7：push 到 main 不再覆盖正式 Release）
+#   - push main / pull_request : 质量检查 + 三端构建，仅上传 Artifacts，不发布
+#   - push tag v*              : 质量检查 + 三端构建 + 发布 GitHub Release（tag 名即版本）
+#   - workflow_dispatch        : 手动选择平台，可选择是否发布
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Build macOS 14+ Universal / arm64 / Intel .dmg"
+        required: false
+        default: true
+        type: boolean
+      include_win_linux:
+        description: "Build Windows & Linux x64"
+        required: false
+        default: true
+        type: boolean
+      include_arm64:
+        description: "Build Windows & Linux ARM64"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Publish to GitHub Release (tag = v<Cargo version>)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: hajimi-desktop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# 默认最小权限；仅发布 job 提升为 contents: write
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 元数据：版本号唯一来源 = core/Cargo.toml [workspace.package].version
+  # ---------------------------------------------------------------------------
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 -E '^version[[:space:]]*=' core/Cargo.toml | cut -d'"' -f2)
+          if [[ -z "${VERSION}" ]]; then echo "cannot parse version" >&2; exit 1; fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG#v}" != "${VERSION}" ]]; then
+              echo "::error::Tag ${TAG} does not match Cargo version ${VERSION}"; exit 1
+            fi
+            PUBLISH=true
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.publish_release }}" == "true" ]]; then
+            TAG="v${VERSION}"; PUBLISH=true
+          else
+            TAG="v${VERSION}"; PUBLISH=false
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Version ${VERSION}, tag ${TAG}, publish ${PUBLISH}"
+
+  # ---------------------------------------------------------------------------
+  # 质量门禁：测试（阻断）+ fmt / clippy / audit / gitleaks（先作为提示，逐步收紧）
+  # ---------------------------------------------------------------------------
+  checks:
+    name: Lint & Test (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux X11/Wayland/GL headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libx11-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: checks
+          workspaces: |
+            core
+            daemon
+            native-gui
+
+      - name: cargo test (core)
+        run: cargo test --manifest-path core/Cargo.toml --workspace
+
+      - name: cargo test (daemon)
+        run: cargo test --manifest-path daemon/Cargo.toml --workspace
+
+      - name: cargo test (native-gui)
+        run: cargo test --manifest-path native-gui/Cargo.toml
+
+      - name: C11 ABI, Linux IPC & wire-vector regression tests
+        run: |
+          set -euo pipefail
+          cc -std=c11 -O2 -Wall -Wextra -Werror -Icore/crates/hajimi-core-api/include \
+            tests/c_abi_and_algorithms_test.c -o hajimi_c_test
+          ./hajimi_c_test
+          cc -std=c11 -O2 -Wall -Wextra -Werror tests/unix_ipc_scm_rights_test.c -o unix_ipc_test
+          ./unix_ipc_test
+          cc -std=c11 -O2 -Wall -Wextra -Werror tests/wire_protocols_v090_test.c -lm -o wire_v090_test
+          ./wire_v090_test
+          rm -f hajimi_c_test unix_ipc_test wire_v090_test
+
+      - name: cargo fmt --check (advisory)
+        continue-on-error: true
+        run: |
+          cargo fmt --manifest-path core/Cargo.toml --all -- --check
+          cargo fmt --manifest-path daemon/Cargo.toml --all -- --check
+          cargo fmt --manifest-path native-gui/Cargo.toml -- --check
+
+      - name: cargo clippy (advisory)
+        continue-on-error: true
+        run: |
+          cargo clippy --manifest-path core/Cargo.toml --workspace --all-targets
+          cargo clippy --manifest-path daemon/Cargo.toml --workspace --all-targets
+          cargo clippy --manifest-path native-gui/Cargo.toml --all-targets
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit (advisory)
+        continue-on-error: true
+        run: |
+          cargo audit --file core/Cargo.lock
+          cargo audit --file daemon/Cargo.lock
+          cargo audit --file native-gui/Cargo.lock
+
+      - name: Secret scan (gitleaks)
+        continue-on-error: true
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+
+  # ---------------------------------------------------------------------------
+  # Linux x64
+  # ---------------------------------------------------------------------------
+  build-linux-x64:
+    name: Build linux-x64
+    needs: [meta]
+    if: github.event_name != 'workflow_dispatch' || inputs.include_win_linux
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux X11/Wayland/GL headers (x64)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev libx11-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64
+          workspaces: |
+            core
+            daemon
+            native-gui
+
+      - name: Build Core, Daemon & Native GUI (Linux x64)
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path core/Cargo.toml --bin hajimi-core --release
+          cargo build --manifest-path daemon/Cargo.toml --bin hajimi-daemon --release
+          cargo build --manifest-path native-gui/Cargo.toml --release
+
+      - name: Package Linux x64 (.deb & Portable .tar.gz)
+        run: bash scripts/ci/package-linux.sh amd64 x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-v${{ env.VERSION }}-linux-x64
+          path: release-installer/*
+
+  # ---------------------------------------------------------------------------
+  # Windows x64
+  # ---------------------------------------------------------------------------
+  build-windows-x64:
+    name: Build windows-x64
+    needs: [meta]
+    if: github.event_name != 'workflow_dispatch' || inputs.include_win_linux
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify official wintun.dll (x64, SHA-256 pinned)
+        shell: pwsh
+        run: ./scripts/ci/ensure-wintun.ps1 -Arch amd64
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+          workspaces: |
+            daemon
+            native-gui
+
+      - name: Build & Package Windows x64
+        shell: pwsh
+        run: ./scripts/ci/package-windows.ps1 -ArchLabel x64 -Version $env:VERSION -BuildInstaller
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-v${{ env.VERSION }}-windows-x64
+          path: release-installer/*
+
+  # ---------------------------------------------------------------------------
+  # ARM64 (Linux + Windows)
+  # ---------------------------------------------------------------------------
+  build-arm64:
+    name: Build ${{ matrix.platform_name }}
+    needs: [meta]
+    if: github.event_name != 'workflow_dispatch' || inputs.include_arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform_name: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform_name: windows-arm64
+            os: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux X11/Wayland/GL headers (arm64)
+        if: matrix.platform_name == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev libx11-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+
+      - name: Ensure LLVM/Clang & official ARM64 wintun.dll (SHA-256 pinned)
+        if: matrix.platform_name == 'windows-arm64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          ./scripts/ci/ensure-wintun.ps1 -Arch arm64
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform_name }}
+          workspaces: |
+            core
+            daemon
+            native-gui
+
+      - name: Build & Package Linux arm64
+        if: matrix.platform_name == 'linux-arm64'
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path core/Cargo.toml --bin hajimi-core --release
+          cargo build --manifest-path daemon/Cargo.toml --bin hajimi-daemon --release
+          cargo build --manifest-path native-gui/Cargo.toml --release
+          bash scripts/ci/package-linux.sh arm64 arm64
+
+      - name: Build & Package Windows arm64
+        if: matrix.platform_name == 'windows-arm64'
+        shell: pwsh
+        run: ./scripts/ci/package-windows.ps1 -ArchLabel arm64 -Version $env:VERSION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-v${{ env.VERSION }}-${{ matrix.platform_name }}
+          path: release-installer/*
+
+  # ---------------------------------------------------------------------------
+  # macOS 14+
+  # ---------------------------------------------------------------------------
+  build-macos-14-plus:
+    name: Build macOS 14+
+    needs: [meta]
+    if: github.event_name != 'workflow_dispatch' || inputs.include_macos
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-14plus-universal
+          workspaces: |
+            daemon
+            native-gui
+
+      - name: Build macOS 14.0+ Binaries (arm64 + Intel x86_64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          for T in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --manifest-path daemon/Cargo.toml --bin hajimi-daemon --release --target "$T"
+            cargo build --manifest-path native-gui/Cargo.toml --release --target "$T"
+          done
+
+      - name: Package macOS .dmg (Universal / arm64 / Intel)
+        run: bash scripts/ci/package-macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hajimi-v${{ env.VERSION }}-macos-14plus
+          path: release-installer/*
+
+  # ---------------------------------------------------------------------------
+  # 发布（仅 tag v* 或手动勾选 publish_release）
+  # ---------------------------------------------------------------------------
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [meta, checks, build-linux-x64, build-windows-x64, build-arm64, build-macos-14-plus]
+    if: >-
+      always() &&
+      needs.meta.outputs.publish == 'true' &&
+      needs.checks.result == 'success' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hajimi-v*
+          path: dist-all
+          merge-multiple: true
+
+      - name: Aggregate checksums
+        run: |
+          set -euo pipefail
+          cd dist-all
+          rm -rf work *.sarif SHA256SUMS*.txt
+          find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "Hajimi Desktop ${{ needs.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: dist-all/*

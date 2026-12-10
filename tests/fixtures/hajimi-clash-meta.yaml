@@ -1,0 +1,893 @@
+# ============================================================================
+# 哈基米 (Hajimi) 全协议全传输层 IPv4 + IPv6 合并测试配置 (Clash Meta / Mihomo YAML 格式)
+# 说明: 离线配置解析器回归测试专用合成夹具（全部 IP 与密钥均为 RFC 占位测试向量，非真实节点）
+# 服务器 IPv4: 192.0.2.10
+# 服务器 IPv6: 2001:db8::10
+# ============================================================================
+mixed-port: 7890
+allow-lan: false
+ipv6: true
+mode: rule
+log-level: info
+
+proxies:
+  # ==================== IPv4 节点区 ====================
+  - name: "SS-AES128GCM"
+    type: ss
+    server: 192.0.2.10
+    port: 20001
+    cipher: aes-128-gcm
+    password: "ExamplePassword000"
+    udp: true
+
+  - name: "SS2022-BLAKE3"
+    type: ss
+    server: 192.0.2.10
+    port: 20002
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ=="
+    udp: true
+
+  - name: "SS-ChaCha20"
+    type: ss
+    server: 192.0.2.10
+    port: 20021
+    cipher: chacha20-ietf-poly1305
+    password: "ExamplePassword000"
+    udp: true
+
+  - name: "SS2022-ChaCha20"
+    type: ss
+    server: 192.0.2.10
+    port: 20022
+    cipher: 2022-blake3-chacha20-poly1305
+    password: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+    udp: true
+
+  - name: "Snell-v4"
+    type: snell
+    server: 192.0.2.10
+    port: 20003
+    psk: "ExampleSnellPskPlaceholder00"
+    version: 4
+    udp: true
+
+  - name: "VMess-AEAD"
+    type: vmess
+    server: 192.0.2.10
+    port: 20004
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0
+    cipher: aes-128-gcm
+    udp: true
+
+  - name: "VMess-WS-TLS"
+    type: vmess
+    server: 192.0.2.10
+    port: 20005
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: true
+    skip-cert-verify: true
+    servername: 192.0.2.10
+    network: ws
+    ws-opts:
+      path: /vmess-ws
+
+  - name: "VMess-gRPC-TLS"
+    type: vmess
+    server: 192.0.2.10
+    port: 20023
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: true
+    skip-cert-verify: true
+    servername: 192.0.2.10
+    network: grpc
+    grpc-opts:
+      grpc-service-name: vmess-grpc
+
+  - name: "VLESS-Vision-REALITY"
+    type: vless
+    server: 192.0.2.10
+    port: 20006
+    uuid: 00000000-0000-4000-8000-000000000001
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.apple.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM
+      short-id: "0123456789abcdef"
+
+  - name: "VLESS-WS-TLS"
+    type: vless
+    server: 192.0.2.10
+    port: 20007
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    udp: true
+    skip-cert-verify: true
+    servername: 192.0.2.10
+    network: ws
+    ws-opts:
+      path: /vless-ws
+
+  - name: "VLESS-gRPC-TLS"
+    type: vless
+    server: 192.0.2.10
+    port: 20024
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    udp: true
+    skip-cert-verify: true
+    servername: 192.0.2.10
+    network: grpc
+    grpc-opts:
+      grpc-service-name: vless-grpc
+
+  - name: "Trojan-TLS"
+    type: trojan
+    server: 192.0.2.10
+    port: 20008
+    password: "ExamplePassword000"
+    udp: true
+    sni: 192.0.2.10
+    skip-cert-verify: true
+
+  - name: "Trojan-WS-TLS"
+    type: trojan
+    server: 192.0.2.10
+    port: 20025
+    password: "ExamplePassword000"
+    udp: true
+    sni: 192.0.2.10
+    skip-cert-verify: true
+    network: ws
+    ws-opts:
+      path: /trojan-ws
+
+  - name: "Trojan-gRPC-TLS"
+    type: trojan
+    server: 192.0.2.10
+    port: 20026
+    password: "ExamplePassword000"
+    udp: true
+    sni: 192.0.2.10
+    skip-cert-verify: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: trojan-grpc
+
+  - name: "Hysteria-v1"
+    type: hysteria
+    server: 192.0.2.10
+    port: 20009
+    auth-str: "ExamplePassword000"
+    up: "100 Mbps"
+    down: "100 Mbps"
+    sni: 192.0.2.10
+    skip-cert-verify: true
+    alpn:
+      - hysteria
+      - h3
+
+  - name: "Hysteria2-QUIC"
+    type: hysteria2
+    server: 192.0.2.10
+    port: 20010
+    password: "ExamplePassword000"
+    up: "100 Mbps"
+    down: "100 Mbps"
+    sni: 192.0.2.10
+    skip-cert-verify: true
+
+  - name: "Hysteria2-Salamander"
+    type: hysteria2
+    server: 192.0.2.10
+    port: 20027
+    password: "ExamplePassword000"
+    obfs: salamander
+    obfs-password: "ExampleSalamander000"
+    up: "100 Mbps"
+    down: "100 Mbps"
+    sni: 192.0.2.10
+    skip-cert-verify: true
+
+  - name: "Mieru-TCP"
+    type: mieru
+    server: 192.0.2.10
+    port: 20011
+    transport: TCP
+    username: "hajimi"
+    password: "ExamplePassword000"
+    multiplexing: MULTIPLEXING_LOW
+    udp: true
+
+  - name: "Mieru-UDP"
+    type: mieru
+    server: 192.0.2.10
+    port: 20017
+    transport: UDP
+    username: "hajimi"
+    password: "ExamplePassword000"
+    multiplexing: MULTIPLEXING_LOW
+    mtu: 1400
+    udp: true
+
+  - name: "Sudoku-UoT"
+    type: sudoku
+    server: 192.0.2.10
+    port: 20012
+    key: "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000"
+    aead-method: chacha20-poly1305
+    table-type: prefer_ascii
+    padding-min: 2
+    padding-max: 7
+    enable-pure-downlink: true
+    http-mask: true
+    http-mask-mode: legacy
+    udp: true
+
+  - name: "Sudoku-Entropy"
+    type: sudoku
+    server: 192.0.2.10
+    port: 20029
+    key: "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000"
+    aead-method: aes-128-gcm
+    table-type: up_ascii_down_entropy
+    custom-table: xvxvppvv
+    padding-min: 2
+    padding-max: 7
+    enable-pure-downlink: false
+    http-mask: true
+    http-mask-mode: legacy
+    udp: true
+
+  - name: "TUIC-v5"
+    type: tuic
+    server: 192.0.2.10
+    port: 20013
+    uuid: 00000000-0000-4000-8000-000000000001
+    password: "ExamplePassword000"
+    congestion-controller: bbr
+    udp-relay-mode: native
+    sni: 192.0.2.10
+    skip-cert-verify: true
+    alpn:
+      - h3
+
+  - name: "AnyTLS-Node"
+    type: anytls
+    server: 192.0.2.10
+    port: 20014
+    password: "ExamplePassword000"
+    sni: 192.0.2.10
+    skip-cert-verify: true
+    udp: true
+
+  - name: "SOCKS5-Auth"
+    type: socks5
+    server: 192.0.2.10
+    port: 20015
+    username: "hajimi"
+    password: "ExamplePassword000"
+    udp: true
+
+  - name: "SOCKS5-TLS"
+    type: socks5
+    server: 192.0.2.10
+    port: 20019
+    username: "hajimi"
+    password: "ExamplePassword000"
+    tls: true
+    sni: 192.0.2.10
+    skip-cert-verify: true
+
+  - name: "HTTPS-Connect"
+    type: http
+    server: 192.0.2.10
+    port: 20016
+    username: "hajimi"
+    password: "ExamplePassword000"
+    tls: true
+    sni: 192.0.2.10
+    skip-cert-verify: true
+
+  - name: "HTTP-Plain"
+    type: http
+    server: 192.0.2.10
+    port: 20028
+    username: "hajimi"
+    password: "ExamplePassword000"
+
+  - name: "TrustTunnel"
+    type: trusttunnel
+    server: 192.0.2.10
+    port: 20018
+    username: "hajimi"
+    password: "ExamplePassword000"
+    tls: true
+    sni: 192.0.2.10
+    skip-cert-verify: true
+    udp: true
+
+  - name: "SSR-Origin"
+    type: ssr
+    server: 192.0.2.10
+    port: 20020
+    cipher: aes-128-cfb
+    password: "ExamplePassword000"
+    protocol: origin
+    obfs: plain
+    udp: true
+
+  - name: "SSH-Tunnel"
+    type: ssh
+    server: 192.0.2.10
+    port: 22
+    username: hajimisshtest
+    password: "ExamplePassword000"
+    host-key:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+
+  - name: "WireGuard-Node"
+    type: wireguard
+    server: 192.0.2.10
+    port: 51820
+    ip: 10.66.66.2
+    ipv6: fd00:6861:6a69:66::2
+    private-key: "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="
+    public-key: "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY="
+    pre-shared-key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+    mtu: 1420
+    udp: true
+
+  # ==================== IPv6 节点区 ====================
+  - name: "SS-AES128GCM-IPv6"
+    type: ss
+    server: "2001:db8::10"
+    port: 20001
+    cipher: aes-128-gcm
+    password: "ExamplePassword000"
+    udp: true
+
+  - name: "SS2022-BLAKE3-IPv6"
+    type: ss
+    server: "2001:db8::10"
+    port: 20002
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ=="
+    udp: true
+
+  - name: "SS-ChaCha20-IPv6"
+    type: ss
+    server: "2001:db8::10"
+    port: 20021
+    cipher: chacha20-ietf-poly1305
+    password: "ExamplePassword000"
+    udp: true
+
+  - name: "SS2022-ChaCha20-IPv6"
+    type: ss
+    server: "2001:db8::10"
+    port: 20022
+    cipher: 2022-blake3-chacha20-poly1305
+    password: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+    udp: true
+
+  - name: "Snell-v4-IPv6"
+    type: snell
+    server: "2001:db8::10"
+    port: 20003
+    psk: "ExampleSnellPskPlaceholder00"
+    version: 4
+    udp: true
+
+  - name: "VMess-AEAD-IPv6"
+    type: vmess
+    server: "2001:db8::10"
+    port: 20004
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0
+    cipher: aes-128-gcm
+    udp: true
+
+  - name: "VMess-WS-TLS-IPv6"
+    type: vmess
+    server: "2001:db8::10"
+    port: 20005
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: true
+    skip-cert-verify: true
+    servername: "2001:db8::10"
+    network: ws
+    ws-opts:
+      path: /vmess-ws
+
+  - name: "VMess-gRPC-TLS-IPv6"
+    type: vmess
+    server: "2001:db8::10"
+    port: 20023
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: true
+    skip-cert-verify: true
+    servername: "2001:db8::10"
+    network: grpc
+    grpc-opts:
+      grpc-service-name: vmess-grpc
+
+  - name: "VLESS-Vision-REALITY-IPv6"
+    type: vless
+    server: "2001:db8::10"
+    port: 20006
+    uuid: 00000000-0000-4000-8000-000000000001
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.apple.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM
+      short-id: "0123456789abcdef"
+
+  - name: "VLESS-WS-TLS-IPv6"
+    type: vless
+    server: "2001:db8::10"
+    port: 20007
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    udp: true
+    skip-cert-verify: true
+    servername: "2001:db8::10"
+    network: ws
+    ws-opts:
+      path: /vless-ws
+
+  - name: "VLESS-gRPC-TLS-IPv6"
+    type: vless
+    server: "2001:db8::10"
+    port: 20024
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    udp: true
+    skip-cert-verify: true
+    servername: "2001:db8::10"
+    network: grpc
+    grpc-opts:
+      grpc-service-name: vless-grpc
+
+  - name: "Trojan-TLS-IPv6"
+    type: trojan
+    server: "2001:db8::10"
+    port: 20008
+    password: "ExamplePassword000"
+    udp: true
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+
+  - name: "Trojan-WS-TLS-IPv6"
+    type: trojan
+    server: "2001:db8::10"
+    port: 20025
+    password: "ExamplePassword000"
+    udp: true
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+    network: ws
+    ws-opts:
+      path: /trojan-ws
+
+  - name: "Trojan-gRPC-TLS-IPv6"
+    type: trojan
+    server: "2001:db8::10"
+    port: 20026
+    password: "ExamplePassword000"
+    udp: true
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+    network: grpc
+    grpc-opts:
+      grpc-service-name: trojan-grpc
+
+  - name: "Hysteria-v1-IPv6"
+    type: hysteria
+    server: "2001:db8::10"
+    port: 20009
+    auth-str: "ExamplePassword000"
+    up: "100 Mbps"
+    down: "100 Mbps"
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+    alpn:
+      - hysteria
+      - h3
+
+  - name: "Hysteria2-QUIC-IPv6"
+    type: hysteria2
+    server: "2001:db8::10"
+    port: 20010
+    password: "ExamplePassword000"
+    up: "100 Mbps"
+    down: "100 Mbps"
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+
+  - name: "Hysteria2-Salamander-IPv6"
+    type: hysteria2
+    server: "2001:db8::10"
+    port: 20027
+    password: "ExamplePassword000"
+    obfs: salamander
+    obfs-password: "ExampleSalamander000"
+    up: "100 Mbps"
+    down: "100 Mbps"
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+
+  - name: "Mieru-TCP-IPv6"
+    type: mieru
+    server: "2001:db8::10"
+    port: 20011
+    transport: TCP
+    username: "hajimi"
+    password: "ExamplePassword000"
+    multiplexing: MULTIPLEXING_LOW
+    udp: true
+
+  - name: "Mieru-UDP-IPv6"
+    type: mieru
+    server: "2001:db8::10"
+    port: 20017
+    transport: UDP
+    username: "hajimi"
+    password: "ExamplePassword000"
+    multiplexing: MULTIPLEXING_LOW
+    mtu: 1400
+    udp: true
+
+  - name: "Sudoku-UoT-IPv6"
+    type: sudoku
+    server: "2001:db8::10"
+    port: 20012
+    key: "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000"
+    aead-method: chacha20-poly1305
+    table-type: prefer_ascii
+    padding-min: 2
+    padding-max: 7
+    enable-pure-downlink: true
+    http-mask: true
+    http-mask-mode: legacy
+    udp: true
+
+  - name: "Sudoku-Entropy-IPv6"
+    type: sudoku
+    server: "2001:db8::10"
+    port: 20029
+    key: "01000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000"
+    aead-method: aes-128-gcm
+    table-type: up_ascii_down_entropy
+    custom-table: xvxvppvv
+    padding-min: 2
+    padding-max: 7
+    enable-pure-downlink: false
+    http-mask: true
+    http-mask-mode: legacy
+    udp: true
+
+  - name: "TUIC-v5-IPv6"
+    type: tuic
+    server: "2001:db8::10"
+    port: 20013
+    uuid: 00000000-0000-4000-8000-000000000001
+    password: "ExamplePassword000"
+    congestion-controller: bbr
+    udp-relay-mode: native
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+    alpn:
+      - h3
+
+  - name: "AnyTLS-Node-IPv6"
+    type: anytls
+    server: "2001:db8::10"
+    port: 20014
+    password: "ExamplePassword000"
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+    udp: true
+
+  - name: "SOCKS5-Auth-IPv6"
+    type: socks5
+    server: "2001:db8::10"
+    port: 20015
+    username: "hajimi"
+    password: "ExamplePassword000"
+    udp: true
+
+  - name: "SOCKS5-TLS-IPv6"
+    type: socks5
+    server: "2001:db8::10"
+    port: 20019
+    username: "hajimi"
+    password: "ExamplePassword000"
+    tls: true
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+
+  - name: "HTTPS-Connect-IPv6"
+    type: http
+    server: "2001:db8::10"
+    port: 20016
+    username: "hajimi"
+    password: "ExamplePassword000"
+    tls: true
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+
+  - name: "HTTP-Plain-IPv6"
+    type: http
+    server: "2001:db8::10"
+    port: 20028
+    username: "hajimi"
+    password: "ExamplePassword000"
+
+  - name: "TrustTunnel-IPv6"
+    type: trusttunnel
+    server: "2001:db8::10"
+    port: 20018
+    username: "hajimi"
+    password: "ExamplePassword000"
+    tls: true
+    sni: "2001:db8::10"
+    skip-cert-verify: true
+    udp: true
+
+  - name: "SSR-Origin-IPv6"
+    type: ssr
+    server: "2001:db8::10"
+    port: 20020
+    cipher: aes-128-cfb
+    password: "ExamplePassword000"
+    protocol: origin
+    obfs: plain
+    udp: true
+
+  - name: "SSH-Tunnel-IPv6"
+    type: ssh
+    server: "2001:db8::10"
+    port: 22
+    username: hajimisshtest
+    password: "ExamplePassword000"
+    host-key:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+
+  - name: "WireGuard-Node-IPv6"
+    type: wireguard
+    server: "2001:db8::10"
+    port: 51820
+    ip: 10.66.66.2
+    ipv6: fd00:6861:6a69:66::2
+    private-key: "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="
+    public-key: "BgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgYGBgY="
+    pre-shared-key: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+    mtu: 1420
+    udp: true
+
+proxy-groups:
+  - name: "Proxy"
+    type: select
+    proxies:
+      - "Auto-All"
+      - "Auto-IPv4"
+      - "Auto-IPv6"
+      - "SS-AES128GCM"
+      - "SS2022-BLAKE3"
+      - "SS-ChaCha20"
+      - "SS2022-ChaCha20"
+      - "Snell-v4"
+      - "VMess-AEAD"
+      - "VMess-WS-TLS"
+      - "VMess-gRPC-TLS"
+      - "VLESS-Vision-REALITY"
+      - "VLESS-WS-TLS"
+      - "VLESS-gRPC-TLS"
+      - "Trojan-TLS"
+      - "Trojan-WS-TLS"
+      - "Trojan-gRPC-TLS"
+      - "Hysteria-v1"
+      - "Hysteria2-QUIC"
+      - "Hysteria2-Salamander"
+      - "Mieru-TCP"
+      - "Mieru-UDP"
+      - "Sudoku-UoT"
+      - "Sudoku-Entropy"
+      - "TUIC-v5"
+      - "AnyTLS-Node"
+      - "SOCKS5-Auth"
+      - "SOCKS5-TLS"
+      - "HTTPS-Connect"
+      - "HTTP-Plain"
+      - "TrustTunnel"
+      - "SSR-Origin"
+      - "SSH-Tunnel"
+      - "WireGuard-Node"
+      - "SS-AES128GCM-IPv6"
+      - "SS2022-BLAKE3-IPv6"
+      - "SS-ChaCha20-IPv6"
+      - "SS2022-ChaCha20-IPv6"
+      - "Snell-v4-IPv6"
+      - "VMess-AEAD-IPv6"
+      - "VMess-WS-TLS-IPv6"
+      - "VMess-gRPC-TLS-IPv6"
+      - "VLESS-Vision-REALITY-IPv6"
+      - "VLESS-WS-TLS-IPv6"
+      - "VLESS-gRPC-TLS-IPv6"
+      - "Trojan-TLS-IPv6"
+      - "Trojan-WS-TLS-IPv6"
+      - "Trojan-gRPC-TLS-IPv6"
+      - "Hysteria-v1-IPv6"
+      - "Hysteria2-QUIC-IPv6"
+      - "Hysteria2-Salamander-IPv6"
+      - "Mieru-TCP-IPv6"
+      - "Mieru-UDP-IPv6"
+      - "Sudoku-UoT-IPv6"
+      - "Sudoku-Entropy-IPv6"
+      - "TUIC-v5-IPv6"
+      - "AnyTLS-Node-IPv6"
+      - "SOCKS5-Auth-IPv6"
+      - "SOCKS5-TLS-IPv6"
+      - "HTTPS-Connect-IPv6"
+      - "HTTP-Plain-IPv6"
+      - "TrustTunnel-IPv6"
+      - "SSR-Origin-IPv6"
+      - "SSH-Tunnel-IPv6"
+      - "WireGuard-Node-IPv6"
+      - DIRECT
+
+  - name: "Auto-All"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "SS-AES128GCM"
+      - "SS2022-BLAKE3"
+      - "SS-ChaCha20"
+      - "SS2022-ChaCha20"
+      - "Snell-v4"
+      - "VMess-AEAD"
+      - "VMess-WS-TLS"
+      - "VMess-gRPC-TLS"
+      - "VLESS-Vision-REALITY"
+      - "VLESS-WS-TLS"
+      - "VLESS-gRPC-TLS"
+      - "Trojan-TLS"
+      - "Trojan-WS-TLS"
+      - "Trojan-gRPC-TLS"
+      - "Hysteria-v1"
+      - "Hysteria2-QUIC"
+      - "Hysteria2-Salamander"
+      - "Mieru-TCP"
+      - "Mieru-UDP"
+      - "Sudoku-UoT"
+      - "Sudoku-Entropy"
+      - "TUIC-v5"
+      - "AnyTLS-Node"
+      - "SOCKS5-Auth"
+      - "SOCKS5-TLS"
+      - "HTTPS-Connect"
+      - "TrustTunnel"
+      - "SSR-Origin"
+      - "SS-AES128GCM-IPv6"
+      - "SS2022-BLAKE3-IPv6"
+      - "SS-ChaCha20-IPv6"
+      - "SS2022-ChaCha20-IPv6"
+      - "Snell-v4-IPv6"
+      - "VMess-AEAD-IPv6"
+      - "VMess-WS-TLS-IPv6"
+      - "VMess-gRPC-TLS-IPv6"
+      - "VLESS-Vision-REALITY-IPv6"
+      - "VLESS-WS-TLS-IPv6"
+      - "VLESS-gRPC-TLS-IPv6"
+      - "Trojan-TLS-IPv6"
+      - "Trojan-WS-TLS-IPv6"
+      - "Trojan-gRPC-TLS-IPv6"
+      - "Hysteria-v1-IPv6"
+      - "Hysteria2-QUIC-IPv6"
+      - "Hysteria2-Salamander-IPv6"
+      - "Mieru-TCP-IPv6"
+      - "Mieru-UDP-IPv6"
+      - "Sudoku-UoT-IPv6"
+      - "Sudoku-Entropy-IPv6"
+      - "TUIC-v5-IPv6"
+      - "AnyTLS-Node-IPv6"
+      - "SOCKS5-Auth-IPv6"
+      - "SOCKS5-TLS-IPv6"
+      - "HTTPS-Connect-IPv6"
+      - "TrustTunnel-IPv6"
+      - "SSR-Origin-IPv6"
+
+  - name: "Auto-IPv4"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "SS-AES128GCM"
+      - "SS2022-BLAKE3"
+      - "SS-ChaCha20"
+      - "SS2022-ChaCha20"
+      - "Snell-v4"
+      - "VMess-AEAD"
+      - "VMess-WS-TLS"
+      - "VMess-gRPC-TLS"
+      - "VLESS-Vision-REALITY"
+      - "VLESS-WS-TLS"
+      - "VLESS-gRPC-TLS"
+      - "Trojan-TLS"
+      - "Trojan-WS-TLS"
+      - "Trojan-gRPC-TLS"
+      - "Hysteria-v1"
+      - "Hysteria2-QUIC"
+      - "Hysteria2-Salamander"
+      - "Mieru-TCP"
+      - "Mieru-UDP"
+      - "Sudoku-UoT"
+      - "Sudoku-Entropy"
+      - "TUIC-v5"
+      - "AnyTLS-Node"
+      - "SOCKS5-Auth"
+      - "SOCKS5-TLS"
+      - "HTTPS-Connect"
+      - "TrustTunnel"
+      - "SSR-Origin"
+
+  - name: "Auto-IPv6"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "SS-AES128GCM-IPv6"
+      - "SS2022-BLAKE3-IPv6"
+      - "SS-ChaCha20-IPv6"
+      - "SS2022-ChaCha20-IPv6"
+      - "Snell-v4-IPv6"
+      - "VMess-AEAD-IPv6"
+      - "VMess-WS-TLS-IPv6"
+      - "VMess-gRPC-TLS-IPv6"
+      - "VLESS-Vision-REALITY-IPv6"
+      - "VLESS-WS-TLS-IPv6"
+      - "VLESS-gRPC-TLS-IPv6"
+      - "Trojan-TLS-IPv6"
+      - "Trojan-WS-TLS-IPv6"
+      - "Trojan-gRPC-TLS-IPv6"
+      - "Hysteria-v1-IPv6"
+      - "Hysteria2-QUIC-IPv6"
+      - "Hysteria2-Salamander-IPv6"
+      - "Mieru-TCP-IPv6"
+      - "Mieru-UDP-IPv6"
+      - "Sudoku-UoT-IPv6"
+      - "Sudoku-Entropy-IPv6"
+      - "TUIC-v5-IPv6"
+      - "AnyTLS-Node-IPv6"
+      - "SOCKS5-Auth-IPv6"
+      - "SOCKS5-TLS-IPv6"
+      - "HTTPS-Connect-IPv6"
+      - "TrustTunnel-IPv6"
+      - "SSR-Origin-IPv6"
+
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,Proxy

@@ -1,0 +1,49 @@
+[package]
+name = "hajimi-core-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "hajimi_core"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "hajimi-core"
+path = "src/main.rs"
+
+[dependencies]
+hajimi-dataplane = { path = "../hajimi-dataplane" }
+hajimi-protocol = { path = "../hajimi-protocol" }
+hajimi-dns = { path = "../hajimi-dns" }
+hajimi-routing = { path = "../hajimi-routing" }
+arc-swap.workspace = true
+base64.workspace = true
+blake3.workspace = true
+brotli.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+h2.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+rustls.workspace = true
+smoltcp.workspace = true
+x25519-dalek.workspace = true

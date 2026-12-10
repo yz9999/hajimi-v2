@@ -1,0 +1,34 @@
+# Rust build artifacts
+**/target/
+
+# Release / packaging outputs
+dist/
+dist-*/
+release-installer/
+release-bundle/
+release-bundle-*/
+portable/
+deb/
+universal-bins/
+dmg-*/
+
+# Native libraries (keep the pinned, SHA-256 verified Wintun driver)
+*.so
+*.dylib
+*.dll
+!daemon/assets/windows/wintun.dll
+*.h.bak
+
+# Local test binaries & OS cruft
+hajimi_c_test
+unix_ipc_test
+.DS_Store
+Thumbs.db
+
+# Local secrets / real-server configs used for live tests (never commit)
+*.local.conf
+*.local.yaml
+tests/fixtures/*.private.*
+.env
+.env.*
+PROJECT_AUDIT_REPORT.md
